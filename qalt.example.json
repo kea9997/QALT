@@ -22,6 +22,8 @@
       "tokenizer_dir": "models/ds1214/tokenizer",
       "chat_template": "models/ds1214/tokenizer/chat_template.jinja",
       "eagle_path": "eagle/eagle_1214.bin",
+      "expert_rank": "models/hot_experts_general.bin",
+      "spec_max": 7,
       "prompt_lookup": true,
       "mtp_max": 1,
       "spec_min_p": 0.85,

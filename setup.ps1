@@ -2,7 +2,8 @@
 param(
     [switch]$Build,
     [switch]$SkipVenv,
-    [string]$Python = "python"
+    [string]$Python = "python",
+    [switch]$DeepSeek1214
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,9 +21,27 @@ try {
     & $Python -m pip install -r requirements.txt
     if ($LASTEXITCODE) { throw "Runtime dependency installation failed." }
 
+    if ($DeepSeek1214) {
+        & $Python src\install_1214.py
+        if ($LASTEXITCODE) { throw "1214 acceleration asset installation failed." }
+    }
     $config = Join-Path $PSScriptRoot "qalt.json"
     if (-not (Test-Path -LiteralPath $config)) {
-        [IO.File]::Copy((Join-Path $PSScriptRoot "qalt.example.json"), $config, $false)
+        $example = Join-Path $PSScriptRoot "qalt.example.json"
+        if ($DeepSeek1214) {
+            $cfg = Get-Content -LiteralPath $example -Raw -Encoding UTF8 | ConvertFrom-Json
+            $cfg | Add-Member -NotePropertyName default_model -NotePropertyValue "deepseek-v4.1-flash-1214-iq2-xxs" -Force
+            $json = $cfg | ConvertTo-Json -Depth 16
+            $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew)
+            try {
+                $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+                $stream.Write($bytes, 0, $bytes.Length)
+            } finally { $stream.Dispose() }
+        } else {
+            [IO.File]::Copy($example, $config, $false)
+        }
+    } elseif ($DeepSeek1214) {
+        Write-Host "Kept qalt.json. Check default_model, eagle_path and expert_rank against the 1214 example."
     }
     if ($Build) {
         & .\build.cmd --universal

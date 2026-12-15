@@ -4,6 +4,17 @@
 
 **Sprint 23E readiness** covers a standalone CUDA build and device check. The inference engine still runs on Windows, with one active GPU. Linux inference, pooled VRAM, model sharding and multi-GPU speedups remain unverified. The Windows universal fatbin contains `sm_86` code, but a Windows DLL cannot be loaded as a Linux shared object.
 
+## Download the optional DeepSeek 1214 assets
+
+From the repository root, use Python 3.11+ on a filesystem with hard-link support. No CUDA device is needed for the download.
+
+```bash
+python3 src/install_1214.py
+python3 src/install_1214.py --verify
+```
+
+The [release](https://github.com/kea9997/QALT/releases/tag/assets-1214-v1.0.0) provides a matching EAGLE trio and the shared expert ranking. The installer checks SHA256 and leaves existing custom files untouched. This prepares files only. It does not install the GGUF, start a server or enable multi-GPU inference.
+
 ## Build the probe
 
 Use an available Linux x86-64 development host with Bash, CMake 3.24+, a C++17 host compiler supported by NVCC, Make or Ninja, and CUDA 13 with cuBLAS. Put `nvcc` on PATH or set `CUDACXX` before the first configure. A compatible NVIDIA driver and an available GPU are needed to run the executable. Building does not start inference or contact any other host.

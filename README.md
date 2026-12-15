@@ -46,22 +46,27 @@ Decode excludes the first token. TTFT measures time to first token. Each row rep
 
 ### DeepSeek-V4.1-Flash-1214
 
-`IQ2_XXS-Engram-Q3_K` · 222.88 GB · `eagle_1214.bin` + Prompt Lookup
+`IQ2_XXS-Engram-Q3_K` · 222.88 GB · `fast` · `vram-only` · 65,536 tokens · NVMe 61:39
 
-| Workload | Result | Measurement |
+| 512-token generations | Lookup only (tok/s) | Lookup + 1214 EAGLE (tok/s) |
+|---|---:|---:|
+| Math | 28.80 | **58.05** |
+| Numbers | 24.11 | **30.86** |
+| Korean | **30.79** | 30.09 |
+| Code | 20.23 | **21.79** |
+| Total tokens / total decode time | 25.30 | **31.07** |
+
+| Other measurements | Result | Conditions |
 |---|---:|---|
-| 4K prefill | **682.5 tok/s** | 4,096 tokens |
-| 8K prefill | **662.4 tok/s** | 8,192 tokens |
-| Math | **58.05 tok/s** | 2.02× over 28.8 tok/s with lookup alone |
-| Numbers | **48.48 tok/s** | 7.10 tok/step, 99.4% MTP acceptance in a separate run |
-| Korean | **30.6–30.8 tok/s** | 97.4% VRAM hit rate |
-| Code | **21.79–26.5 tok/s** | 512-token outputs |
+| 4K / 8K prefill | **682.5 / 662.4 tok/s** | Speculation off |
+| 4K / 8K prefill | 600.2 / 579.8 tok/s | Lookup + 1214 EAGLE |
+| Numbers | **48.48 tok/s** | Lookup only, separate cache configuration |
 | Anthropic parallel tools | **30.45 tok/s** | 464.2 tok/s prefill · 0.73s TTFT |
 | Expert residency | **44.5%** | (1,839 VRAM + 4,997 RAM) / 15,360 |
 | Held-out perplexity | **3.1491** | `exact` |
 | Greedy parity | **PASS** | `exact` |
 
-The six-workload test included four 512-token generations and two post-prefill runs. **+22.8%** is the pooled throughput gain for the four equal-length generations (total decoded tokens divided by decode time). With `mtp_max=1` and `spec_min_p=0.85`, prompt lookup supplied the proposals in the fastest math run.
+Pooled throughput increased **22.8%** across the four generations. Available cache differed between runs, and lookup supplied every proposal in the fastest math run. The comparison cannot isolate the effect of EAGLE. The hybrid numbers run accepted 165 of 166 MTP proposals.
 
 ### Same engine, two more model families
 
@@ -106,6 +111,19 @@ cd QALT
 
 Setup creates `.venv`, installs the [three runtime packages](requirements.txt), copies [the example](qalt.example.json) only if `qalt.json` is absent and builds for `sm_86`, `sm_89` and `sm_120`. With existing binaries, omit `-Build`. For a specific interpreter use `-Python`. Use `-SkipVenv` to install into that interpreter directly.
 
+#### DeepSeek 1214 acceleration
+
+For a fresh Windows installation, run `.\setup.ps1 -Build -DeepSeek1214` in place of the build command above. It selects 1214 in a new configuration and preserves any existing `qalt.json`. Obtain the GGUF separately in step B.
+
+For an existing checkout, run these commands from the repository root with Python 3.11+ to install the [acceleration package](https://github.com/kea9997/QALT/releases/tag/assets-1214-v1.0.0). Installation and verification work on Linux too. The [Linux build](docs/LINUX_MULTIGPU.md) currently covers the CUDA probe only.
+
+```sh
+python src/install_1214.py
+python src/install_1214.py --verify
+```
+
+The installer checks the pinned SHA256 of the 140 MB ZIP and each of the four files. Allow 320 MB free for installation. For offline installation, append `--archive <path-to-zip>` to the first command. `--verify` checks local files without downloading. A conflicting file stops installation. Use a separate checkout to keep custom weights.
+
 ### 2. Check the environment and choose a model
 
 ```powershell
@@ -128,7 +146,7 @@ $a = Read-Host "Stripe A folder on second NVMe"
 .\.venv\Scripts\python.exe src/qalt_pack.py pack-deepseek --shards downloads/ds1214/IQ2_XXS-Engram-Q3_K --out-a "$a" --out-b models/ds1214 --ratio 61:39
 ```
 
-Set `"default_model": "deepseek-v4.1-flash-1214-iq2-xxs"`. Keep the original Engram shard in place. The pack manifest records its path and both stripes. For prompt lookup alone, set `"eagle_path": null`. The measured draft head and expert ranking are separate local assets.
+Set `"default_model": "deepseek-v4.1-flash-1214-iq2-xxs"`. Keep the original Engram shard in place. The pack manifest records its path and both stripes. For prompt lookup alone, set `"eagle_path": null`. For existing setups, compare the 1214 entry with [the example](qalt.example.json). `eagle_path=eagle/eagle_1214.bin`, `expert_rank=models/hot_experts_general.bin`, `prompt_lookup=true`, `spec_max=7`, `mtp_max=1`, `spec_min_p=0.85`.
 
 ### 3. Launch and open the dashboard
 

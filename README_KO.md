@@ -45,22 +45,27 @@ flowchart LR
 
 ### DeepSeek-V4.1-Flash-1214
 
-`IQ2_XXS-Engram-Q3_K` · 222.88 GB · `eagle_1214.bin` + Prompt Lookup
+`IQ2_XXS-Engram-Q3_K` · 222.88 GB · `fast` · `vram-only` · 65,536 토큰 · NVMe 61:39
 
-| 항목 | 결과 | 측정 조건 |
+| 512 토큰 생성 | 프롬프트 검색만 (tok/s) | 검색 + 1214 EAGLE (tok/s) |
+|---|---:|---:|
+| 수학 | 28.80 | **58.05** |
+| 숫자 | 24.11 | **30.86** |
+| 한국어 | **30.79** | 30.09 |
+| 코드 | 20.23 | **21.79** |
+| 전체 토큰 수 / 총 디코딩 시간 | 25.30 | **31.07** |
+
+| 별도 측정 | 결과 | 조건 |
 |---|---:|---|
-| 4K 프리필 | **682.5 tok/s** | 4,096 토큰 |
-| 8K 프리필 | **662.4 tok/s** | 8,192 토큰 |
-| 수학 | **58.05 tok/s** | 프롬프트 검색만 쓴 28.8 tok/s의 2.02배 |
-| 숫자 | **48.48 tok/s** | 7.10 tok/step, 별도 실행에서 MTP 수락률 99.4% |
-| 한국어 | **30.6–30.8 tok/s** | VRAM 적중률 97.4% |
-| 코드 | **21.79–26.5 tok/s** | 512 토큰 생성 |
+| 4K / 8K 프리필 | **682.5 / 662.4 tok/s** | 추측 디코딩 끔 |
+| 4K / 8K 프리필 | 600.2 / 579.8 tok/s | 검색 + 1214 EAGLE |
+| 숫자 | **48.48 tok/s** | 검색만 사용한 별도 캐시 설정 |
 | Anthropic 병렬 도구 호출 | **30.45 tok/s** | 프리필 464.2 tok/s · TTFT 0.73s |
 | 전문가 상주율 | **44.5%** | (VRAM 1,839개 + RAM 4,997개) / 15,360개 |
 | 검증셋 PPL | **3.1491** | `exact` |
 | 그리디 출력 일치 | **PASS** | `exact` |
 
-6개 작업은 512 토큰 생성 4건과 긴 입력 처리 후 생성 2건으로 구성했습니다. **+22.8%**는 길이가 같은 4건의 총 디코딩 토큰 수를 총 디코딩 시간으로 나눠 비교한 개선율입니다. 수학 최고 기록은 `mtp_max=1`, `spec_min_p=0.85`로 설정했을 때 나왔고, 그때 채택한 후보는 프롬프트 검색에서 왔습니다.
+위 네 작업의 합산 처리량은 **22.8%** 늘었습니다. 두 실행은 가용 캐시가 달랐고, 수학 최고 기록에서 MTP 제안은 0건이었습니다. 이 차이만으로 EAGLE의 단독 효과를 판단할 수 없습니다. 숫자 생성에서는 MTP 제안 166건 중 165건을 채택했습니다.
 
 ### 같은 엔진에서 실행한 다른 두 모델
 
@@ -105,6 +110,19 @@ cd QALT
 
 설치 스크립트는 `.venv`를 만들고 [실행 패키지 세 개](requirements.txt)를 설치합니다. `qalt.json`이 없을 때만 [예제](qalt.example.json)를 복사하고 `sm_86`, `sm_89`, `sm_120`용으로 빌드합니다. 이미 빌드했다면 `-Build`를 빼세요. `-Python`으로 인터프리터를 지정하고 `-SkipVenv`로 해당 환경에 직접 설치할 수 있습니다.
 
+#### DeepSeek 1214 가속 파일 설치
+
+Windows에서 1214를 처음 설치한다면 위 빌드 명령 대신 `.\setup.ps1 -Build -DeepSeek1214`를 실행하세요. 새 설정에서는 1214를 기본 모델로 선택합니다. 기존 `qalt.json`은 그대로 둡니다. GGUF는 아래 B 단계에서 따로 준비하세요.
+
+이미 설치했다면 저장소 루트에서 다음 명령으로 [가속 패키지](https://github.com/kea9997/QALT/releases/tag/assets-1214-v1.0.0)만 받으세요. Python 3.11 이상이 필요합니다. Linux에서도 파일 설치와 검증이 가능합니다. [Linux 빌드 범위](docs/LINUX_MULTIGPU.md)는 CUDA 장치 점검까지입니다.
+
+```sh
+python src/install_1214.py
+python src/install_1214.py --verify
+```
+
+약 140 MB의 ZIP과 파일 4개의 SHA256을 검사합니다. 첫 설치에는 약 320 MB의 여유 공간이 필요합니다. 오프라인에서는 첫 명령에 `--archive <ZIP 경로>`를 붙이세요. `--verify`는 다운로드 없이 검사만 합니다. 기존 파일이 다르면 중단하므로 사용자 학습본을 보관하려면 별도 복제본에서 설치하세요.
+
 ### 2. 환경 점검과 모델 선택
 
 ```powershell
@@ -127,7 +145,7 @@ $a = Read-Host "Stripe A folder on second NVMe"
 .\.venv\Scripts\python.exe src/qalt_pack.py pack-deepseek --shards downloads/ds1214/IQ2_XXS-Engram-Q3_K --out-a "$a" --out-b models/ds1214 --ratio 61:39
 ```
 
-`"default_model": "deepseek-v4.1-flash-1214-iq2-xxs"`로 설정하세요. 패킹 과정에서 원본 Engram 샤드와 두 스트라이프의 경로를 매니페스트에 기록하므로 원본 샤드를 옮기지 마세요. 프롬프트 검색만 쓰려면 `"eagle_path": null`로 지정합니다. 실측에 쓴 초안 헤드와 전문가 순위 파일은 별도로 준비해야 합니다.
+`"default_model": "deepseek-v4.1-flash-1214-iq2-xxs"`로 설정하세요. 패킹 과정에서 원본 Engram 샤드와 두 스트라이프의 경로를 매니페스트에 기록하므로 원본 샤드를 옮기지 마세요. 프롬프트 검색만 쓰려면 `"eagle_path": null`로 지정합니다. 기존 설정은 [예제](qalt.example.json)의 1214 항목과 대조하세요. `eagle_path=eagle/eagle_1214.bin`, `expert_rank=models/hot_experts_general.bin`, `prompt_lookup=true`, `spec_max=7`, `mtp_max=1`, `spec_min_p=0.85`.
 
 ### 3. 실행과 대시보드 접속
 

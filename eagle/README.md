@@ -2,6 +2,8 @@
 
 The commands below document the original 1017 experiment. The public tree contains source only. Supply your own licensed corpus, evaluation records and model assets. The 1214 runtime uses a separate matching trio of files, `eagle_1214.bin`, `shortlist_1214.i32` and `training_1214.json`.
 
+For 1214 inference, run `python src/install_1214.py` from the repository root with Python 3.11+. The [release](https://github.com/kea9997/QALT/releases/tag/assets-1214-v1.0.0) includes the three matching files and the shared HOT1 expert ranking. Check them offline with `python src/install_1214.py --verify`. No training or PyTorch installation is required for this step.
+
 ## Wave 2 / 8A
 
 Run from the QALT root. The project build and packed IQ2_XS installation must already exist. Keep the saved experiment intact. The historical build and capture commands below assume new output paths and an unused run tag. Use a separate output directory or a fresh experiment copy for a new training run. The trainer pins the corpus digest for this experiment, including Windows line endings. Never run Python with -O because integrity checks use assertions.
