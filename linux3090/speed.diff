@@ -1,0 +1,307 @@
+--- a/src/async_disk.hpp
++++ b/src/async_disk.hpp
+@@ -2 +2 @@
+-#include <windows.h>
++#include "qalt_posix.hpp"
+@@ -15 +15 @@
+-    static constexpr int depth=3;
++    static constexpr int depth=12;
+--- a/src/core.cu
++++ b/src/core.cu
+@@ -187,0 +188 @@
++#include "dual.cuh"
+@@ -198,0 +200 @@
++    std::unique_ptr<DualExperts> dual;
+@@ -221 +223 @@
+-    uint64_t cpuCount=0,cpuWait=0;
++    uint64_t cpuCount=0,cpuWait=0,routerWait=0;
+@@ -492,0 +495,49 @@
++
++// Linux runner uses the same DeepSeek policy and turbo dispatch as qalt_open.
++extern "C" int qalt_linux_step(ArchRunner* r,int id,TwinResult* out){
++    auto ds=dynamic_cast<arch_deepseek41*>(r);
++    return ds?decoder_step(ds->d,id,1,out):-1;
++}
++
++// Local Linux benchmark ABI only. Change strategy between requests.
++extern "C" int qalt_dual_policy(ArchRunner* r,int mode){
++    return invokeRunner(r,[&](){
++        auto a=dynamic_cast<arch_deepseek41*>(r);
++        require(a&&a->d->t.dual&&mode>=0&&mode<=2,"dual policy unavailable");
++        a->idle();
++        a->d->t.dual->policy=mode;
++        return 0;
++    });
++}
++extern "C" int qalt_speed_metrics(ArchRunner* r,uint64_t* out){
++    return invokeRunner(r,[&](){
++        auto a=dynamic_cast<arch_deepseek41*>(r);
++        require(a&&a->d->t.dual&&out,"dual metrics unavailable");
++        auto& v=*a->d->t.dual;
++        out[0]=v.batches;out[1]=v.experts;out[2]=v.vectors;
++        out[3]=v.bytes;out[4]=v.staged;out[5]=v.audited;
++        auto& t=a->d->t;auto& pool=*t.stripe;
++        out[6]=qalt_disk_bytes(pool.disks[0].file);
++        out[7]=pool.copied;out[8]=t.cpuCount;out[9]=t.cpuWait;
++        out[10]=t.routerWait;out[11]=pool.bypasses;
++        out[12]=uint64_t(t.prof.engramWait*1e6);
++        out[13]=a->d->lookups.file.requestedBytes;
++        return 0;
++    });
++}
++
++extern "C" int qalt_speed_mode(ArchRunner* r,int two,int cpu){
++    return invokeRunner(r,[&](){
++        auto a=dynamic_cast<arch_deepseek41*>(r);
++        require(a&&a->d->t.dual&&cpu>=0&&cpu<=2,"invalid speed mode");
++        a->idle();auto& t=a->d->t;
++        if(cpu&&!t.worker){
++            t.cpuData=std::make_unique<Arena>(((B+3)*D+6*H)*4,true);
++            t.activation=std::make_unique<HostActivation>();
++            t.worker=std::make_unique<HostWorker>(HostActivation::apply,t.activation.get(),
++                       (float*)t.cpuData->ptr+(B+3)*D,true);
++        }
++        t.cpuLimit=cpu;t.stripe->secondTouch=two!=0;
++        return 0;
++    });
++}
+--- a/src/decoder.cuh
++++ b/src/decoder.cuh
+@@ -113 +113,3 @@
+-        logEngram();lookups.clear();
++        logEngram();
++        // Cached entries contain immutable weight rows only, keyed by file offset.
++        if(!getenv("QALT_KEEP_ROWS"))lookups.clear();
+@@ -538 +540 @@
+-                if(lookups.occupied>57344)lookups.clear();
++                if(lookups.occupied>EngramReads::full)lookups.clear();
+--- a/src/engram.hpp
++++ b/src/engram.hpp
+@@ -32 +32,2 @@
+-    Arena rows{65536*sizeof(Entry),true};
++    static constexpr unsigned cap=1u<<19,full=cap-65536;
++    Arena rows{cap*sizeof(Entry),true};
+@@ -34 +35 @@
+-    EngramReads(){std::fill_n(cache,65536,Entry{});}
++    EngramReads(){std::fill_n(cache,cap,Entry{});}
+@@ -42 +43 @@
+-        std::fill_n(cache,65536,Entry{});
++        std::fill_n(cache,cap,Entry{});
+@@ -48,3 +49,3 @@
+-        auto home=((offset/16)*11400714819323198485ull)>>48;
+-        for(unsigned i=0;i<65536;++i){
+-            auto& e=cache[(home+i)&65535];
++        auto home=((offset/16)*11400714819323198485ull)>>45;
++        for(unsigned i=0;i<cap;++i){
++            auto& e=cache[(home+i)&(cap-1)];
+@@ -59 +60 @@
+-        if(!layer&&!index&&!column&&occupied>57344)clear();
++        if(!layer&&!index&&!column&&occupied>full)clear();
+@@ -81 +82 @@
+-            bool blocked=profile.events[0]&&!HasOverlappedIoCompleted(&file.requests[i]);
++            bool blocked=!HasOverlappedIoCompleted(&file.requests[i]);
+--- a/src/expert_cache.hpp
++++ b/src/expert_cache.hpp
+@@ -9,0 +10,5 @@
++    bool fixed[Experts]{};
++    bool writable(uint64_t epoch)const{
++        for(auto &slot:slots)if(slot.id<0||(!fixed[slot.id]&&slot.used!=epoch))return true;
++        return false;
++    }
+@@ -29 +34 @@
+-            if(x.used==epoch)continue;
++            if(x.used==epoch||fixed[x.id])continue;
+--- a/src/layer_prefill.cuh
++++ b/src/layer_prefill.cuh
+@@ -76 +76,3 @@
+-    require(file&&file.peek()==EOF&&!memcmp(expected,header,sizeof header),"invalid general manifest");
++    // A local profile has a distinct header. The launcher verifies its SHA-256.
++    const bool local=getenv("QALT_LOCAL_RANK")&&!memcmp(header,"LIN1",4);
++    require(file&&file.peek()==EOF&&(local||!memcmp(expected,header,sizeof header)),"invalid general manifest");
+@@ -98,0 +101,2 @@
++    const bool warmPeer=getenv("QALT_WARM_PEER")&&getenv("QALT_KEEP_ALL");
++    int nonPrimary[L]{};
+@@ -103,0 +108,8 @@
++        if(warmPeer&&g[l]>=int(layer.entries.size())){
++            const int j=nonPrimary[l]++;
++            layer.permuted=true;
++            layer.logicalHost[id]=j<int(layer.host.size());
++            // Give GPU1 the next most popular experts instead of the tail.
++            // Quotas per layer preserve the number and sizes of all allocations.
++            if(j<N-int(layer.entries.size())-int(layer.host.size()))continue;
++        }
+@@ -109 +121 @@
+-        }else if((fill||nh<4400)&&h[l]<int(layer.host.size())&&hostBytes+layer.bytes<=42*1024*MiB){
++        }else if((fill||nh<4400)&&h[l]<int(layer.host.size())&&(local||hostBytes+layer.bytes<=42*1024*MiB)){
+@@ -117,0 +130,66 @@
++    if(getenv("QALT_SECOND_MIB")&&pool.count==1){
++        std::vector<uint64_t> positions,sizes;
++        for(int x:order){
++            auto& layer=pool.layers[x/N];int id=x%N;
++            if(layer.entries.loc[id]>=0||layer.host.loc[id]>=0)continue;
++            positions.push_back(layer.start[0]+id*layer.bytes);sizes.push_back(layer.bytes);
++        }
++        auto fileHandle=pool.disks[0].file;
++        qalt_secondary(fileHandle,positions,sizes);
++        if(getenv("QALT_DUAL_ENGINE")){
++            auto dual=std::make_unique<DualExperts>();
++            int resident=0,mirrored=0;
++            {
++                SecondaryScope scope;
++                // The initial primary GPU and RAM populations are disjoint.
++                // Preserve the vulnerable tail of the primary LFU in spare
++                // secondary storage before any prompt can evict those slots.
++                const char* layout=std::getenv("QALT_DUAL_MIRROR");
++                if(!layout||std::string(layout)=="victims"){
++                    std::vector<Byte> temp(stride);
++                    int maxSlots=0;
++                    for(auto& layer:pool.layers)
++                        maxSlots=std::max(maxSlots,int(layer.entries.size()));
++                    bool full=false;
++                    for(int slot=maxSlots-1;slot>=0&&!full;slot--)for(auto& layer:pool.layers){
++                        if(slot>=int(layer.entries.size()))continue;
++                        int id=layer.entries.slots[slot].id;
++                        if(id<0)continue;
++                        check(cudaSetDevice(0));
++                        check(cudaMemcpy(temp.data(),layer.device+slot*layer.bytes,layer.bytes,cudaMemcpyDeviceToHost));
++                        check(cudaSetDevice(1));
++                        if(!qalt_secondary_mirror(fileHandle,layer.start[0]+id*layer.bytes,temp.data(),layer.bytes)){
++                            full=true;break;
++                        }
++                        mirrored++;
++                    }
++                }
++                for(int x:order){
++                    int l=x/N,id=x%N;
++                    auto& layer=pool.layers[l];
++                    auto at=layer.start[0]+id*layer.bytes;
++                    int slot=layer.host.loc[id];
++                    if(slot>=0&&qalt_secondary_mirror(fileHandle,at,layer.cpuPtr(slot),layer.bytes))mirrored++;
++                    auto ptr=qalt_secondary_lookup(fileHandle,at,layer.bytes);
++                    dual->weights[l][id]=ptr;
++                    if(ptr)resident++;
++                }
++            }
++            require(resident>0,"dual: no GPU1 experts");
++            std::fprintf(stderr,"dual_resident=%d mirrored=%d\n",resident,mirrored);
++            // After warming, every ID must have backing. Keep the sole copy
++            // of a primary expert pinned; only backed slots may be evicted.
++            pool.protect=getenv("QALT_KEEP_ALL")!=nullptr;
++            if(pool.protect){
++                int fixed=0;
++                for(int l=0;l<L;l++)for(int id=0;id<N;id++){
++                    auto& layer=pool.layers[l];
++                    if(layer.host.loc[id]>=0||dual->weights[l][id])continue;
++                    require(layer.entries.loc[id]>=0,"incomplete expert coverage");
++                    layer.entries.fixed[id]=true;fixed++;
++                }
++                std::fprintf(stderr,"all_resident=%d primary_fixed=%d\n",L*N,fixed);
++            }
++            t.dual=std::move(dual);
++        }
++    }
+@@ -361 +439 @@
+-        if(preserve)freeGpu=freeHost=0;
++        if(preserve||pool.protect)freeGpu=freeHost=0;
+--- a/src/multi.cuh
++++ b/src/multi.cuh
+@@ -131,0 +132 @@
++#include "dual_impl.cuh"
+@@ -142 +143 @@
+-        bool hot=false,cpu=false;
++        bool hot=false,cpu=false,remote=false;
+@@ -179,0 +181 @@
++        auto waitStart=Profile::Clock::now();
+@@ -180,0 +183 @@
++        t.routerWait+=std::chrono::duration_cast<std::chrono::nanoseconds>(Profile::Clock::now()-waitStart).count();
+@@ -230,0 +234,17 @@
++        Group remoteGroup{};int remoteCount=0;
++        auto dual=t.dual.get();
++        if(dual&&dual->policy){
++            for(int i=0;i<total;i++){
++                auto& r=req[i];
++                if(r.hot)continue;
++                auto ptr=dual->weights[l][r.id];
++                if(!ptr)continue;
++                auto& job=remoteGroup.items[remoteCount++];
++                job=r.job;
++                for(int a=0;a<3;a++)job.p[a]=ptr+layer.offset[a];
++                r.remote=dual->policy==1;
++                if(r.remote)overflow--;
++            }
++            if(remoteCount)dual->submit(w,s,remoteGroup,remoteCount,t.index.expert[l][0].type,
++                                      t.index.expert[l][2].type,t.mmq,layer.bytes);
++        }
+@@ -237 +257 @@
+-            if(r.hot||r.ram<0||r.job.size!=1)continue;
++            if(r.remote||r.hot||r.ram<0||r.job.size!=1)continue;
+@@ -253 +273 @@
+-            if(r.cpu)continue;
++            if(r.cpu||r.remote)continue;
+@@ -278 +298 @@
+-                if(t.turbo&&r.job.pos[0]>0){
++                if((t.turbo&&r.job.pos[0]>0)||(pool.protect&&!v.writable(epoch))){
+@@ -287 +307 @@
+-                    int extra=overflow>0?--overflow:-1;
++                    int extra=(!pool.protect&&overflow>0)?--overflow:-1;
+@@ -320,0 +341 @@
++        if(remoteCount)dual->finish(w,s,remoteGroup,remoteCount);
+--- a/src/qwen_spec.py
++++ b/src/qwen_spec.py
+@@ -96 +96 @@
+-        self.lookup_n = self.mtp_calls = 0
++        self.lookup_n = self.mtp_calls = self.mtp_accepted = 0
+@@ -153,0 +154,2 @@
++        if not self.from_lookup:
++            self.mtp_accepted += accepted
+@@ -167 +169,2 @@
+-                    lookup_n=self.lookup_n, vram_hit_rate=hits/routes if routes else None)
++                    lookup_n=self.lookup_n, mtp_proposed=self.drafts - self.lookup_n,
++                    mtp_accepted=self.mtp_accepted, vram_hit_rate=hits/routes if routes else None)
+--- a/src/stripes.hpp
++++ b/src/stripes.hpp
+@@ -8,0 +9,2 @@
++    bool protect=false,secondTouch=false;
++    uint64_t copied=0;
+@@ -15,0 +18,3 @@
++        // Preserve the original warm-cache routing mask when physical
++        // backing is permuted between the host and secondary GPU.
++        bool permuted=false,logicalHost[N]{};
+@@ -151 +156 @@
+-        require(extra<=10240,"pageable cache budget");
++        require(extra<=57344,"pageable cache budget");
+@@ -181 +186 @@
+-        bool bypass=streaming&&bypassed<K&&!r.seen[id]&&r.entries.slots.back().id>=0;
++        bool bypass=streaming&&secondTouch&&bypassed<K&&!r.seen[id]&&r.entries.slots.back().id>=0;
+@@ -192 +197 @@
+-            auto dst=r.host.empty()?buffer()+lane*r.bytes:r.cpuPtr(r.host.put(id,epoch));
++            auto dst=(protect||r.host.empty())?buffer()+lane*r.bytes:r.cpuPtr(r.host.put(id,epoch));
+@@ -232 +237 @@
+-                    bool hot=layer.entries.loc[id]>=0,host=layer.host.loc[id]>=0;
++                    bool hot=layer.entries.loc[id]>=0,host=layer.permuted?layer.logicalHost[id]:(layer.host.loc[id]>=0);
+@@ -306,0 +312 @@
++        copied+=bytes;
+--- a/src/twin.h
++++ b/src/twin.h
+@@ -4 +4,3 @@
+-#ifdef TWIN_BUILD
++#ifdef __linux__
++#define TWIN_API
++#elif defined(TWIN_BUILD)
+--- a/src/worker.cpp
++++ b/src/worker.cpp
+@@ -0,0 +1,2 @@
++#include <cpuid.h>
++#include <cmath>
+@@ -3,2 +5,2 @@
+-#include <windows.h>
+-#include <intrin.h>
++#include "qalt_posix.hpp"
++#define __popcnt __builtin_popcount
+--- a/src/worker_int8.hpp
++++ b/src/worker_int8.hpp
+@@ -17,0 +18 @@
++__attribute__((target("avxvnni"))) static __m256i qalt_vnni(__m256i acc,__m256i x,__m256i y){return _mm256_dpbusd_avx_epi32(acc,x,y);}
+@@ -70 +71 @@
+-            if constexpr(VNNI)r=_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(),a,z);
++            if constexpr(VNNI)r=qalt_vnni(_mm256_setzero_si256(),a,z);

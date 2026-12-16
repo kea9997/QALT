@@ -7,14 +7,14 @@
   <a href="https://github.com/kea9997/QALT"><img alt="CUDA 13 sm_86 | sm_89 | sm_120" src="https://img.shields.io/badge/CUDA_13-sm__86_%7C_sm__89_%7C_sm__120-38f6d2"></a>
   <a href="https://github.com/kea9997/QALT"><img alt="OpenAI and Anthropic API" src="https://img.shields.io/badge/API-OpenAI_%26_Anthropic-ff2d87"></a>
   <a href="https://github.com/kea9997/QALT/blob/main/requirements.txt"><img alt="3 Runtime Deps" src="https://img.shields.io/badge/Runtime-3_deps-38f6d2"></a>
-  <a href="https://github.com/kea9997/QALT"><img alt="Windows x64 + Linux Probe" src="https://img.shields.io/badge/Platform-Windows_x64_%2B_Linux_probe-7464c0"></a>
+  <a href="https://github.com/kea9997/QALT"><img alt="Windows x64 + Linux dual RTX 3090" src="https://img.shields.io/badge/Platform-Windows_x64_%2B_Linux_dual_3090-7464c0"></a>
 </p>
 
 # QALT
 
 Run a **223 GB MoE model on one 24 GB laptop GPU**. With 64 GB of RAM and two NVMe drives, DeepSeek-V4.1-Flash-1214 reached **58.05 tok/s** on math and **682.5 tok/s** on 4K prefill. When the idle timer expires, QALT unloads the model, returns to **0 MiB of VRAM** and keeps the local API listening.
 
-[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Hardware](#what-runs-on-your-hardware) · [Connect agents](#connect-agents--tools)
+[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Hardware](#what-runs-on-your-hardware) · [Connect agents](#connect-agents--tools) · [Linux dual RTX 3090](docs/LINUX_MULTIGPU.md)
 
 ## Why QALT
 
@@ -115,7 +115,7 @@ Setup creates `.venv`, installs the [three runtime packages](requirements.txt), 
 
 For a fresh Windows installation, run `.\setup.ps1 -Build -DeepSeek1214` in place of the build command above. It selects 1214 in a new configuration and preserves any existing `qalt.json`. Obtain the GGUF separately in step B.
 
-For an existing checkout, run these commands from the repository root with Python 3.11+ to install the [acceleration package](https://github.com/kea9997/QALT/releases/tag/assets-1214-v1.0.0). Installation and verification work on Linux too. The [Linux build](docs/LINUX_MULTIGPU.md) currently covers the CUDA probe only.
+For an existing checkout, run these commands from the repository root with Python 3.11+ to install the [acceleration package](https://github.com/kea9997/QALT/releases/tag/assets-1214-v1.0.0). On Linux, follow the [dual RTX 3090 setup](docs/LINUX_MULTIGPU.md) for model preparation and inference.
 
 ```sh
 python src/install_1214.py
@@ -241,16 +241,24 @@ Change presets while idle in the dashboard or start with `.\qalt-server.cmd --pr
 
 </details>
 
-<details>
-<summary>Linux and multi-GPU readiness</summary>
+## Linux and multi-GPU
 
-`bash build_linux.sh --universal` builds the [CUDA probe](docs/LINUX_MULTIGPU.md). Inference currently runs on one Windows GPU. Linux inference and GPU pooling remain unverified.
+For two 24 GB RTX 3090s, see [Linux installation and upgrades](docs/LINUX_MULTIGPU.md). Wave 3 `turbo` is the default, with `speed` and `split` available separately. Set `CUDA_HOME` to CUDA 13.2. On first install, [prepare the external model directory](linux3090/README.md#prepare-the-model) from seven GGUF shards after installing the acceleration assets.
 
-</details>
+```bash
+export DEPLOY="$HOME/qalt-3090"
+python3 src/install_1214.py
+# First install only: prepare the model here.
+python3 linux3090/stage.py "$DEPLOY"
+python3 linux3090/run.py "$DEPLOY" --check
+python3 linux3090/run.py "$DEPLOY"
+```
+
+Wave 2 peaked at **48.35 tok/s** on a clean host and measured **37.02 tok/s** in `exact`. Wave 3 defaults measured 36.28 tok/s in a separate session. See [ablation results and `--pin-mib` guidance](docs/LINUX_MULTIGPU.md#measured-decode-speed). All Windows and RTX 5090 runtime and build files are unchanged. [Compare installations with `verify_single.py`](linux3090/README.md#windows-verification).
 
 ## Roadmap
 
-Port the Windows storage and worker layers to Linux, verify single-GPU output parity, then measure peer transfers and failure recovery across devices.
+Verify single-GPU output parity on Linux and measure peer transfers and failure recovery across devices.
 
 ## Contributing
 

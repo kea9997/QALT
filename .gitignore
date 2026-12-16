@@ -51,6 +51,20 @@
 !/eagle/build.cmd
 !/eagle/README.md
 !/eagle/requirements.txt
+!/linux3090/
+!/linux3090/README.md
+!/linux3090/base.sha256
+!/linux3090/*.py
+!/linux3090/*.diff
+!/linux3090/common/
+!/linux3090/speed/
+!/linux3090/split/
+!/linux3090/turbo/
+!/linux3090/*/build.sh
+!/linux3090/*/*.py
+!/linux3090/*/*.cpp
+!/linux3090/*/*.cuh
+!/linux3090/*/*.hpp
 
 # Keep these exclusions in force even if the allowlist grows.
 qalt.json

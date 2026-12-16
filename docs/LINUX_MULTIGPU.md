@@ -1,21 +1,91 @@
-# QALT on Linux and two RTX 3090 GPUs
+# QALT on Linux with two RTX 3090s
 
-[English](../README.md) · [한국어](../README_KO.md)
+[English](../README.md) · [한국어](../README_KO.md) · [Engine options](../linux3090/README.md)
 
-**Sprint 23E readiness** covers a standalone CUDA build and device check. The inference engine still runs on Windows, with one active GPU. Linux inference, pooled VRAM, model sharding and multi-GPU speedups remain unverified. The Windows universal fatbin contains `sm_86` code, but a Windows DLL cannot be loaded as a Linux shared object.
+The optional Linux command line runs DeepSeek V4.1 Flash 1214 on **two 24 GB RTX 3090s**. Wave 3 `turbo` is the default. `speed` distributes experts and `split` assigns 20 layers to each card. These engines build outside the checkout. **Zero Windows or RTX 5090 runtime or build files changed.** The Windows launcher, API and settings stay independent.
 
-## Download the optional DeepSeek 1214 assets
+## Install or update
 
-From the repository root, use Python 3.11+ on a filesystem with hard-link support. No CUDA device is needed for the download.
+Use Linux x86-64, a Zen 3 compatible CPU (the build uses `-march=znver3`), Bash, GNU patch, g++ with C++17, CUDA 13.2 with cuBLAS, a compatible NVIDIA driver and Python 3.11+. The tested host had 128 GB RAM. The launcher expects exactly two RTX 3090s, with the display on card 0. Inference requires at least 108 GiB available RAM and 22,400 / 23,000 MiB free VRAM on cards 0 / 1. The check skips these capacity thresholds.
+
+For a new installation, clone the full repository. For an upgrade, run `git pull --ff-only` in your existing checkout and reuse your Python environment.
 
 ```bash
+git clone https://github.com/kea9997/QALT.git
+cd QALT
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+From the repository root, adjust the toolkit and deployment paths for your system.
+
+```bash
+export CUDA_HOME=/usr/local/cuda-13.2
+export DEPLOY="$HOME/qalt-3090"
+python3 -m pip install -r requirements.txt
+python3 linux3090/check_isolation.py
 python3 src/install_1214.py
 python3 src/install_1214.py --verify
 ```
 
-The [release](https://github.com/kea9997/QALT/releases/tag/assets-1214-v1.0.0) provides a matching EAGLE trio and the shared expert ranking. The installer checks SHA256 and leaves existing custom files untouched. This prepares files only. It does not install the GGUF, start a server or enable multi-GPU inference.
+The [1214 release](https://github.com/kea9997/QALT/releases/tag/assets-1214-v1.0.0) supplies three EAGLE files under `eagle/` and `models/hot_experts_general.bin`. Installation requires hard links, verifies SHA-256 and preserves conflicting files. Use `--archive PATH` for an offline ZIP.
 
-## Build the probe
+**First installation** — [Prepare the seven GGUF shards and Linux model files](../linux3090/README.md#prepare-the-model) before the check. The installer supplies acceleration assets only. Allow about 223 GB for the original shards and another 6.32 GB for the base pack, plus space for assets and compilation.
+
+**Upgrade** — Reuse a matching 1214 deployment. To keep the old engine available for rollback, select a new directory and link the existing assets before building. The staging script refuses to overwrite an engine.
+
+```bash
+OLD="$DEPLOY"
+DEPLOY="$(mktemp -d "$HOME/qalt-3090.XXXXXXXX")"
+for name in model qalt-data files.json G16-SHA256SUMS; do
+    if [ -e "$OLD/$name" ]; then ln -s "$OLD/$name" "$DEPLOY/$name"; fi
+done
+```
+
+Keep the original asset directory while these links are in use. If the asset version changes, prepare fresh data instead.
+
+## Build, check and run
+
+```bash
+python3 linux3090/stage.py "$DEPLOY"
+python3 linux3090/run.py "$DEPLOY" --check
+```
+
+Staging verifies 71 source hashes, applies the overlays to a temporary copy and builds `turbo/bin/libqalt_turbo.so` for `sm_86`. The check validates the GPU models, seven shard sizes, base size, LIN1 rank, tokenizer and library ABI without opening the model. It checks EAGLE when present and verifies the optional `G16-SHA256SUMS` manifest. It does not hash the full GGUF files.
+
+Once both GPUs have capacity, start the interactive prompt. Enter `/exit` to quit.
+
+```bash
+python3 linux3090/run.py "$DEPLOY"
+python3 linux3090/run.py "$DEPLOY" turbo --mode exact "What is 17 times 23?"
+```
+
+See [other engines and tuning](../linux3090/README.md#engine-options). To audit an installed Windows copy, [save and compare hashes with `verify_single.py`](../linux3090/README.md#windows-verification).
+
+## Measured decode speed
+
+Linux, Ryzen 9 5950X, 128 GB RAM, two RTX 3090 24 GB cards at PCIe 4.0 ×8 each, no peer access. The model was AtomicChat 1214 IQ2_XXS with Q3_K Engram. Fast used full prefill, a 0.60 threshold and fixed EAGLE depth 1. Rates exclude the first token and divide total decode steps by total decode time.
+
+| Session | Fast, eight prompts | Exact, one dual-route run |
+|---|---:|---:|
+| Wave 2 clean-system peak, zero swap, fully pinned | **48.35 tok/s** | **37.02 tok/s** |
+| Wave 3 defaults, separate fully pinned session | 36.28 tok/s | 27.45 tok/s |
+
+The sessions had different host conditions. There is no matched clean-boot comparison between waves. The Wave 2 peak is a historical measurement, not a prediction for Wave 3.
+
+Wave 3 defaults came from a separate 73-request ablation including nine warmups. Tests restored the expert cache and ran in both orders. The comparisons below matched output and workload. Negative values mean less time per verification window. The effects cannot be added to predict throughput.
+
+| Enabled in dual mode | Fast change | Exact change |
+|---|---:|---:|
+| `route_graph` | −0.022 ms | −0.648 ms |
+| `packed_draft` | −0.476 ms | Speculation disabled |
+| `split_head` | −0.091 ms | +0.615 ms |
+
+Splitting the output projection also freed about 217 MiB on the primary GPU. For exact workloads, benchmark `QALT_SPLIT_HEAD=0` before launch. The other tested options remain off by default.
+
+**Leave pinning automatic initially.** The default caps pinned expert memory at 88,064 MiB (86 GiB) and budgets 24 GiB of headroom. Check available RAM and swap with `free -h`. Only consider `--pin-mib 98304` (96 GiB) on a freshly booted, idle host with enough memory. This overrides the protective cap and can trigger the OOM killer. Full pinning alone does not guarantee the peak.
+
+## Optional CUDA device probe
 
 Use an available Linux x86-64 development host with Bash, CMake 3.24+, a C++17 host compiler supported by NVCC, Make or Ninja, and CUDA 13 with cuBLAS. Put `nvcc` on PATH or set `CUDACXX` before the first configure. A compatible NVIDIA driver and an available GPU are needed to run the executable. Building does not start inference or contact any other host.
 
@@ -28,7 +98,7 @@ bash build_linux.sh --universal   # 86-real, 89-real, 120-real, 120-virtual
 
 The script runs CMake against `src/` in `build/linux/`. On non-Windows hosts the [CMake project](../src/CMakeLists.txt) builds only [qalt_cuda_probe](../tests/linux_cuda_probe.cu). It links cuBLAS and compiles the production [FP4/FP8 helpers](../src/low_precision.cuh) without the Windows worker, MSVC options, `delayimp` or DLL delay loading. Windows still uses `.\build.cmd --universal`.
 
-## Check devices when the host is available
+### Check both devices
 
 Inspect the local device list and topology before selecting IDs. The commands below assume local GPUs 0 and 1 are available. With a multi-configuration CMake generator, look for the binary under `build/linux/Release/`.
 
@@ -42,16 +112,5 @@ CUDA_VISIBLE_DEVICES=0,1 ./build/linux/qalt_cuda_probe
 
 - A single visible GPU is numbered 0 inside the process. Confirm each individual run reports the intended GPU, `sm_86`, cuBLAS initialization and a passing FP4/FP8 round trip.
 - The combined run should list two GPUs and report peer-access capability for **both directions**. Missing devices, CUDA errors or failed conversions return a nonzero exit code. Confirm the device count separately. The probe accepts one device.
-- Peer access can be unavailable even when both cards pass. The check does not enable peer access or measure transfer speed. Keep a pinned-host staging path in the design. Do not assume that two cards provide one contiguous allocation.
+- Peer access can be unavailable even when both cards pass. The check does not enable peer access or measure transfer speed. Do not assume that two cards provide one contiguous allocation.
 - If compilation fails, check `nvcc --version`, `cmake --version` and the selected host compiler. If the probe cannot launch a kernel, check the compiled architectures and the driver. Keep a separate build directory for a different toolkit or compiler.
-
-## Port and validation roadmap
-
-| Stage | Proposed work | Exit check |
-|---|---|---|
-| Linux host layer | Replace Win32 overlapped reads in `async_disk.hpp`, memory APIs in `expert_cache.hpp`, file handling in `hidden.hpp` and Windows worker dependencies in `worker.cpp`. Adapt `twin.h` exports, dynamic loading, process control and telemetry. | Build a native shared library and load it locally. Verify read offsets, cancellation, allocation failures and unload. |
-| Single GPU | Bind the decoder to an explicit device. Keep allocations, streams, graphs, cuBLAS handles, KV slots and cleanup on their owning device. | Run the same inputs independently on each card. Compare exact logits, greedy output, rollback, recall and KV restoration. Test both API formats. |
-| Two GPUs | First isolate one worker per card with distinct ports and cache namespaces. For one model across both cards, prototype expert partitioning with the KV timeline on the primary GPU. Measure peer copies and host staging separately. | Compare each approach with a single-card baseline at the same prompt lengths, preset, cache state and context. Report TTFT, prefill, decode, transfer volume and peak memory per device. |
-| Recovery | Handle peer unavailability, out-of-memory conditions, failed worker startup and cancellation. | Confirm no stale KV, memory leaks or hung requests across reloads. Repeat the Windows universal build and regression checks. |
-
-Until those checks pass, use the probe for readiness only. The [published benchmarks](../README.md#benchmarks) come from a single RTX 5090 Laptop GPU.

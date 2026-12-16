@@ -7,14 +7,14 @@
   <a href="https://github.com/kea9997/QALT"><img alt="CUDA 13 sm_86 | sm_89 | sm_120" src="https://img.shields.io/badge/CUDA_13-sm__86_%7C_sm__89_%7C_sm__120-38f6d2"></a>
   <a href="https://github.com/kea9997/QALT"><img alt="OpenAI and Anthropic API" src="https://img.shields.io/badge/API-OpenAI_%26_Anthropic-ff2d87"></a>
   <a href="https://github.com/kea9997/QALT/blob/main/requirements.txt"><img alt="3 Runtime Deps" src="https://img.shields.io/badge/Runtime-3_deps-38f6d2"></a>
-  <a href="https://github.com/kea9997/QALT"><img alt="Windows x64 + Linux Probe" src="https://img.shields.io/badge/Platform-Windows_x64_%2B_Linux_probe-7464c0"></a>
+  <a href="https://github.com/kea9997/QALT"><img alt="Windows x64 + Linux dual RTX 3090" src="https://img.shields.io/badge/Platform-Windows_x64_%2B_Linux_dual_3090-7464c0"></a>
 </p>
 
 # QALT
 
 **24 GB 노트북 GPU 한 장으로 223 GB MoE 모델을 실행합니다.** RAM 64 GB와 NVMe 두 개를 갖춘 노트북에서 DeepSeek-V4.1-Flash-1214로 수학 문제를 풀 때 **58.05 tok/s**, 4K 입력을 처리할 때 **682.5 tok/s**를 기록했습니다. 유휴 시간이 지나면 모델을 내려 VRAM 사용량을 **0 MiB**로 줄이고 다음 API 요청을 기다립니다.
 
-[빠른 시작](#빠른-시작) · [벤치마크](#벤치마크) · [하드웨어 선택](#하드웨어-선택) · [에이전트 연결](#에이전트와-도구-연결)
+[빠른 시작](#빠른-시작) · [벤치마크](#벤치마크) · [하드웨어 선택](#하드웨어-선택) · [에이전트 연결](#에이전트와-도구-연결) · [리눅스 RTX 3090 두 장](docs/LINUX_MULTIGPU.md)
 
 ## QALT의 작동 방식
 
@@ -114,7 +114,7 @@ cd QALT
 
 Windows에서 1214를 처음 설치한다면 위 빌드 명령 대신 `.\setup.ps1 -Build -DeepSeek1214`를 실행하세요. 새 설정에서는 1214를 기본 모델로 선택합니다. 기존 `qalt.json`은 그대로 둡니다. GGUF는 아래 B 단계에서 따로 준비하세요.
 
-이미 설치했다면 저장소 루트에서 다음 명령으로 [가속 패키지](https://github.com/kea9997/QALT/releases/tag/assets-1214-v1.0.0)만 받으세요. Python 3.11 이상이 필요합니다. Linux에서도 파일 설치와 검증이 가능합니다. [Linux 빌드 범위](docs/LINUX_MULTIGPU.md)는 CUDA 장치 점검까지입니다.
+이미 설치했다면 저장소 루트에서 다음 명령으로 [가속 패키지](https://github.com/kea9997/QALT/releases/tag/assets-1214-v1.0.0)만 받으세요. Python 3.11 이상이 필요합니다. 리눅스에서는 [RTX 3090 두 장 설치 안내](docs/LINUX_MULTIGPU.md)에 따라 모델 준비와 추론을 진행하세요.
 
 ```sh
 python src/install_1214.py
@@ -240,16 +240,24 @@ Qwen3.8은 GGUF 샤드 두 개를 순서대로 읽습니다. `mtp_dir`에 해당
 
 </details>
 
-<details>
-<summary>리눅스와 멀티 GPU 지원 현황</summary>
+## 리눅스와 멀티 GPU
 
-`bash build_linux.sh --universal`로 [CUDA 점검 프로그램](docs/LINUX_MULTIGPU.md)을 빌드합니다. 현재 추론은 윈도우에서 GPU 한 장으로 실행합니다. 리눅스 추론과 여러 GPU의 메모리 통합은 아직 검증하지 않았습니다.
+RTX 3090 24 GB 두 장에서는 [리눅스 설치 및 업데이트 안내](docs/LINUX_MULTIGPU.md)를 따르세요. 기본 엔진은 Wave 3 `turbo`이며 `speed`와 `split`도 선택할 수 있습니다. CUDA 13.2 경로를 `CUDA_HOME`에 지정하세요. 처음 설치할 때는 가속 파일을 받은 뒤 [GGUF 7개로 외부 폴더를 준비](linux3090/README.md#prepare-the-model)하세요.
 
-</details>
+```bash
+export DEPLOY="$HOME/qalt-3090"
+python3 src/install_1214.py
+# 최초 설치 시 여기서 모델을 준비하세요.
+python3 linux3090/stage.py "$DEPLOY"
+python3 linux3090/run.py "$DEPLOY" --check
+python3 linux3090/run.py "$DEPLOY"
+```
+
+스왑을 쓰지 않은 Wave 2의 최고 기록은 **48.35 tok/s**였고 `exact`는 **37.02 tok/s**였습니다. 별도 세션에서 Wave 3 기본값으로 36.28 tok/s를 기록했습니다. [옵션별 측정과 `--pin-mib` 주의사항](docs/LINUX_MULTIGPU.md#measured-decode-speed)을 확인하세요. 윈도우와 RTX 5090 실행 및 빌드 파일은 하나도 변경하지 않았습니다. [`verify_single.py`로 설치 전후 파일을 비교](linux3090/README.md#windows-verification)할 수 있습니다.
 
 ## 로드맵
 
-윈도우의 저장 장치 처리와 워커를 리눅스로 이식하고 단일 GPU의 출력 일치를 검증한 뒤, GPU 간 전송 성능과 장애 복구를 시험할 계획입니다.
+리눅스의 단일 GPU 출력 일치 여부를 검증하고 GPU 간 전송 성능과 장애 복구를 시험할 계획입니다.
 
 ## 기여 방법
 

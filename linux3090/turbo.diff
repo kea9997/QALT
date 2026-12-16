@@ -1,0 +1,1803 @@
+--- a/src/arch_deepseek41.hpp
++++ b/src/arch_deepseek41.hpp
+@@ -11 +10,0 @@
+-            d->graphs=true;
+@@ -36 +35 @@
+-        if(!d->draft||!d->layer)return 0;
++        if(!d->useDraft()||!d->layer)return 0;
+@@ -44,0 +44,8 @@
++    }
++    int chain(int token,int steps,double threshold,int* ids,float* probs){
++        std::lock_guard<std::mutex> lock(d->guard);
++        idle();
++        require(ids&&probs&&steps>=1&&steps<=3&&threshold>=0&&threshold<=1&&
++                status(nullptr,nullptr)==2&&d->pos+steps<=d->maxCtx,"invalid DeepSeek draft chain");
++        check(cudaSetDevice(0));
++        return d->draft->chain(d->pos,token,steps,threshold,ids,probs);
+@@ -66,0 +74,3 @@
++                    layer.peer.touch(r.id[k],d->t.epoch);
++                    // A temporary-only miss has no entry on either GPU.
++                    // Its permanent host copy still trains admission priority.
+@@ -70 +80 @@
+-            if(d->draft)d->draft->publish(d->d+i,d->pos+i,d->history[d->pos+i]);
++            if(d->useDraft())d->draft->publish(d->d+i,d->pos+i,d->history[d->pos+i]);
+@@ -84 +94,4 @@
+-        if(!rc&&d->t.turbo)d->t.mmq=p!=0;
++        if(!rc&&d->t.turbo){
++            d->t.mmq=p!=0;
++            d->draftEnabled=p!=0;
++        }
+--- a/src/arch_generic_gguf.cuh
++++ b/src/arch_generic_gguf.cuh
+@@ -584 +584 @@
+-        std::fprintf(stderr,"generic_gguf gpu_cache_mib=%llu ram_actual_mib=%llu gpu_experts=0 host_experts=0 timeline_bytes=%llu\n",
++        std::fprintf(stderr,"generic_gguf gpu_cache_mib=%lu ram_actual_mib=%lu gpu_experts=0 host_experts=0 timeline_bytes=%lu\n",
+--- a/src/arch_qwen_moe.cuh
++++ b/src/arch_qwen_moe.cuh
+@@ -157 +157 @@
+-        std::fprintf(stderr,"timeline_bytes=%llu gpu_cache_mib=%llu ram_actual_mib=%llu gpu_experts=%llu host_experts=%llu prewarm_s=%.3f\n",
++        std::fprintf(stderr,"timeline_bytes=%llu gpu_cache_mib=%lu ram_actual_mib=%lu gpu_experts=%lu host_experts=%lu prewarm_s=%.3f\n",
+@@ -478 +478 @@
+-        if(timer.enabled)std::fprintf(stderr,"ple_lookup n=%d host_ms=%.4f aligned_bytes=%llu\n",count,Timer::now()-start,gg.readBytes-bytes);
++        if(timer.enabled)std::fprintf(stderr,"ple_lookup n=%d host_ms=%.4f aligned_bytes=%lu\n",count,Timer::now()-start,gg.readBytes-bytes);
+--- a/src/compute.cuh
++++ b/src/compute.cuh
+@@ -1,0 +2 @@
++#include "fused_ffn.hpp"
+--- a/src/core.cu
++++ b/src/core.cu
+@@ -87,0 +88,16 @@
++struct GraphSegment {
++    cudaGraphExec_t exec{};
++    ~GraphSegment(){if(exec)cudaGraphExecDestroy(exec);}
++    template<class F> void run(cudaStream_t s,bool fast,F launch){
++        if(!fast){launch();return;}
++        if(!exec){
++            cudaGraph_t graph{};
++            check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
++            launch();
++            check(cudaStreamEndCapture(s,&graph));
++            auto rc=cudaGraphInstantiate(&exec,graph,0);
++            cudaGraphDestroy(graph);check(rc);
++        }
++        check(cudaGraphLaunch(exec,s));
++    }
++};
+@@ -90,0 +107 @@
++        if(!size)return;
+@@ -113,0 +131,9 @@
++    unsigned allocateCache(unsigned cap,size_t guard){
++        require(!data.ptr&&!data.host,"cache already allocated");
++        size_t free,total;check(cudaMemGetInfo(&free,&total));
++        require(free/MiB>=guard+4096,"insufficient GPU0 cache headroom");
++        unsigned mb=std::min<size_t>(cap,free/MiB-guard);
++        slots.resize(mb*MiB/unit);
++        check(cudaMalloc(&data.ptr,slots.size()*unit));
++        return mb;
++    }
+@@ -169,0 +196 @@
++#include "expert_snapshot.hpp"
+@@ -192,0 +220,27 @@
++    struct ActivationLink {Stream stream;Event qxReady;};
++    std::unique_ptr<ActivationLink> activationLink;
++    TurboFeatures features;
++    std::unique_ptr<ExpertSnapshot<N>[]> baseline;
++    void expertState(bool save){
++        require(dual&&stripe&&stripe->protect,"expert snapshot requires dual residency");
++        if(save){
++            auto snapshot=std::make_unique<ExpertSnapshot<N>[]>(L);
++            for(int l=0;l<L;l++)snapshot[l].save(stripe->layers[l]);
++            baseline=std::move(snapshot);
++            return;
++        }
++        require(bool(baseline),"save expert state before restore");
++        // reset() already drained compute, including all remote completions.
++        // Complete both reloads before publishing new lookup tables.
++        auto reload=[&](bool peer,cudaStream_t stream){
++            for(int l=0;l<L;l++)baseline[l].reload(stripe->layers[l],peer,[&](Byte* dst,const Byte* src,size_t bytes){
++                check(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyHostToDevice,stream));
++            });
++            check(cudaStreamSynchronize(stream));
++        };
++        try{
++            reload(false,transfer);
++            {SecondaryScope scope;reload(true,dual->aux->copy);}
++            for(int l=0;l<L;l++)baseline[l].publish(stripe->layers[l],dual->weights[l]);
++        }catch(...){poisoned=true;throw;}
++    }
+@@ -205 +259 @@
+-    bool turbo=false;
++    bool turbo=false,fixedRouting=false;
+@@ -470,0 +525,20 @@
++extern "C" int qalt_draft_chain(ArchRunner* r,int token,int steps,double threshold,int* ids,float* probs){
++    return invokeRunner(r,[&]{
++        auto ds=dynamic_cast<arch_deepseek41*>(r);
++        require(ds,"expected DeepSeek draft chain");
++        return ds->chain(token,steps,threshold,ids,probs);
++    });
++}
++extern "C" int qalt_ram_tau(ArchRunner* r,float value){
++    return invokeRunner(r,[&]{
++        auto ds=dynamic_cast<arch_deepseek41*>(r);
++        require(ds,"expected DeepSeek policy");
++        std::lock_guard<std::mutex> lock(ds->d->guard);
++        ds->idle();
++        auto& policy=ds->d->t.stripe->policy;
++        if(policy.floor!=2)return 0;
++        require(value>=.35f&&value<=.70f,"invalid fast RAM threshold");
++        policy.ram=value;
++        return 0;
++    });
++}
+@@ -502,0 +577,28 @@
++extern "C" int qalt_turbo_expert_state(ArchRunner* r,int save){
++    return invokeRunner(r,[&](){
++        auto a=dynamic_cast<arch_deepseek41*>(r);
++        require(a&&(save==0||save==1),"invalid expert state operation");
++        auto& d=*a->d;
++        std::lock_guard<std::mutex> lock(d.guard);
++        a->idle();
++        require(!d.pos,"reset before expert state operation");
++        check(cudaSetDevice(0));
++        d.t.expertState(save!=0);
++        return 0;
++    });
++}
++// Apply overrides only after reset. Return the effective mask, including
++// eligibility constraints. A null runner queries the supported bits.
++extern "C" int qalt_turbo_features(ArchRunner* r,unsigned mask,unsigned values){
++    if(!r&&!mask&&!values)return TurboFeatures::All;
++    return invokeRunner(r,[&](){
++        auto a=dynamic_cast<arch_deepseek41*>(r);
++        require(a&&a->d->t.dual,"Turbo features unavailable");
++        auto& d=*a->d;
++        std::lock_guard<std::mutex> lock(d.guard);
++        a->idle();
++        require(!d.pos,"reset before changing Turbo features");
++        check(cudaSetDevice(0));
++        return d.configureFeatures(mask,values);
++    });
++}
+@@ -543,0 +646,31 @@
++
++// Keep qalt_speed_metrics at 14 words for existing clients. Query the new
++// vector length without an engine so --check never creates a CUDA context.
++extern "C" int qalt_turbo_metrics(ArchRunner* r,uint64_t* out,int words){
++    constexpr int count=23;
++    if(!r&&!out&&!words)return count;
++    return invokeRunner(r,[&](){
++        auto a=dynamic_cast<arch_deepseek41*>(r);
++        require(a&&a->d->t.dual&&out&&(words==count||words==22||words==18),"invalid turbo metrics buffer");
++        a->idle();
++        auto& v=*a->d->t.dual;
++        v.collect();
++        if(words==count)out[22]=v.readbackBytes;
++        if(words>=22){
++            out[18]=v.admissions[0];out[19]=v.admissions[1];
++            out[20]=v.adaptive[0];out[21]=v.adaptive[1];
++        }
++        out[0]=v.pinned;out[1]=v.pageable;
++        out[2]=v.miss[0];out[3]=v.miss[1];
++        std::copy_n(v.hist,4,out+4);
++        out[8]=v.hits[0];out[9]=v.hits[1];
++        out[10]=v.pinnedH2D;out[11]=v.pageableH2D;
++        for(int i=0;i<2;i++){
++            auto p=i?v.aux->times.get():v.times.get();
++            out[12+3*i]=p?p->dmaNs:0;
++            out[13+3*i]=p?p->waitNs:0;
++            out[14+3*i]=p?p->overlapNs:0;
++        }
++        return 0;
++    });
++}
+--- a/src/decoder.cuh
++++ b/src/decoder.cuh
+@@ -5,0 +6 @@
++#include "split_head.cuh"
+@@ -38,0 +40,2 @@
++    bool draftEnabled=true;
++    bool useDraft()const{return draftEnabled&&bool(draft);}
+@@ -62,0 +66,4 @@
++    std::unique_ptr<SplitHead> split;
++    std::vector<int> shortlist;
++    bool canSplit=false,draftScratch=false;
++    static constexpr size_t draftBytes=eagle::Short*HeadRow;
+@@ -68 +75,11 @@
+-    GraphSegment prefix[2][B][L],suffix[2][B][L];
++    RoutingGraphs routing;
++    RoutingGraphs* routeGraphs(){
++        return graphs&&t.fixedRouting&&t.features.has(TurboFeatures::RouteGraph|TurboFeatures::SharedGraph)?&routing:nullptr;
++    }
++    bool fuseFFN()const{
++        return t.features.has(TurboFeatures::FusedFFN)&&!trace.is_open()&&!dump&&!t.prof.events[0]&&
++               (!t.dual||(!t.dual->times&&t.dual->policy!=2));
++    }
++    bool fixedMMQ()const{return t.mmq&&t.features.has(TurboFeatures::FixedMMQ);}
++    int attentionKey()const{return fixedMMQ()?2:int(t.mmq);}
++    GraphSegment prefix[3][B][L],suffix[3][B][L];
+@@ -162 +179 @@
+-    Decoder(const char* root,const char* pack,unsigned v,const char* capture,int ctx):t(root,v,256),maxCtx(ctx),store(ctx),history(ctx){
++    Decoder(const char* root,const char* pack,unsigned v,const char* capture,int ctx):t(root,0,256),maxCtx(ctx),store(ctx),history(ctx){
+@@ -212 +229,9 @@
+-        head=load("output",13,D,V);
++        const bool eagleOn=GetEnvironmentVariableW(L"TC_EAGLE",nullptr,0)!=0;
++        if(eagleOn)shortlist=eagle::Draft::shortlist();
++        if(getenv("QALT_DUAL_ENGINE"))t.features.configure();
++        canSplit=getenv("QALT_DUAL_ENGINE")&&getenv("TC_PREWARM_RAM")&&getenv("TC_LAYER_PREFILL")&&
++                 getenv("TC_TENSOR_PREFILL")&&!spark&&!getenv("TC_BLAS");
++        if(canSplit&&t.features.has(TurboFeatures::SplitHead)){
++            split=std::make_unique<SplitHead>(t.index,ref("output",13,D,V),shortlist);
++            head=split->weights.ptr;
++        }else head=load("output",13,D,V);
+@@ -214 +239 @@
+-        if(GetEnvironmentVariableW(L"TC_EAGLE",nullptr,0)){
++        if(eagleOn){
+@@ -218 +243 @@
+-            draft=std::make_unique<eagle::Draft>(embeddings.ptr,head,out_norm,t.compute.s,share);
++            draft=std::make_unique<eagle::Draft>(embeddings.ptr,head,out_norm,t.compute.s,share,shortlist,bool(split));
+@@ -244,0 +270,12 @@
++        if(GetEnvironmentVariableW(L"TC_LAYER_PREFILL",nullptr,0)){
++            require(!spark&&!dump&&!t.mmq&&!t.prof.events[0]&&!t.cpuLimit,"unsupported layer prefill configuration");
++            if(draft)promptTaps=std::make_unique<Arena>(DraftTail*2*D*sizeof(float));
++            layer=std::make_unique<LayerPrefill>(t);
++            if(draft&&layer->tc){
++                static_assert(eagle::WeightBytes<=TensorPrefill::spaceBytes);
++                draft->stageWeights(layer->tc->space.ptr);
++            }
++        }
++        // Size after attention, head, KV and prefill allocations. Reserve a
++        // little extra for allocator granularity and lazy graph metadata.
++        v=t.gpu.allocateCache(v,cacheGuardMiB(GetEnvironmentVariableW(L"TC_ROOMY",nullptr,0)!=0));
+@@ -261,9 +298 @@
+-        if(GetEnvironmentVariableW(L"TC_LAYER_PREFILL",nullptr,0)){
+-            require(!spark&&!dump&&!t.mmq&&!t.prof.events[0]&&!t.cpuLimit,"unsupported layer prefill configuration");
+-            if(draft)promptTaps=std::make_unique<Arena>(DraftTail*2*D*sizeof(float));
+-            layer=std::make_unique<LayerPrefill>(t);
+-            if(draft&&layer->tc){
+-                static_assert(eagle::WeightBytes<=TensorPrefill::spaceBytes);
+-                draft->stageWeights(layer->tc->space.ptr);
+-            }
+-        }
++        if(layer)layer->bind(t);
+@@ -273,0 +303 @@
++        if(t.dual)configureFeatures(0,0);
+@@ -282 +312 @@
+-        require(free>=(GetEnvironmentVariableW(L"TC_ROOMY",nullptr,0)?576:1536)*MiB,"insufficient VRAM headroom");
++        require(free>=(GetEnvironmentVariableW(L"TC_ROOMY",nullptr,0)?704:1536)*MiB,"insufficient VRAM headroom");
+@@ -296 +326 @@
+-        std::fprintf(stderr,"engram_reads=%llu engram_hits=%llu engram_extra_probes=%llu engram_coalesced=%llu\n",
++        std::fprintf(stderr,"engram_reads=%lu engram_hits=%lu engram_extra_probes=%lu engram_coalesced=%lu\n",
+@@ -304 +334 @@
+-        if(t.mmq&&q!=30)return fastDense(w,x,y,n,m,q,1,sizeof(State)/4,(Q81*)quant.ptr,t.compute);
++        if(t.mmq&&q!=30)return fastDense(w,x,y,n,m,q,1,sizeof(State)/4,(Q81*)quant.ptr,t.compute,fixedMMQ());
+@@ -335 +365 @@
+-        if(t.mmq&&q!=30)return fastDense(w,x,y,n,m,q,rows,sizeof(State)/4,(Q81*)quant.ptr,t.compute);
++        if(t.mmq&&q!=30)return fastDense(w,x,y,n,m,q,rows,sizeof(State)/4,(Q81*)quant.ptr,t.compute,fixedMMQ());
+@@ -343,0 +374,40 @@
++    int configureFeatures(unsigned mask,unsigned values){
++        using F=TurboFeatures;
++        unsigned active=t.features.resolve(mask,values);
++        if(!graphs||!t.fixedRouting)active&=~(F::RouteGraph|F::SharedGraph|F::GraphD2H);
++        if(!t.dual->policy)active&=~F::EarlySend;
++        if(t.dual->policy==2||t.dual->times||trace.is_open()||dump||t.prof.events[0])active&=~F::FusedFFN;
++        if(active&F::EarlySend){
++            if(!t.activationLink)t.activationLink=std::make_unique<Twin::ActivationLink>();
++        }
++        bool packed=active&F::SplitHead;
++        if(packed&&!split){
++            require(canSplit,"split head unavailable");
++            split=std::make_unique<SplitHead>(head,layer->work.ptr,shortlist,t.compute);
++        }
++        if(!draft||!canSplit)active&=~F::PackedDraft;
++        if(draft){
++            // The startup layout never changes. An indexed FP32 shortlist
++            // can use either layout, independently of verifier sharding.
++            bool residentPacked=split&&split->weights.ptr;
++            draft->packedDraft=active&F::PackedDraft;
++            draft->contiguous=residentPacked;
++            draft->head=draft->packedDraft&&!residentPacked?layer->work.ptr:head;
++            draft->fixedMMQ=active&F::FixedMMQ;
++        }
++        t.features.active=active;
++        return int(active);
++    }
++    void predictHead(int count,bool full){
++        auto ids=(int*)deviceWinners.ptr;
++        bool packed=t.features.has(TurboFeatures::SplitHead);
++        auto local=split?split->prepare(packed,head,layer->work.ptr,t.compute):head;
++        if(!packed){
++            matrix(local,d->x,d->head,D,V,count);
++            greedy<<<count,512,0,t.compute>>>(d,ids);
++            return;
++        }
++        static_assert(CHUNK*sizeof(Work)>=ShardBytes);
++        auto scratch=t.dual->policy?nullptr:layer->work.ptr;
++        split->run(*t.dual,local,d,count,t.mmq,fixedMMQ(),(Q81*)quant.ptr,ids,full,t.compute,scratch);
++    }
+@@ -348 +418 @@
+-        prefix[t.mmq][rows-1][l].run(s,graphs,[&]{
++        prefix[attentionKey()][rows-1][l].run(s,graphs,[&]{
+@@ -399 +469 @@
+-        suffix[t.mmq][rows-1][l].run(s,graphs,[&]{
++        suffix[attentionKey()][rows-1][l].run(s,graphs,[&]{
+@@ -439,2 +509 @@
+-            project(head,d->x,d->head,D,V);
+-            greedy<<<1,512,0,s>>>(d);
++            predictHead(1,true);
+@@ -477,3 +546,4 @@
+-            window.run(t,d,l,count,reports);
+-            expand<<<dim3(20,count),256,0,s>>>(d->h,&d->b,d->ff,sizeof(State)/4);
+-            if(l>=37&&(spark||(draft&&l<39)||(dump&&dump->multi&&predict)))
++            bool fused=fuseFFN();
++            window.run(t,d,l,count,reports,routeGraphs(),fused);
++            if(!fused)expand<<<dim3(20,count),256,0,s>>>(d->h,&d->b,d->ff,sizeof(State)/4);
++            if(l>=37&&(spark||(useDraft()&&l<39)||(dump&&dump->multi&&predict)))
+@@ -484 +554 @@
+-        if(!predict&&!draft){check(cudaStreamSynchronize(s));pos+=count;return count;}
++        if(!predict&&!useDraft()){check(cudaStreamSynchronize(s));pos+=count;return count;}
+@@ -493 +563 @@
+-        matrix(head,d->x,d->head,D,V,count);
++        predictHead(count,logits||scoreOnly);
+@@ -495 +564,0 @@
+-        greedy<<<count,512,0,s>>>(d,(int*)deviceWinners.ptr);
+@@ -516 +585 @@
+-        if(draft)for(int i=0;i<kept;i++)draft->commit(d+i,pos+i,tokens[i]);
++        if(useDraft())for(int i=0;i<kept;i++)draft->commit(d+i,pos+i,tokens[i]);
+@@ -522,0 +592,5 @@
++        if(split)split->releaseCache(layer->work.ptr,s);
++        if(draftScratch){
++            check(cudaMemsetAsync(layer->work.ptr,0,draftBytes,s));
++            draftScratch=false;
++        }
+@@ -561 +635 @@
+-            int seed=draft&&n==count?std::min(count,DraftTail):0;
++            int seed=useDraft()&&n==count?std::min(count,DraftTail):0;
+@@ -615,2 +689,6 @@
+-        project(head,d->x,d->head,D,V);
+-        greedy<<<1,512,0,s>>>(d);
++        // A split projection already packs the shortlist into this address.
++        if(useDraft()&&draft->packedDraft&&!draft->contiguous&&!t.features.has(TurboFeatures::SplitHead)){
++            reorderHead<false><<<eagle::Short,256,0,s>>>(layer->work.ptr,head,draft->a->ids);
++            draftScratch=true;
++        }
++        predictHead(1,logits||!tracePath.empty());
+@@ -633 +711 @@
+-    int step(int token,bool predict,TwinResult* out){
++    int step(int token,bool predict,TwinResult* out,bool full=false){
+@@ -653 +731,7 @@
+-            t.run(l,d->x,d->ff,out[l],true,!trace.is_open());
++            bool fused=t.dual&&fuseFFN();
++            if(t.dual){
++                out[l]={};
++                Window window;
++                window.run(t,d,l,1,out,routeGraphs(),fused);
++                if(trace.is_open())check(cudaStreamSynchronize(s));
++            }else t.run(l,d->x,d->ff,out[l],true,!trace.is_open());
+@@ -663,2 +747,2 @@
+-            expand<<<20,256,0,s>>>(d->h,&d->b,d->ff);
+-            if(l>=37&&(spark||(draft&&l<39)||(dump&&dump->multi&&predict)))tap_mean<<<20,256,0,s>>>(d,l-37);
++            if(!fused)expand<<<20,256,0,s>>>(d->h,&d->b,d->ff);
++            if(l>=37&&(spark||(useDraft()&&l<39)||(dump&&dump->multi&&predict)))tap_mean<<<20,256,0,s>>>(d,l-37);
+@@ -668 +752 @@
+-        if(!predict&&!draft){check(cudaStreamSynchronize(s));t.prof.flush(pos-1,out);return -2;}
++        if(!predict&&!useDraft()){check(cudaStreamSynchronize(s));t.prof.flush(pos-1,out);return -2;}
+@@ -671 +755 @@
+-        if(draft){
++        if(useDraft()){
+@@ -676,2 +760 @@
+-        project(head,d->x,d->head,D,V);
+-        greedy<<<1,512,0,s>>>(d);
++        predictHead(1,full||!tracePath.empty());
+@@ -700,21 +783 @@
+-        check(cudaSetDevice(0));size_t free,total;check(cudaMemGetInfo(&free,&total));
+-        const size_t reserve=(GetEnvironmentVariableW(L"TC_MTP",nullptr,0)?7736-9*(SLOTS-sparkSlots())*mxsize/MiB:6124)
+-            +(GetEnvironmentVariableW(L"TC_LAYER_PREFILL",nullptr,0)?220:4)
+-            +(GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)?1060:0)
+-            +32+(Banks::bytes(ctx)+MiB-1)/MiB
+-            +(GetEnvironmentVariableW(L"TC_EAGLE",nullptr,0)?
+-                (GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)&&
+-                 GetEnvironmentVariableW(L"TC_LAYER_PREFILL",nullptr,0)?24:192):0)
+-            +(GetEnvironmentVariableW(L"TC_BLAS",nullptr,0)?2920:0)
+-            -(GetEnvironmentVariableW(L"TC_ROOMY",nullptr,0)?940:0);
+-        require(free/MiB>=reserve+4096,"insufficient free VRAM for attention and cache");
+-        // WDDM can report a transient, reduced local budget on first use.
+-        // Probe only the already affordable working set, then size from
+-        // the refreshed CUDA budget. Never assume the adapter is exclusive.
+-        if(GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)&&
+-           free/MiB<reserve+16500&&total/MiB>=reserve+16500){
+-            { Arena probe(6144*MiB); }
+-            check(cudaMemGetInfo(&free,&total));
+-            require(free/MiB>=reserve+4096,"insufficient refreshed VRAM budget");
+-        }
+-        v=std::min(v,unsigned(free/MiB-reserve));
++        check(cudaSetDevice(0));
+@@ -732 +795 @@
+-        if(n==1)d->step(ids[0],true,rows);
++        if(n==1)d->step(ids[0],true,rows,true);
+--- /dev/null
++++ b/src/draft_chain.hpp
+@@ -0,0 +1,13 @@
++#pragma once
++namespace tc {
++// Return attempted steps, including any final below-threshold result, so
++// callers can price the work and retain the legacy confidence semantics.
++template<class Next>
++int draftChain(int token,int steps,double threshold,int* ids,float* probs,Next next){
++    for(int k=0;k<steps;k++){
++        token=ids[k]=next(token,k,probs+k);
++        if(probs[k]<threshold||token==1)return k+1;
++    }
++    return steps;
++}
++}
+--- a/src/eagle.cuh
++++ b/src/eagle.cuh
+@@ -1,0 +2 @@
++#include "draft_chain.hpp"
+@@ -10,0 +12 @@
++    Q81 headInput[D/32];
+@@ -136 +138 @@
+-__global__ void headLogits(Scratch* a,const Byte* head){
++__global__ void headLogits(Scratch* a,const Byte* head,bool packed){
+@@ -138 +140 @@
+-    float f=rowdot<13>(head,a->hidden,D,a->ids[i]);
++    float f=rowdot<13>(head,a->hidden,D,packed?i:a->ids[i]);
+@@ -182 +184,3 @@
+-    GraphSegment anchor,recurrent,seedGraph;
++    GraphSegment anchor[4],recurrent[4],seedGraph;
++    bool fixedMMQ=false,packedDraft=false;
++    int graphKey()const{return packedDraft?(fixedMMQ?3:2):int(contiguous);}
+@@ -190 +194,13 @@
+-    Draft(const Byte* embedding,const Byte* head,const float* final,cudaStream_t s,bool shared=false):
++    static std::vector<int> shortlist(){
++        auto list=path(L"TC_EAGLE_LIST");
++        require(std::filesystem::file_size(list)==Short*4,"bad shortlist size");
++        std::ifstream lf(list,std::ios::binary);
++        std::vector<int> ids(Short);
++        require(bool(lf.read((char*)ids.data(),Short*4)),"shortlist read failure");
++        std::vector<bool> seen(V);
++        for(int i:ids){require(i>=0&&i<V&&!seen[i],"invalid draft ID");seen[i]=true;}
++        return ids;
++    }
++    bool contiguous=false;
++    Draft(const Byte* embedding,const Byte* head,const float* final,cudaStream_t s,bool shared,
++          const std::vector<int>& ids,bool packed):
+@@ -192 +208 @@
+-        embedding(embedding),head(head),final(final),stream(s){
++        embedding(embedding),head(head),final(final),stream(s),contiguous(packed){
+@@ -209,7 +224,0 @@
+-        auto list=path(L"TC_EAGLE_LIST");
+-        require(std::filesystem::file_size(list)==Short*4,"bad shortlist size");
+-        std::ifstream lf(list,std::ios::binary);
+-        std::vector<int> ids(Short);
+-        require(bool(lf.read((char*)ids.data(),Short*4)),"shortlist read failure");
+-        std::vector<bool> seen(V);
+-        for(int i:ids){require(i>=0&&i<V&&!seen[i],"invalid draft ID");seen[i]=true;}
+@@ -243 +252,2 @@
+-        headLogits<<<Short/4,128,0,stream>>>(a,head);
++        if(packedDraft)fastDense(head,a->hidden,a->logits,D,Short,13,1,D,a->headInput,stream,fixedMMQ);
++        else headLogits<<<Short/4,128,0,stream>>>(a,head,contiguous);
+@@ -260 +270 @@
+-        if(step)recurrent.run(stream,true,[&]{run<false>();});
++        if(step)recurrent[graphKey()].run(stream,true,[&]{run<false>();});
+@@ -262 +272 @@
+-            anchor.run(stream,true,[&]{run<true>();});
++            anchor[graphKey()].run(stream,true,[&]{run<true>();});
+@@ -273,0 +284,5 @@
++    int chain(int pos,int token,int steps,double threshold,int* ids,float* probs){
++        return draftChain(token,steps,threshold,ids,probs,[&](int x,int k,float* p){
++            return next(pos,x,k,nullptr,p);
++        });
++    }
+@@ -290,2 +305,2 @@
+-            if(j)recurrent.run(stream,true,[&]{run<false>();});
+-            else anchor.run(stream,true,[&]{run<true>();});
++            if(j)recurrent[graphKey()].run(stream,true,[&]{run<false>();});
++            else anchor[graphKey()].run(stream,true,[&]{run<true>();});
+--- a/src/expert_cache.hpp
++++ b/src/expert_cache.hpp
+@@ -10,0 +11,5 @@
++    int capacityFor(uint64_t epoch)const{
++        int n=0;
++        for(auto& x:slots)n+=x.id<0||(!fixed[x.id]&&x.used!=epoch);
++        return n;
++    }
+@@ -29 +34,8 @@
+-    int put(int id,uint64_t epoch,TwinResult* result=nullptr){
++    // Reserve a resident hit for this window without training on drafts.
++    int protect(int id,uint64_t epoch,bool tentative,uint64_t& age){
++        if(!tentative)return touch(id,epoch);
++        int i=loc[id];
++        if(i>=0){age=slots[i].used;slots[i].used=epoch;}
++        return i;
++    }
++    int chooseVictim(uint64_t epoch)const{
+@@ -39,0 +52,4 @@
++        return choice;
++    }
++    int put(int id,uint64_t epoch,TwinResult* result=nullptr,int* evicted=nullptr){
++        int choice=chooseVictim(epoch);
+@@ -41,0 +58 @@
++        if(evicted)*evicted=slot.id;
+@@ -44,0 +62,8 @@
++    }
++    Byte* admitPeer(int id,uint64_t epoch,TwinResult& report,
++                    const std::vector<Byte*>& storage,const Byte** weights){
++        int old;
++        int slot=put(id,epoch,&report,&old);
++        if(old>=0)weights[old]=nullptr;
++        weights[id]=storage[slot];
++        return storage[slot];
+@@ -52 +77,2 @@
+-            auto status=cudaMallocHost(&allocation,bytes+4095);
++            // cudaMallocHost equivalent with explicit portability across both devices.
++            auto status=cudaHostAlloc(&allocation,bytes+4095,cudaHostAllocPortable);
+@@ -58 +84 @@
+-            if(status!=cudaErrorMemoryAllocation)check(status);
++            if(status!=cudaErrorMemoryAllocation&&status!=cudaErrorOperatingSystem)check(status);
+--- /dev/null
++++ b/src/expert_snapshot.hpp
+@@ -0,0 +1,30 @@
++#pragma once
++namespace tc {
++// A/B only. Permanent GPU rows never move. Every mutable row has a
++// permanent host copy, so a snapshot needs only indices and LFU state.
++template<int Experts> struct ExpertSnapshot {
++    ExpertTier<Experts> primary,secondary,host;
++    bool seen[Experts]{};
++    template<class Layer> void save(const Layer& r){
++        primary=r.entries;secondary=r.peer;host=r.host;
++        std::copy_n(r.seen,Experts,seen);
++    }
++    template<class Layer,class Copy> void reload(Layer& r,bool peer,Copy copy)const{
++        auto& before=peer?secondary:primary;
++        auto& now=peer?r.peer:r.entries;
++        require(now.size()==before.size(),"expert tier resized");
++        for(size_t i=0;i<before.size();++i){
++            int id=before.slots[i].id;
++            if(now.slots[i].id==id)continue;
++            require(id>=0&&!before.fixed[id]&&r.host.loc[id]>=0,"missing snapshot backing");
++            copy(peer?r.peerSlot[i]:r.device+i*r.bytes,r.cpuPtr(r.host.loc[id]),r.bytes);
++        }
++    }
++    template<class Layer> void publish(Layer& r,const Byte** weights)const{
++        r.entries=primary;r.peer=secondary;r.host=host;
++        std::copy_n(seen,Experts,r.seen);
++        for(int id=0;id<Experts;++id)
++            weights[id]=secondary.loc[id]<0?nullptr:r.peerSlot[secondary.loc[id]];
++    }
++};
++}
+--- /dev/null
++++ b/src/fused_ffn.hpp
+@@ -0,0 +1,25 @@
++#pragma once
++#include <cmath>
++namespace tc {
++#ifdef __CUDACC__
++#define FFN_INLINE __host__ __device__ __forceinline__
++#else
++#define FFN_INLINE inline
++#endif
++template<int Dim,int Slots,bool selected,class Mixing>
++FFN_INLINE void finishElement(float* h,const Mixing& mix,const float* parts,const float* weights,int i){
++    float y=parts[Slots*Dim+i];
++    for(int e=0;e<Slots;e++)if(!selected||weights[e]>0)
++        y=fmaf(parts[e*Dim+i],weights[e],y);
++    float z[4];
++    for(int j=0;j<4;j++)z[j]=h[j*Dim+i];
++    for(int k=0;k<4;k++){
++        // sm_86 nvcc 13.2 contracts expand's post*y + z[0]*comb[k]
++        // by rounding the residual product first. Preserve that choice.
++        float v=fmaf(mix.post[k],y,z[0]*mix.comb[k]);
++        for(int j=1;j<4;j++)v=fmaf(z[j],mix.comb[j*4+k],v);
++        h[k*Dim+i]=v;
++    }
++}
++#undef FFN_INLINE
++}
+--- /dev/null
++++ b/src/head_plan.hpp
+@@ -0,0 +1,44 @@
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++#include <vector>
++namespace tc {
++// The first half starts with the checkpoint shortlist in its original order.
++inline std::vector<int> headOrder(int vocab,const std::vector<int>& shortlist){
++    if(vocab%2||shortlist.size()>size_t(vocab/2))throw std::invalid_argument("bad head size");
++    std::vector<bool> seen(vocab);
++    std::vector<int> ids=shortlist;
++    ids.reserve(vocab);
++    for(int id:shortlist){
++        if(id<0||id>=vocab||seen[id])throw std::invalid_argument("invalid shortlist");
++        seen[id]=true;
++    }
++    for(int i=0;i<vocab;i++)if(!seen[i])ids.push_back(i);
++    return ids;
++}
++struct HeadChoice {float value;int id;};
++static_assert(sizeof(HeadChoice)==8);
++#ifdef __CUDACC__
++#define HEAD_INLINE __host__ __device__ __forceinline__
++#else
++#define HEAD_INLINE inline
++#endif
++HEAD_INLINE HeadChoice headCandidate(float value,int id){
++#ifdef __CUDA_ARCH__
++    bool valid=isfinite(value);
++#else
++    bool valid=std::isfinite(value);
++#endif
++    return {value,valid?id:-1};
++}
++HEAD_INLINE HeadChoice headBest(HeadChoice a,HeadChoice b){
++    if(a.id<0)return a;
++    if(b.id<0)return b;
++    return b.value>a.value||(b.value==a.value&&b.id<a.id)?b:a;
++}
++HEAD_INLINE void scatterLogit(float* dst,const float* src,const int* ids,int i){
++    dst[ids[i]]=src[i];
++}
++#undef HEAD_INLINE
++}
+--- a/src/layer_prefill.cuh
++++ b/src/layer_prefill.cuh
+@@ -101,3 +101,15 @@
+-    const bool warmPeer=getenv("QALT_WARM_PEER")&&getenv("QALT_KEEP_ALL");
+-    int nonPrimary[L]{};
+-    int rank=0;
++    const bool dualMode=getenv("QALT_DUAL_ENGINE")!=nullptr;
++    auto fileHandle=pool.disks[0].file;
++    std::vector<SecondaryLoad> loads1;
++    std::vector<Byte**> slots1;
++    if(dualMode){
++        require(pool.count==1&&fill&&pool.extraCount>=K,"turbo requires full single-map residency");
++        size_t capacity=qalt_secondary_allocate(fileHandle);
++        t.dual=std::make_unique<DualExperts>();
++        pool.allocateHost(capacity,order.data());
++        pool.protect=true;
++    }
++    // Preserve speed's logical RAM budget (40960 + 55296 MiB), independent
++    // of the physical GPU1 pool, pinned quota, and backed primary tail.
++    unsigned logicalCap=turboOption("QALT_LOGICAL_HOT_CAP",N,N);
++    int rank=0,ordinal[L]{},fixed=0,backed=0,peerBacked=0;
+@@ -108,2 +120,3 @@
+-        if(warmPeer&&g[l]>=int(layer.entries.size())){
+-            const int j=nonPrimary[l]++;
++        int index=ordinal[l]++,primary=int(layer.entries.size());
++        Byte *src=nullptr,*dst=nullptr;
++        if(dualMode){
+@@ -111,7 +124,28 @@
+-            layer.logicalHost[id]=j<int(layer.host.size());
+-            // Give GPU1 the next most popular experts instead of the tail.
+-            // Quotas per layer preserve the number and sizes of all allocations.
+-            if(j<N-int(layer.entries.size())-int(layer.host.size()))continue;
+-        }
+-        Byte *src,*dst=nullptr;
+-        if((fill||ng<1700)&&g[l]<int(layer.entries.size())){
++            int j=index-primary;
++            int logical=std::min<int>(logicalCap,96256*MiB/L/layer.bytes);
++            layer.logicalHost[id]=j>=0&&j<logical;
++            if(j>=0&&j<int(layer.peer.size())){
++                bool fixedPeer=j<int(layer.peer.size())-layer.peerBacking;
++                int slot=layer.peer.put(id,epoch);
++                layer.peer.fixed[id]=fixedPeer;
++                if(!fixedPeer){
++                    src=layer.cpuPtr(layer.host.put(id,epoch));
++                    ++nh;++peerBacked;hostBytes+=layer.bytes;
++                }
++                slots1.push_back(&layer.peerSlot[slot]);
++                loads1.push_back({layer.start[0]+id*layer.bytes,layer.bytes,src});
++                if(fixedPeer)continue;
++            }
++            if(j<0){
++                dst=layer.device+layer.entries.put(id,epoch)*layer.bytes;
++                ++ng;deviceBytes+=layer.bytes;
++                if(j < -layer.backing){
++                    layer.entries.fixed[id]=true;++fixed;
++                    src=pool.buffer()+used*stride;
++                }else ++backed;
++            }
++            if(!src){
++                src=layer.cpuPtr(layer.host.put(id,epoch));
++                ++nh;hostBytes+=layer.bytes;
++            }
++        }else if((fill||ng<1700)&&g[l]<primary){
+@@ -121 +155 @@
+-        }else if((fill||nh<4400)&&h[l]<int(layer.host.size())&&(local||hostBytes+layer.bytes<=42*1024*MiB)){
++        }else if(h[l]<int(layer.host.size())){
+@@ -130,65 +164,19 @@
+-    if(getenv("QALT_SECOND_MIB")&&pool.count==1){
+-        std::vector<uint64_t> positions,sizes;
+-        for(int x:order){
+-            auto& layer=pool.layers[x/N];int id=x%N;
+-            if(layer.entries.loc[id]>=0||layer.host.loc[id]>=0)continue;
+-            positions.push_back(layer.start[0]+id*layer.bytes);sizes.push_back(layer.bytes);
+-        }
+-        auto fileHandle=pool.disks[0].file;
+-        qalt_secondary(fileHandle,positions,sizes);
+-        if(getenv("QALT_DUAL_ENGINE")){
+-            auto dual=std::make_unique<DualExperts>();
+-            int resident=0,mirrored=0;
+-            {
+-                SecondaryScope scope;
+-                // The initial primary GPU and RAM populations are disjoint.
+-                // Preserve the vulnerable tail of the primary LFU in spare
+-                // secondary storage before any prompt can evict those slots.
+-                const char* layout=std::getenv("QALT_DUAL_MIRROR");
+-                if(!layout||std::string(layout)=="victims"){
+-                    std::vector<Byte> temp(stride);
+-                    int maxSlots=0;
+-                    for(auto& layer:pool.layers)
+-                        maxSlots=std::max(maxSlots,int(layer.entries.size()));
+-                    bool full=false;
+-                    for(int slot=maxSlots-1;slot>=0&&!full;slot--)for(auto& layer:pool.layers){
+-                        if(slot>=int(layer.entries.size()))continue;
+-                        int id=layer.entries.slots[slot].id;
+-                        if(id<0)continue;
+-                        check(cudaSetDevice(0));
+-                        check(cudaMemcpy(temp.data(),layer.device+slot*layer.bytes,layer.bytes,cudaMemcpyDeviceToHost));
+-                        check(cudaSetDevice(1));
+-                        if(!qalt_secondary_mirror(fileHandle,layer.start[0]+id*layer.bytes,temp.data(),layer.bytes)){
+-                            full=true;break;
+-                        }
+-                        mirrored++;
+-                    }
+-                }
+-                for(int x:order){
+-                    int l=x/N,id=x%N;
+-                    auto& layer=pool.layers[l];
+-                    auto at=layer.start[0]+id*layer.bytes;
+-                    int slot=layer.host.loc[id];
+-                    if(slot>=0&&qalt_secondary_mirror(fileHandle,at,layer.cpuPtr(slot),layer.bytes))mirrored++;
+-                    auto ptr=qalt_secondary_lookup(fileHandle,at,layer.bytes);
+-                    dual->weights[l][id]=ptr;
+-                    if(ptr)resident++;
+-                }
+-            }
+-            require(resident>0,"dual: no GPU1 experts");
+-            std::fprintf(stderr,"dual_resident=%d mirrored=%d\n",resident,mirrored);
+-            // After warming, every ID must have backing. Keep the sole copy
+-            // of a primary expert pinned; only backed slots may be evicted.
+-            pool.protect=getenv("QALT_KEEP_ALL")!=nullptr;
+-            if(pool.protect){
+-                int fixed=0;
+-                for(int l=0;l<L;l++)for(int id=0;id<N;id++){
+-                    auto& layer=pool.layers[l];
+-                    if(layer.host.loc[id]>=0||dual->weights[l][id])continue;
+-                    require(layer.entries.loc[id]>=0,"incomplete expert coverage");
+-                    layer.entries.fixed[id]=true;fixed++;
+-                }
+-                std::fprintf(stderr,"all_resident=%d primary_fixed=%d\n",L*N,fixed);
+-            }
+-            t.dual=std::move(dual);
+-        }
++    if(dualMode){
++        // flush() completed the permanent RAM copies before GPU1 reads them.
++        qalt_secondary(fileHandle,loads1);
++        for(size_t i=0;i<loads1.size();++i)*slots1[i]=loads1[i].device;
++        for(int l=0;l<L;l++)for(int id=0;id<N;id++){
++            auto& layer=pool.layers[l];
++            int slot=layer.peer.loc[id];
++            auto ptr=slot<0?nullptr:layer.peerSlot[slot];
++            auto cached=qalt_secondary_lookup(fileHandle,layer.start[0]+id*layer.bytes,layer.bytes);
++            require(cached==(layer.peer.fixed[id]?ptr:nullptr),"mutable or missing QFile entry");
++            t.dual->weights[l][id]=ptr;
++            bool primary=layer.entries.loc[id]>=0,host=layer.host.loc[id]>=0;
++            require(!(primary&&ptr)&&(primary||ptr||host),"invalid expert coverage");
++            require(layer.entries.fixed[id]==(primary&&!host)&&layer.peer.fixed[id]==(ptr&&!host),
++                    "invalid eviction backing");
++        }
++        t.dual->adaptive[0]=backed;t.dual->adaptive[1]=peerBacked;
++        std::fprintf(stderr,"all_resident=%d primary_fixed=%d gpu0_adaptive=%d gpu1_adaptive=%d unique_gpu_experts=%zu\n",
++                     L*N,fixed,backed,peerBacked,ng+loads1.size());
+@@ -204,0 +193,2 @@
++        // All 4*L compact slots are now immutable for dual decode.
++        t.fixedRouting=dualMode&&t.gpu.compact&&t.gpu.slots.size()==4*L;
+@@ -290,0 +281,2 @@
++    }
++    void bind(Twin& t){
+--- a/src/mmq.cuh
++++ b/src/mmq.cuh
+@@ -54 +54 @@
+-template<int Q,int M>
++template<int Q,int M,int Fixed=0,bool Slice=false>
+@@ -56,0 +57 @@
++    if constexpr(Fixed){n=Fixed;sliced=Slice;}
+@@ -99 +100,3 @@
+-    else if(rows<=4)mmqQKV<4><<<blocks,128,0,s>>>(qa,kv,tmp,q,key,rows,stride);
++    else if(rows==2)mmqQKV<2><<<blocks,128,0,s>>>(qa,kv,tmp,q,key,rows,stride);
++    else if(rows==3)mmqQKV<3><<<blocks,128,0,s>>>(qa,kv,tmp,q,key,rows,stride);
++    else if(rows==4)mmqQKV<4><<<blocks,128,0,s>>>(qa,kv,tmp,q,key,rows,stride);
+@@ -103 +106 @@
+-                      int count,int stride,Q81* tmp,cudaStream_t s){
++                      int count,int stride,Q81* tmp,cudaStream_t s,bool fixed=false){
+@@ -106,0 +110,14 @@
++    if(fixed&&kind==13&&count<=4){
++#define FIXED(N) case N: \
++        if(count==1)mmqDense<13,1,N><<<m/4,128,0,s>>>(p,tmp,y,N,count,stride,false); \
++        else if(count==2)mmqDense<13,2,N><<<m/4,128,0,s>>>(p,tmp,y,N,count,stride,false); \
++        else mmqDense<13,4,N><<<m/4,128,0,s>>>(p,tmp,y,N,count,stride,false);return
++        switch(n){FIXED(1280);FIXED(4096);FIXED(5120);FIXED(6144);FIXED(8192);}
++#undef FIXED
++    }
++    if(fixed&&kind==113&&n==4096&&count<=4){
++#define SLICED(M) mmqDense<13,M,4096,true><<<m/4,128,0,s>>>(p,tmp,y,n,count,stride,true)
++        if(count==1)SLICED(1);else if(count==2)SLICED(2);else SLICED(4);
++#undef SLICED
++        return;
++    }
+@@ -149 +166 @@
+-template<bool gate>
++template<bool gate,bool prequantized=false>
+@@ -155 +172 @@
+-        for(int j=0;j<it.size;j++)rows=std::max(rows,1+int(it.pos[j]));
++        if constexpr(gate&&!prequantized)for(int j=0;j<it.size;j++)rows=std::max(rows,1+int(it.pos[j]));
+@@ -159 +176 @@
+-        if(g.items[0].slot[0]==K)quantWork<<<dim3(D/256,rows),256,0,s>>>(w);
++        if constexpr(!prequantized)if(g.items[0].slot[0]==K)quantWork<<<dim3(D/256,rows),256,0,s>>>(w);
+@@ -164 +181,4 @@
+-                        else if(width<=5)mmqExpert<Q,gate,5><<<grid,128,0,s>>>(g,w); \
++                     else if(width==2)mmqExpert<Q,gate,2><<<grid,128,0,s>>>(g,w); \
++                     else if(width==3)mmqExpert<Q,gate,3><<<grid,128,0,s>>>(g,w); \
++                     else if(width==4)mmqExpert<Q,gate,4><<<grid,128,0,s>>>(g,w); \
++                     else if(width==5)mmqExpert<Q,gate,5><<<grid,128,0,s>>>(g,w); \
+--- a/src/multi.cuh
++++ b/src/multi.cuh
+@@ -27,0 +28,8 @@
++}
++// Dynamic selection edits weights on the CPU. Kernel arguments snapshot
++// them before the next asynchronous router copy reuses the pinned reply.
++struct WindowWeights {float w[B][K];};
++template<bool selected>
++__global__ void combineExpand(State* d,const Work* w,const Route* packed,WindowWeights adjusted){
++    int k=blockIdx.y,i=blockIdx.x*256+threadIdx.x;
++    finishElement<D,K,selected>(d[k].h,d[k].b,w[k].parts,selected?adjusted.w[k]:packed[k].w,i);
+@@ -134,0 +143,3 @@
++struct RoutingGraphs {
++    GraphSegment route[2][2][B][L],quant[B],shared[2][B][L];
++};
+@@ -141,3 +152,3 @@
+-        int ram=-1,slot=-1;
+-        uint64_t gpuAge=0,ramAge=0;
+-        bool hot=false,cpu=false,remote=false;
++        int ram=-1,slot=-1,secondary=-1;
++        uint64_t gpuAge=0,ramAge=0,peerAge=0;
++        bool hot=false,cpu=false;
+@@ -145 +156 @@
+-    void run(Twin& t,State* d,int l,int count,TwinResult* reports){
++    void run(Twin& t,State* d,int l,int count,TwinResult* reports,RoutingGraphs* cache,bool fused){
+@@ -166,3 +177,17 @@
+-        if(t.index.router[l].type==0)launchRouter((const float*)router);
+-        else launchRouter((const unsigned short*)router);
+-        check(cudaMemcpyAsync(reply,packed,count*sizeof(Route),cudaMemcpyDeviceToHost,s));
++        // No event record is captured. The stream orders graph launches and
++        // the two external fences exactly as in the direct launch path.
++        if(first.upload_bytes)cache=nullptr;
++        const bool graphRoute=cache&&t.features.has(TurboFeatures::RouteGraph);
++        const bool graphShared=cache&&t.features.has(TurboFeatures::SharedGraph);
++        const bool graphD2H=graphRoute&&t.features.has(TurboFeatures::GraphD2H);
++        auto readRoute=[&]{
++            check(cudaMemcpyAsync(reply,packed,count*sizeof(Route),cudaMemcpyDeviceToHost,s));
++        };
++        auto route=[&]{
++            if(t.index.router[l].type==0)launchRouter((const float*)router);
++            else launchRouter((const unsigned short*)router);
++            if(graphD2H)readRoute();
++        };
++        if(graphRoute)cache->route[graphD2H][t.mmq][count-1][l].run(s,true,route);
++        else route();
++        if(!graphD2H)readRoute();
+@@ -171,0 +197,7 @@
++        auto link=t.dual&&t.dual->policy&&t.features.has(TurboFeatures::EarlySend)?t.activationLink.get():nullptr;
++        if(t.mmq){
++            auto quant=[&]{quantWork<<<dim3(D/256,count),256,0,s>>>(w);};
++            if(graphShared)cache->quant[count-1].run(s,true,quant);
++            else quant();
++            if(link)link->qxReady.mark(s);
++        }
+@@ -177 +209 @@
+-            if(t.mmq){fastExperts<true>(a,g,n,w,s);fastExperts<false>(b,g,n,w,s);}
++            if(t.mmq){fastExperts<true,true>(a,g,n,w,s);fastExperts<false>(b,g,n,w,s);}
+@@ -180 +212,3 @@
+-        execute(13,13,shared,1);
++        auto runShared=[&]{execute(13,13,shared,1);};
++        if(graphShared&&!first.upload_bytes)cache->shared[t.mmq][count-1][l].run(s,true,runShared);
++        else runShared();
+@@ -213 +247 @@
+-            // Pin tentative hits only for this dispatch. Restore both ages
++            // Pin tentative hits only for this dispatch. Restore all ages
+@@ -216,6 +250,3 @@
+-            int slot=r.slot=tentative?v.loc[r.id]:v.touch(r.id,epoch);
+-            r.ram=tentative?h.loc[r.id]:h.touch(r.id,epoch);
+-            if(tentative){
+-                if(slot>=0){r.gpuAge=v.slots[slot].used;v.slots[slot].used=epoch;}
+-                if(r.ram>=0){r.ramAge=h.slots[r.ram].used;h.slots[r.ram].used=epoch;}
+-            }
++            int slot=r.slot=v.protect(r.id,epoch,tentative,r.gpuAge);
++            r.ram=h.protect(r.id,epoch,tentative,r.ramAge);
++            if(t.dual)r.secondary=layer.peer.protect(r.id,epoch,tentative,r.peerAge);
+@@ -234,3 +265,12 @@
+-        Group remoteGroup{};int remoteCount=0;
+-        auto dual=t.dual.get();
+-        if(dual&&dual->policy){
++        if(auto dual=t.dual.get()){
++            if(dual->times)dual->times->collect();
++            DualExperts::Batch remote;
++            Group local{};
++            int hot=0,anchors=0,nram=0,peerCount=0;
++            int ram[U],peer[U];
++            HostWorker::Job host[3];
++            Request* target[3];
++            int nh=0;
++            auto bind=[&](Item& job,const Byte* ptr){
++                for(int a=0;a<3;a++)job.p[a]=ptr+layer.offset[a];
++            };
+@@ -239,57 +279,112 @@
+-                if(r.hot)continue;
+-                auto ptr=dual->weights[l][r.id];
+-                if(!ptr)continue;
+-                auto& job=remoteGroup.items[remoteCount++];
+-                job=r.job;
+-                for(int a=0;a<3;a++)job.p[a]=ptr+layer.offset[a];
+-                r.remote=dual->policy==1;
+-                if(r.remote)overflow--;
+-            }
+-            if(remoteCount)dual->submit(w,s,remoteGroup,remoteCount,t.index.expert[l][0].type,
+-                                      t.index.expert[l][2].type,t.mmq,layer.bytes);
+-        }
+-        HostWorker::Job host[3];
+-        Request* target[3];
+-        int nh=0;
+-        // A shared route is always cheaper to decode once on GPU.
+-        for(int i=0;i<total&&nh<t.cpuLimit;i++){
+-            auto& r=req[i];
+-            if(r.remote||r.hot||r.ram<0||r.job.size!=1)continue;
+-            auto p=pool.incoming[i];
+-            auto data=(float*)t.cpuData->ptr;
+-            r.cpu=true;target[nh]=&r;
+-            host[nh]={p,p+layer.offset[1],p+layer.offset[2],data+r.job.pos[0]*D,data+(B+nh)*D};
+-            nh++;
+-        }
+-        Group jobs{};int used=0;
+-        auto launch=[&](){
+-            if(!used)return;
+-            execute(t.index.expert[l][0].type,t.index.expert[l][2].type,jobs,used);
+-            used=0;
+-        };
+-        int pending[U],misses=0;
+-        for(int i=0;i<total;i++){
+-            auto& r=req[i];
+-            if(r.cpu||r.remote)continue;
+-            if(!r.hot){pending[misses++]=i;continue;}
+-            for(int a=0;a<3;a++)r.job.p[a]=r.dst+layer.offset[a];
+-            jobs.items[used++]=r.job;
+-        }
+-        if(nh)t.worker->begin(host,nh,t.index.expert[l][0].type,t.index.expert[l][2].type);
+-        auto consume=[&](int i){
+-            auto& job=req[i].job;
+-            reports[job.pos[0]*L+l].upload_bytes+=layer.bytes;
+-            jobs.items[used++]=job;
+-            // The wait captures this recording, even when ready is
+-            // subsequently recorded for another expert.
+-            t.ready.mark(copy);t.ready.block(s);launch();
+-        };
+-        // Only the anchor is guaranteed to be consumed. Draft-only misses
+-        // use the existing pinned slab and device ring, never an LFU slot.
+-        // A stream dependency guards ring reuse without a host barrier.
+-        int next=0;
+-        do{
+-            int begin=next,lane=0;
+-            if(begin){t.ready.mark(s);t.ready.block(copy);}
+-            while(next<misses){
+-                int i=pending[next];
++                if(r.hot){
++                    bind(r.job,r.dst);
++                    local.items[hot++]=r.job;
++                }else if(auto ptr=dual->weights[l][r.id]){
++                    peer[peerCount++]=i;
++                    if(dual->policy){
++                        auto& job=remote.jobs.items[remote.resident++];
++                        job=r.job;bind(job,ptr);
++                    }
++                }else{
++                    require(r.ram>=0,"unbacked decode miss");
++                    if(nh<t.cpuLimit&&dual->policy!=2&&r.job.size==1){
++                        auto p=pool.incoming[i];
++                        auto data=(float*)t.cpuData->ptr;
++                        target[nh]=&r;
++                        host[nh]={p,p+layer.offset[1],p+layer.offset[2],data+r.job.pos[0]*D,data+(B+nh)*D};
++                        ++nh;continue;
++                    }
++                    ram[nram++]=i;
++                    anchors+=r.job.pos[0]==0;
++                }
++            }
++            // Reordering also changes GPU assignment. Preserve Wave 2 order
++            // by default. The opt-in path reproduces the Wave 3 sort.
++            auto& tier=layer.peer;
++            int writable0=anchors?v.capacityFor(epoch):0;
++            int writable1=anchors?tier.capacityFor(epoch):0;
++            auto plan=planMisses(dual->policy?dual->route:MissRoute::Primary,nram,anchors,
++                                 writable0,writable1,hot,remote.resident);
++            if(t.features.has(TurboFeatures::SortAnchors))for(int i=1;i<anchors;i++){
++                int j=i;
++                while(j&&h.freq[req[ram[j]].id]>h.freq[req[ram[j-1]].id]){
++                    std::swap(ram[j],ram[j-1]);--j;
++                }
++            }
++            plan.partition(ram,anchors);
++            int primary=plan.primary;
++            dual->hits[0]+=hot;dual->hits[1]+=peerCount;
++            dual->hist[std::min(nram,3)]++;
++            dual->miss[0]+=primary;dual->miss[1]+=nram-primary;
++            remote.misses=nram-primary;
++            for(int j=0;j<remote.misses;j++){
++                auto& r=req[ram[primary+j]];
++                Byte* dst=nullptr;
++                if(!r.job.pos[0]&&writable1>0){
++                    dst=tier.admitPeer(r.id,epoch,reports[l],layer.peerSlot,dual->weights[l]);
++                    --writable1;++dual->admissions[1];
++                }
++                remote.reserve(j,dst,*dual->aux,dual->slots);
++                auto& job=remote.jobs.items[remote.resident+j];
++                job=r.job;bind(job,remote.dst[j]);
++            }
++            if(remote.size()){
++                // selected.await() also fenced the previous layer's finish().
++                // FP32 x is ready already. Only MMQ needs the later fence.
++                // Neither the activation nor its fence belongs on weight DMA.
++                if(link&&t.mmq)link->qxReady.block(link->stream);
++                dual->send(w,link?link->stream.s:s,remote,t.mmq);
++            }
++            if(nh)t.worker->begin(host,nh,t.index.expert[l][0].type,t.index.expert[l][2].type);
++            // Each request owns its own pinned lane until the next selected.await().
++            // A pageable audit source is staged once and read by both links.
++            auto source=[&](int j){
++                int i=ram[j];
++                auto& ptr=pool.incoming[i];
++                bool page=layer.pageable(ptr);
++                unsigned copies=1+(dual->policy==2&&j>=primary);
++                if(page){
++                    ++dual->pageable;dual->pageableH2D+=copies;
++                    auto stage=pool.buffer()+i*layer.bytes;
++                    std::memcpy(stage,ptr,layer.bytes);ptr=stage;
++                }else{++dual->pinned;dual->pinnedH2D+=copies;}
++                return ptr;
++            };
++            // Cache and audit read peer residents back to temporary lanes only.
++            // Neither path can admit a GPU1 expert into the primary LFU.
++            int readbacks=dual->policy==1?0:peerCount;
++            for(int j=0;j<remote.misses;j++){
++                remote.source[j]=source(primary+j);
++                pool.copied+=layer.bytes;
++            }
++            int gate=t.index.expert[l][0].type,down=t.index.expert[l][2].type;
++            if(remote.size()||readbacks){
++                SecondaryScope scope;
++                if(dual->aux->times)dual->aux->times->collect();
++                if(remote.size())dual->submit(remote,gate,down,t.mmq,layer.bytes,shared);
++                for(int j=0;j<readbacks;j++){
++                    int i=peer[j];
++                    auto tmp=pool.incoming[i]=pool.buffer()+i*layer.bytes;
++                    check(cudaMemcpyAsync(tmp,dual->weights[l][req[i].id],layer.bytes,
++                                          cudaMemcpyDeviceToHost,dual->aux->copy));
++                    dual->aux->readback[i].mark(dual->aux->copy);
++                    dual->readbackBytes+=layer.bytes;
++                }
++            }
++            int localRam=dual->policy==2?nram:primary;
++            int pending=localRam+readbacks,lanes=0,temp[U]{},nextUse[U]{};
++            int indices[U]{},previous[U]{};
++            std::fill_n(previous,U,-1);
++            auto times=dual->times.get();
++            auto upload=[&](int j){
++                int i=indices[j],slot=temp[j];
++                if(slot>=0)dual->slotDone[slot].block(copy);
++                if(j>=localRam)dual->aux->readback[i].block(copy);
++                if(times)times->mark(j,LinkTimes::Start,copy);
++                check(cudaMemcpyAsync(req[i].dst,pool.incoming[i],layer.bytes,cudaMemcpyHostToDevice,copy));
++                pool.copied+=layer.bytes;
++                if(times)times->mark(j,LinkTimes::End,copy);
++                dual->ready[j].mark(copy);
++            };
++            for(int j=0;j<pending;j++){
++                int i=indices[j]=j<localRam?ram[j]:peer[j-localRam];
+@@ -298,7 +393,105 @@
+-                if((t.turbo&&r.job.pos[0]>0)||(pool.protect&&!v.writable(epoch))){
+-                    if(lane==pool.extraCount)break;
+-                    r.dst=pool.destination[i]=pool.extraSlots+lane++*12*MiB;
+-                    if(r.ram<0){
+-                        report.reads+=3;report.disk_bytes+=layer.bytes;
+-                        pool.incoming[i]=pool.buffer()+i*layer.bytes;
+-                        pool.enqueue(layer,r.id,i,pool.incoming[i]);
++                if(j<primary)source(j);
++                temp[j]=-1;
++                if(j<primary&&!r.job.pos[0]&&writable0>0){
++                    r.dst=pool.reserveSlot(layer,r.id,i,epoch,report);
++                    if(v.loc[r.id]>=0){--writable0;++dual->admissions[0];}
++                }else{
++                    int slot=temp[j]=lanes++%pool.extraCount;
++                    r.dst=pool.extraSlots+slot*DualExperts::stride;
++                    if(previous[slot]>=0)nextUse[previous[slot]]=j;
++                    previous[slot]=j;
++                }
++                bind(r.job,r.dst);
++                report.upload_bytes+=layer.bytes;
++                if(temp[j]<0||lanes<=pool.extraCount)upload(j);
++            }
++            for(int i=0;i<total;i++){
++                auto& r=req[i];
++                if(!t.turbo||!r.job.pos[0])continue;
++                if(r.secondary>=0)tier.slots[r.secondary].used=r.peerAge;
++                if(r.slot>=0)v.slots[r.slot].used=r.gpuAge;
++                if(r.ram>=0)h.slots[r.ram].used=r.ramAge;
++            }
++            if(times&&pending)times->hot(0,s);
++            if(hot)execute(gate,down,local,hot);
++            if(times&&pending)times->hot(1,s);
++            auto& one=shared; // kernels took the shared job by value
++            for(int j=0;j<pending;j++){
++                one.items[0]=req[indices[j]].job;
++                if(times)times->mark(j,LinkTimes::Wait,s);
++                dual->ready[j].block(s);
++                if(times)times->mark(j,LinkTimes::Ready,s);
++                execute(gate,down,one,1);
++                if(temp[j]>=0)dual->slotDone[temp[j]].mark(s);
++                if(nextUse[j])upload(nextUse[j]);
++            }
++            if(nh){
++                t.joinCpu(nh,l);
++                for(int i=0;i<nh;i++){
++                    auto& job=target[i]->job;
++                    int k=job.pos[0];
++                    check(cudaMemcpyAsync(w[k].parts+job.slot[0]*D,host[i].output,D*4,cudaMemcpyHostToDevice,s));
++                    reports[k*L+l].upload_bytes+=D*4;
++                }
++            }
++            if(remote.size())dual->finish(w,s,remote);
++        }else{
++            HostWorker::Job host[3];
++            Request* target[3];
++            int nh=0;
++            // A shared route is always cheaper to decode once on GPU.
++            for(int i=0;i<total&&nh<t.cpuLimit;i++){
++                auto& r=req[i];
++                if(r.hot||r.ram<0||r.job.size!=1)continue;
++                auto p=pool.incoming[i];
++                auto data=(float*)t.cpuData->ptr;
++                r.cpu=true;target[nh]=&r;
++                host[nh]={p,p+layer.offset[1],p+layer.offset[2],data+r.job.pos[0]*D,data+(B+nh)*D};
++                nh++;
++            }
++            Group jobs{};int used=0;
++            auto launch=[&](){
++                if(!used)return;
++                execute(t.index.expert[l][0].type,t.index.expert[l][2].type,jobs,used);
++                used=0;
++            };
++            int pending[U],misses=0;
++            for(int i=0;i<total;i++){
++                auto& r=req[i];
++                if(r.cpu)continue;
++                if(!r.hot){pending[misses++]=i;continue;}
++                for(int a=0;a<3;a++)r.job.p[a]=r.dst+layer.offset[a];
++                jobs.items[used++]=r.job;
++            }
++            if(nh)t.worker->begin(host,nh,t.index.expert[l][0].type,t.index.expert[l][2].type);
++            auto consume=[&](int i){
++                auto& job=req[i].job;
++                reports[job.pos[0]*L+l].upload_bytes+=layer.bytes;
++                jobs.items[used++]=job;
++                // The wait captures this recording, even when ready is
++                // subsequently recorded for another expert.
++                t.ready.mark(copy);t.ready.block(s);launch();
++            };
++            // Only the anchor is guaranteed to be consumed. Draft-only misses
++            // use the existing pinned slab and device ring, never an LFU slot.
++            // A stream dependency guards ring reuse without a host barrier.
++            int next=0;
++            do{
++                int begin=next,lane=0;
++                if(begin){t.ready.mark(s);t.ready.block(copy);}
++                while(next<misses){
++                    int i=pending[next];
++                    auto& r=req[i];
++                    auto& report=reports[r.job.pos[0]*L+l];
++                    if((t.turbo&&r.job.pos[0]>0)||(pool.protect&&!v.writable(epoch))){
++                        if(lane==pool.extraCount)break;
++                        r.dst=pool.destination[i]=pool.extraSlots+lane++*12*MiB;
++                        if(r.ram<0){
++                            report.reads+=3;report.disk_bytes+=layer.bytes;
++                            pool.incoming[i]=pool.buffer()+i*layer.bytes;
++                            pool.enqueue(layer,r.id,i,pool.incoming[i]);
++                        }
++                    }else{
++                        int extra=(!pool.protect&&overflow>0)?--overflow:-1;
++                        r.dst=pool.reserveSlot(layer,r.id,i,epoch,report,extra);
++                        if(extra>=0)lane=std::max(lane,extra+1);
+@@ -306,37 +499,38 @@
+-                }else{
+-                    int extra=(!pool.protect&&overflow>0)?--overflow:-1;
+-                    r.dst=pool.reserveSlot(layer,r.id,i,epoch,report,extra);
+-                    if(extra>=0)lane=std::max(lane,extra+1);
+-                }
+-                for(int a=0;a<3;a++)r.job.p[a]=r.dst+layer.offset[a];
+-                next++;
+-            }
+-            require(next>begin||!misses,"missing speculative DMA ring");
+-            if(!begin){
+-                if(t.turbo)for(int i=0;i<total;i++){
+-                    auto& r=req[i];
+-                    if(!r.job.pos[0])continue;
+-                    if(r.slot>=0)v.slots[r.slot].used=r.gpuAge;
+-                    if(r.ram>=0)h.slots[r.ram].used=r.ramAge;
+-                }
+-                launch();
+-            }
+-            for(int j=begin;j<next;j++){
+-                int i=pending[j];
+-                if(req[i].ram<0)continue;
+-                pool.sendPart(l,i,copy,0,layer.bytes);
+-                consume(i);
+-            }
+-            pool.drain(l,total,copy,t.prof,consume);
+-        }while(next<misses);
+-        if(nh){
+-            t.joinCpu(nh,l);
+-            for(int i=0;i<nh;i++){
+-                auto& job=target[i]->job;
+-                int k=job.pos[0];
+-                check(cudaMemcpyAsync(w[k].parts+job.slot[0]*D,host[i].output,D*4,cudaMemcpyHostToDevice,s));
+-                reports[k*L+l].upload_bytes+=(D+(t.mmq?0:2*H))*4;
+-            }
+-        }
+-        if(remoteCount)dual->finish(w,s,remoteGroup,remoteCount);
+-        for(int k=0;k<count;k++){
++                    for(int a=0;a<3;a++)r.job.p[a]=r.dst+layer.offset[a];
++                    next++;
++                }
++                require(next>begin||!misses,"missing speculative DMA ring");
++                if(!begin){
++                    if(t.turbo)for(int i=0;i<total;i++){
++                        auto& r=req[i];
++                        if(!r.job.pos[0])continue;
++                        if(r.slot>=0)v.slots[r.slot].used=r.gpuAge;
++                        if(r.ram>=0)h.slots[r.ram].used=r.ramAge;
++                    }
++                    launch();
++                }
++                for(int j=begin;j<next;j++){
++                    int i=pending[j];
++                    if(req[i].ram<0)continue;
++                    pool.sendPart(l,i,copy,0,layer.bytes);
++                    consume(i);
++                }
++                pool.drain(l,total,copy,t.prof,consume);
++            }while(next<misses);
++            if(nh){
++                t.joinCpu(nh,l);
++                for(int i=0;i<nh;i++){
++                    auto& job=target[i]->job;
++                    int k=job.pos[0];
++                    check(cudaMemcpyAsync(w[k].parts+job.slot[0]*D,host[i].output,D*4,cudaMemcpyHostToDevice,s));
++                    reports[k*L+l].upload_bytes+=(D+(t.mmq?0:2*H))*4;
++                }
++            }
++        }
++        if(fused){
++            WindowWeights adjusted{};
++            if(dynamic)for(int k=0;k<count;k++)std::copy_n(reply[k].w,K,adjusted.w[k]);
++            dim3 grid(D/256,count);
++            if(dynamic)combineExpand<true><<<grid,256,0,s>>>(d,w,packed,adjusted);
++            else combineExpand<false><<<grid,256,0,s>>>(d,w,packed,adjusted);
++        }else for(int k=0;k<count;k++){
+--- a/src/qalt_core.h
++++ b/src/qalt_core.h
+@@ -48,0 +49,4 @@
++TWIN_API int qalt_draft_chain(ArchRunner*,int token,int steps,double threshold,int* ids,float* probs);
++TWIN_API int qalt_turbo_expert_state(ArchRunner*,int save);
++TWIN_API int qalt_turbo_features(ArchRunner*,unsigned mask,unsigned values);
++TWIN_API int qalt_ram_tau(ArchRunner*,float value);
+--- a/src/qwen_spec.py
++++ b/src/qwen_spec.py
+@@ -3,0 +4 @@
++from time import perf_counter
+@@ -78,0 +80,75 @@
++class AdaptiveEagle:
++    """Compare saved target time to the incremental cost of each draft depth."""
++    def __init__(self, limit, threshold):
++        self.limit = min(3, limit)
++        self.eff_thr = threshold
++        self.depth_limit = 1
++        self.windows = self.cooldown = self.skipped = 0
++        self.history = deque(maxlen=48)
++        self.samples = [deque(maxlen=48) for _ in range(3)]
++        self.verify = [deque(maxlen=32) for _ in range(4)]
++        self.survival = [None]*3
++        self.accept_ewma = [None]*3
++        self.delta_ms = [None]*3
++        self.ms_per_token = self.proposal_yield = None
++
++    def ready(self):
++        if not self.cooldown:
++            return True
++        self.cooldown -= 1
++        self.skipped += 1
++        return False
++
++    def observe(self, cap, calls, proposed, accepted, emitted, draft_ms, verify_ms):
++        # Compare adjacent actual verifier widths. Width zero also includes
++        # cooldown baselines. Never pool prompt-lookup windows with EAGLE.
++        self.verify[proposed].append(verify_ms)
++        self.history.append((draft_ms + verify_ms, emitted))
++        self.ms_per_token = sum(t for t, _ in self.history) / sum(n for _, n in self.history)
++        if not calls:
++            return
++        self.windows += 1
++        for k in range(cap):
++            # An early threshold stop costs a draft but no verifier row.
++            # A rejected prefix earns no saved token at any deeper depth.
++            sample = (accepted > k, proposed > k, draft_ms/calls if calls > k else 0.)
++            self.samples[k].append(sample)
++            if k < min(proposed, accepted+1):
++                old = self.accept_ewma[k]
++                self.accept_ewma[k] = float(accepted > k) if old is None else old + .125*((accepted > k)-old)
++        for k, samples in enumerate(self.samples):
++            if not samples:
++                continue
++            size = len(samples)
++            self.survival[k] = sum(x[0] for x in samples)/size
++            rate = sum(x[1] for x in samples)/size
++            if not k:
++                self.proposal_yield = rate
++            a,b = self.verify[k:k+2]
++            # Prior in ms until adjacent widths both have observations.
++            extra = 1.5
++            if min(len(a),len(b)) >= 4:
++                extra = max(0., sum(b)/len(b)-sum(a)/len(a))
++            self.delta_ms[k] = sum(x[2] for x in samples)/size + rate*extra
++
++        self.depth_limit = 1
++        if self.windows < 16:
++            return
++        if self.survival[0]*self.ms_per_token < self.delta_ms[0]:
++            self.cooldown = 4
++            return
++        for k in range(1,self.limit):
++            # Sample unseen depths and occasionally recheck a losing depth.
++            # Survival can never exceed the preceding prefix probability.
++            if len(self.samples[k]) < 6:
++                if self.survival[k-1]*self.ms_per_token > self.delta_ms[k-1]:
++                    self.depth_limit = k+1
++                break
++            if self.survival[k]*self.ms_per_token > self.delta_ms[k]:
++                self.depth_limit = k+1
++            else:
++                if self.windows % 16 == 0:
++                    self.depth_limit = k+1
++                break
++
++
+@@ -89,0 +166,5 @@
++        self.controller = (AdaptiveEagle(self.limit, self.threshold)
++                           if self.mtp and cfg.get("adaptive", False) else None)
++        self.chain = getattr(self.lib, "qalt_draft_chain", None) if cfg.get("draft_chain", True) and getattr(engine, "has_eagle", False) and not temp else None
++        if self.chain:
++            self.chain_ids, self.chain_probs = (c.c_int*3)(), (c.c_float*3)()
+@@ -110,15 +191,39 @@
+-        if self.mtp and not draft and cap and self.status() == 2:
+-            confidence = c.c_float()
+-            for depth in range(min(cap, self.limit)):
+-                t = self.lib.qalt_draft(self.ptr, draft[-1] if draft else token, depth,
+-                                        self.scores.ctypes.data if self.temp else None, c.byref(confidence))
+-                self.check(t >= 0)
+-                self.mtp_calls += 1
+-                if confidence.value < self.threshold:
+-                    break
+-                if self.temp:
+-                    q = np.zeros(self.logits.shape[1], np.float64)
+-                    q[self.vocab] = distribution(self.scores, self.temp, self.top_p)
+-                    qs.append(q)
+-                    t = draw(q)
+-                draft.append(t)
++        control = self.controller
++        self.eligible = bool(self.mtp and not draft and cap and self.status() == 2)
++        self.attempted = self.eligible and (control is None or control.ready())
++        self.draft_cap = self.calls = 0
++        if control:
++            started = perf_counter()
++        if self.attempted:
++            limit = control.depth_limit if control else self.limit
++            threshold = control.eff_thr if control else self.threshold
++            self.draft_cap = min(cap,limit)
++            if self.chain:
++                self.calls = self.chain(self.ptr,token,self.draft_cap,threshold,self.chain_ids,self.chain_probs)
++                self.check(1 <= self.calls <= self.draft_cap)
++                self.mtp_calls += self.calls
++                for i in range(self.calls):
++                    if self.chain_probs[i] < threshold:
++                        break
++                    draft.append(self.chain_ids[i])
++            else:
++                confidence = c.c_float()
++                for depth in range(self.draft_cap):
++                    t = self.lib.qalt_draft(self.ptr, draft[-1] if draft else token, depth,
++                                            self.scores.ctypes.data if self.temp else None, c.byref(confidence))
++                    self.check(t >= 0)
++                    self.mtp_calls += 1
++                    self.calls += 1
++                    if confidence.value < threshold:
++                        break
++                    if self.temp:
++                        q = np.zeros(self.logits.shape[1], np.float64)
++                        q[self.vocab] = distribution(self.scores, self.temp, self.top_p)
++                        qs.append(q)
++                        t = draw(q)
++                    draft.append(t)
++                    if t == 1 and not self.temp:
++                        break
++        if control:
++            self.verify_start = perf_counter()
++            self.draft_ms = (self.verify_start-started)*1000
+@@ -152,0 +258,3 @@
++        if self.controller and self.eligible:
++            self.controller.observe(self.draft_cap,self.calls,self.proposed,accepted,len(emitted),
++                                    self.draft_ms,(perf_counter()-self.verify_start)*1000)
+@@ -166 +274,11 @@
+-        return dict(draft_n=self.drafts, draft_accepted=self.accepted, spec_steps=self.steps,
++        control = self.controller
++        return dict(adaptive=bool(control), eagle_windows=control.windows if control else None,
++                    eagle_skipped=control.skipped if control else 0,
++                    ms_per_token=control.ms_per_token if control else None,
++                    survival=control.survival if control else None,
++                    delta_ms=control.delta_ms if control else None,
++                    proposal_yield=control.proposal_yield if control else None,
++                    accept_ewma=control.accept_ewma if control else None,
++                    depth_limit=control.depth_limit if control else self.limit,
++                    eff_thr=control.eff_thr if control else self.threshold,
++                    draft_n=self.drafts, draft_accepted=self.accepted, spec_steps=self.steps,
+--- a/src/spark.cuh
++++ b/src/spark.cuh
+@@ -175,16 +174,0 @@
+-struct GraphSegment {
+-    cudaGraphExec_t exec{};
+-    ~GraphSegment(){if(exec)cudaGraphExecDestroy(exec);}
+-    template<class F> void run(cudaStream_t s,bool fast,F launch){
+-        if(!fast){launch();return;}
+-        if(!exec){
+-            cudaGraph_t graph{};
+-            check(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
+-            launch();
+-            check(cudaStreamEndCapture(s,&graph));
+-            auto rc=cudaGraphInstantiate(&exec,graph,0);
+-            cudaGraphDestroy(graph);check(rc);
+-        }
+-        check(cudaGraphLaunch(exec,s));
+-    }
+-};
+--- /dev/null
++++ b/src/split_head.cuh
+@@ -0,0 +1,186 @@
++#pragma once
++#include "head_plan.hpp"
++namespace tc {
++constexpr int HalfV=V/2;
++constexpr size_t HeadRow=D/256*176,ShardBytes=HalfV*HeadRow;
++static_assert(V%8==0&&HeadRow==sizeof(State::embed));
++
++__global__ void shardMax(const State* rows,const int* ids,HeadChoice* result){
++    __shared__ HeadChoice best[512];
++    auto logits=rows[blockIdx.x].head;
++    int lane=threadIdx.x;
++    auto v=headCandidate(logits[lane],ids[lane]);
++    for(int i=lane+512;i<HalfV;i+=512)v=headBest(v,headCandidate(logits[i],ids[i]));
++    best[lane]=v;
++    for(int step=256;step;step>>=1){
++        __syncthreads();
++        if(lane<step)best[lane]=headBest(best[lane],best[lane+step]);
++    }
++    if(!lane)result[blockIdx.x]=best[0];
++}
++__global__ void mergeHead(State* rows,const HeadChoice* best,int* winners,int count){
++    int k=threadIdx.x;
++    if(k<count)rows[k].winner=winners[k]=headBest(best[k],best[B+k]).id;
++}
++__global__ void scatterHead(State* rows,const float* packed,const int* ids){
++    int i=blockIdx.x*256+threadIdx.x;
++    if(i<V)scatterLogit(rows[blockIdx.y].head,packed+blockIdx.y*V,ids,i);
++}
++
++// Both shards use the verifier's original scalar vs grouped FP32 dispatch.
++inline void projectShard(const Byte* head,State* d,int rows,bool mmq,Q81* tmp,cudaStream_t s,bool fixed){
++    if(mmq)return fastDense(head,d->x,d->head,D,HalfV,13,rows,sizeof(State)/4,tmp,s,fixed);
++    if(rows==1)dense<<<HalfV/4,128,0,s>>>(head,d->x,d->head,D,13);
++    else if(rows==2)denseGroup<2><<<HalfV/4,128,0,s>>>(head,d->x,d->head,D,rows,false);
++    else if(rows<=5)denseGroup<5><<<HalfV/4,128,0,s>>>(head,d->x,d->head,D,rows,false);
++    else denseGroup<B><<<HalfV/4,128,0,s>>>(head,d->x,d->head,D,rows,false);
++}
++
++// Only used to change layouts between requests. Work scratch is idle from
++// the final prefill projection through the last decode of that request.
++template<bool scatter>
++__global__ void reorderHead(Byte* dst,const Byte* src,const int* order){
++    int i=blockIdx.x,j=threadIdx.x;
++    static_assert(HeadRow%16==0);
++    if(j<HeadRow/16){
++        auto out=reinterpret_cast<uint4*>(dst+(scatter?order[i]:i)*HeadRow);
++        auto in=reinterpret_cast<const uint4*>(src+(scatter?i:order[i])*HeadRow);
++        out[j]=in[j];
++    }
++}
++
++struct SplitHead {
++    struct Peer {
++        Arena weights{ShardBytes},ids{HalfV*sizeof(int)},rows{B*sizeof(State)};
++        Arena tmp{B*(D/32)*sizeof(Q81)},best{B*sizeof(HeadChoice)};
++    };
++    struct PeerDelete {
++        void operator()(Peer* p)const{
++            cudaSetDevice(1);delete p;cudaSetDevice(0);
++        }
++    };
++    std::unique_ptr<Peer,PeerDelete> peer;
++    size_t borrowed=0;
++    void releaseCache(Byte* scratch,cudaStream_t s){
++        if(!borrowed)return;
++        // Restore the zero-initialized Work tickets before another prefill.
++        check(cudaMemsetAsync(scratch,0,borrowed,s));
++        borrowed=0;
++    }
++    Arena weights,ids{V*sizeof(int)},best{2*B*sizeof(HeadChoice)};
++    Arena full{B*V*sizeof(float)},bridge{B*(D+HalfV)*sizeof(float)+B*sizeof(HeadChoice),true};
++    SplitHead(Index& index,Ref ref,const std::vector<int>& shortlist):weights(ShardBytes){
++        auto order=headOrder(V,shortlist);
++        std::vector<Byte> original(ref.bytes),shard(ShardBytes);
++        index.read(ref,original.data());
++        check(cudaMemcpy(ids.ptr,order.data(),V*sizeof(int),cudaMemcpyHostToDevice));
++        for(int g=0;g<2;g++){
++            const int* vocab=order.data()+g*HalfV;
++            for(int i=0;i<HalfV;i++)
++                std::memcpy(shard.data()+i*HeadRow,original.data()+vocab[i]*HeadRow,HeadRow);
++            if(!g)check(cudaMemcpy(weights.ptr,shard.data(),ShardBytes,cudaMemcpyHostToDevice));
++            else{
++                SecondaryScope scope;
++                peer.reset(new Peer);
++                check(cudaMemcpy(peer->weights.ptr,shard.data(),ShardBytes,cudaMemcpyHostToDevice));
++                check(cudaMemcpy(peer->ids.ptr,vocab,HalfV*sizeof(int),cudaMemcpyHostToDevice));
++            }
++        }
++        std::fprintf(stderr,"split_head_rows=%d shortlist=%zu shard_bytes=%zu\n",HalfV,shortlist.size(),ShardBytes);
++    }
++    // A local-head open pays no split allocation or transfer. On first opt-in
++    // build GPU1's immutable half once, without rereading the model.
++    SplitHead(const Byte* original,Byte* scratch,const std::vector<int>& shortlist,cudaStream_t s):weights(0){
++        auto order=headOrder(V,shortlist);
++        check(cudaMemcpy(ids.ptr,order.data(),V*sizeof(int),cudaMemcpyHostToDevice));
++        {
++            SecondaryScope scope;
++            size_t free,total;check(cudaMemGetInfo(&free,&total));
++            // GPU1 already owns its ring and expert allocation at this point.
++            constexpr size_t peerBytes=ShardBytes+HalfV*sizeof(int)+B*(sizeof(State)+D/32*sizeof(Q81)+sizeof(HeadChoice));
++            require(free>=peerBytes+512*MiB,"insufficient GPU1 headroom for split head");
++            peer.reset(new Peer);
++            check(cudaMemcpy(peer->ids.ptr,order.data()+HalfV,HalfV*sizeof(int),cudaMemcpyHostToDevice));
++        }
++        reorderHead<false><<<HalfV,256,0,s>>>(scratch,original,(int*)ids.ptr+HalfV);
++        check(cudaMemcpyPeerAsync(peer->weights.ptr,1,scratch,0,ShardBytes,s));
++        borrowed=ShardBytes;
++        releaseCache(scratch,s);
++        check(cudaStreamSynchronize(s));
++    }
++    // Both layouts have stable addresses, including after graph replay.
++    const Byte* address(bool useSplit,const Byte* original,Byte* scratch)const{
++        return useSplit==bool(weights.ptr)?original:scratch;
++    }
++    const Byte* prepare(bool useSplit,const Byte* original,Byte* scratch,cudaStream_t s){
++        const Byte* target=address(useSplit,original,scratch);
++        if(target!=scratch||borrowed)return target;
++        auto map=(int*)ids.ptr;
++        if(useSplit){
++            reorderHead<false><<<HalfV,256,0,s>>>(scratch,original,map);
++            borrowed=ShardBytes;
++        }else{
++            // Rebuild a single vocabulary-ordered matrix, so the off path
++            // really is one full projection and the original greedy kernel.
++            constexpr int chunk=HalfV/2;
++            static_assert(HalfV%2==0&&CHUNK*sizeof(Work)>=2*ShardBytes+chunk*HeadRow);
++            auto stage=scratch+2*ShardBytes;
++            reorderHead<true><<<HalfV,256,0,s>>>(scratch,original,map);
++            for(int i=0;i<HalfV;i+=chunk){
++                check(cudaMemcpyPeerAsync(stage,0,peer->weights.ptr+i*HeadRow,1,chunk*HeadRow,s));
++                reorderHead<true><<<chunk,256,0,s>>>(scratch,stage,map+HalfV+i);
++            }
++            borrowed=2*ShardBytes+chunk*HeadRow;
++        }
++        check(cudaGetLastError());
++        return target;
++    }
++    void run(DualExperts& dual,const Byte* local,State* d,int n,bool mmq,bool fixed,Q81* tmp,int* winners,
++             bool logits,cudaStream_t s,Byte* cacheScratch){
++        auto result=(HeadChoice*)best.ptr;
++        auto packed=(float*)full.ptr;
++        auto host=bridge.ptr+B*D*sizeof(float);
++        auto remote=(State*)peer->rows.ptr;
++        constexpr size_t pitch=HalfV*sizeof(float);
++        if(!cacheScratch){
++            check(cudaMemcpy2DAsync(bridge.ptr,D*4,d->x,sizeof(State),D*4,n,cudaMemcpyDeviceToHost,s));
++            dual.headSent.mark(s);
++        }
++        projectShard(local,d,n,mmq,tmp,s,fixed);
++        shardMax<<<n,512,0,s>>>(d,(int*)ids.ptr,result);
++        if(logits)check(cudaMemcpy2DAsync(packed,V*4,d->head,sizeof(State),pitch,n,cudaMemcpyDeviceToDevice,s));
++        if(cacheScratch){
++            // A mixed JSONL session can switch to cache after a dual open.
++            // Borrow inactive prefill work memory for the second projection.
++            size_t offset=weights.ptr?0:ShardBytes;
++            if(borrowed<=offset){
++                check(cudaMemcpyPeerAsync(cacheScratch+offset,0,peer->weights.ptr,1,ShardBytes,s));
++                borrowed=offset+ShardBytes;
++            }
++            projectShard(cacheScratch+offset,d,n,mmq,tmp,s,fixed);
++            shardMax<<<n,512,0,s>>>(d,(int*)ids.ptr+HalfV,result+B);
++            if(logits)check(cudaMemcpy2DAsync(packed+HalfV,V*4,d->head,sizeof(State),pitch,n,cudaMemcpyDeviceToDevice,s));
++        }else{
++            {
++                SecondaryScope scope;
++                auto stream=dual.aux->stream.s;
++                dual.headSent.block(stream);
++                check(cudaMemcpy2DAsync(remote->x,sizeof(State),bridge.ptr,D*4,D*4,n,cudaMemcpyHostToDevice,stream));
++                projectShard(peer->weights.ptr,remote,n,mmq,(Q81*)peer->tmp.ptr,stream,fixed);
++                shardMax<<<n,512,0,stream>>>(remote,(int*)peer->ids.ptr,(HeadChoice*)peer->best.ptr);
++                check(cudaMemcpyAsync(host,peer->best.ptr,n*sizeof(HeadChoice),cudaMemcpyDeviceToHost,stream));
++                if(logits)check(cudaMemcpy2DAsync(host+B*sizeof(HeadChoice),pitch,remote->head,sizeof(State),
++                                                  pitch,n,cudaMemcpyDeviceToHost,stream));
++                dual.aux->headDone.mark(stream);
++            }
++            dual.aux->headDone.block(s);
++            check(cudaMemcpyAsync(result+B,host,n*sizeof(HeadChoice),cudaMemcpyHostToDevice,s));
++            if(logits)check(cudaMemcpy2DAsync(packed+HalfV,V*4,host+B*sizeof(HeadChoice),pitch,
++                                              pitch,n,cudaMemcpyHostToDevice,s));
++        }
++        mergeHead<<<1,B,0,s>>>(d,result,winners,n);
++        if(logits)scatterHead<<<dim3((V+255)/256,n),256,0,s>>>(d,packed,(int*)ids.ptr);
++        check(cudaGetLastError());
++    }
++};
++}
+--- a/src/stripes.hpp
++++ b/src/stripes.hpp
+@@ -3,0 +4 @@
++#include "turbo_plan.hpp"
+@@ -14 +15,2 @@
+-        Tier entries,host;
++        Tier entries,host,peer;
++        std::vector<Byte*> peerSlot;
+@@ -16,0 +19 @@
++        int backing=0,peerBacking=0;
+@@ -28 +31 @@
+-        void begin(){entries.begin();host.begin();}
++        void begin(){entries.begin();host.begin();peer.begin();}
+@@ -49 +52 @@
+-    ~Striped(){if(streaming)std::fprintf(stderr,"admission_bypasses=%llu\n",bypasses);}
++    ~Striped(){if(streaming)std::fprintf(stderr,"admission_bypasses=%lu\n",bypasses);}
+@@ -82 +85 @@
+-        unsigned share=opt("TC_STRIPE_A_PERCENT",50),mb=opt("TC_RAM_MIB",0);
++        unsigned share=opt("TC_STRIPE_A_PERCENT",50);
+@@ -84 +87 @@
+-        require(count>=1&&count<=maxDrives&&mb<=45056,"bad stripe count or cache size");
++        require(count>=1&&count<=maxDrives,"bad stripe count or cache size");
+@@ -112 +115 @@
+-            r.entries.aging=r.host.aging=aging;
++            r.entries.aging=r.host.aging=r.peer.aging=aging;
+@@ -150,0 +154,5 @@
++        if(streaming||extraSlots)require(largest<=12*MiB,"expert too large for bypass ring");
++        // Reserve all mandatory pinned workspaces before optional expert slabs.
++        if(!getenv("QALT_DUAL_ENGINE"))allocateHost(0);
++    }
++    void allocateHost(size_t secondaryBytes,const uint16_t* order=nullptr){
+@@ -152 +159,0 @@
+-        constexpr size_t margin=4096*MiB;
+@@ -154,27 +161,55 @@
+-        auto available=std::min(m.ullAvailPhys,m.ullAvailPageFile);
+-        unsigned extra=opt("TC_PAGE_MIB",0);
+-        require(extra<=57344,"pageable cache budget");
+-        size_t budget=std::min<size_t>((mb+extra)*MiB,available>margin?available-margin:0);
+-        if(streaming||extraSlots)require(largest<=12*MiB,"expert too large for bypass ring");
+-        size_t allocated=0,pinned=0;
+-        bool tryPin=true;
+-        for(auto& r:layers){
+-            size_t count=std::min<size_t>(N,budget/L/r.bytes);
+-            if(count<K)break;
+-            size_t bytes=count*r.bytes;
+-            require(GlobalMemoryStatusEx(&m),"RAM query failed");
+-            if(std::min(m.ullAvailPhys,m.ullAvailPageFile)<margin+bytes)break;
+-            // WDDM pinning can also consume commit. Keep the remainder
+-            // pageable when there is only enough commit for the backing store.
+-            if(m.ullAvailPageFile<margin+budget-allocated+bytes)tryPin=false;
+-            r.first=std::min(count,mb*MiB/L/r.bytes);
+-            r.ram=std::make_unique<RamSlab>(r.first*r.bytes,tryPin);
+-            tryPin=r.ram->pinned;
+-            if(count>r.first)r.overflow=std::make_unique<RamSlab>((count-r.first)*r.bytes,false);
+-            r.host.slots.resize(count);
+-            width=std::min(width,int(count/K));
+-            allocated+=bytes;
+-            if(tryPin)pinned+=r.first*r.bytes;
+-        }
+-        std::fprintf(stderr,"ram_actual_mib=%zu pinned_mib=%zu policy=%s stripe_a_pct=%u\n",
+-                     allocated/MiB,pinned/MiB,aging?"lfu":"lru",cumulative[0]);
++        size_t freeMiB=m.ullAvailPhys/MiB;
++        size_t available=freeMiB>12288?freeMiB-12288:0;
++        size_t budget=std::min<size_t>(turboOption("TC_RAM_MIB",98304,1048576),available)*MiB;
++        size_t defaultPin=std::min<size_t>(88064,freeMiB>24576?freeMiB-24576:0);
++        size_t pinBudget=std::min<size_t>(turboOption("TC_PIN_MIB",defaultPin,1048576)*MiB,budget);
++        TurboPlan<L,N> plan;
++        for(int l=0;l<L;l++){
++            auto& r=layers[l];
++            plan.rows[l]={r.bytes,int(r.entries.size())};
++        }
++        if(secondaryBytes){
++            plan.plan(secondaryBytes,budget,turboOption("QALT_PRIMARY_BACKING",16,N),
++                      turboOption("QALT_PEER_BACKING",11,N));
++        }
++        // A failed pin must not leave colder layers pinned ahead of hotter
++        // pageable rows. Retry a smaller global prefix before loading data.
++        if(secondaryBytes){
++            require(order,"missing host rank order");
++            for(;;){
++                auto quotas=plan.pinnedPrefix(order,pinBudget);
++                bool ok=true;
++                for(int l=0;l<L;l++)if(quotas[l]){
++                    auto& r=layers[l];
++                    r.first=quotas[l];
++                    r.ram=std::make_unique<RamSlab>(r.first*r.bytes,true);
++                    if(!r.ram->pinned){ok=false;break;}
++                }
++                if(ok)break;
++                for(auto& r:layers){r.ram.reset();r.first=0;}
++                pinBudget/=2;
++            }
++        }
++        size_t allocated=0,pinned=0,pinnedExperts=0,pageableExperts=0;
++        for(int l=0;l<L;l++){
++            auto& r=layers[l];auto& row=plan.rows[l];
++            r.peer.slots.resize(row.peer);
++            r.peerSlot.resize(row.peer);
++            r.backing=row.backing;r.peerBacking=row.peerBacking;
++            size_t n=secondaryBytes?row.host:std::min<size_t>(N,budget/L/r.bytes);
++            require(n>=K,"RAM cache too small");
++            if(!r.ram){
++                size_t quota=secondaryBytes?0:std::min(n,(pinBudget-pinned)/r.bytes);
++                r.first=quota?quota:n;
++                r.ram=std::make_unique<RamSlab>(r.first*r.bytes,quota!=0);
++            }
++            require(r.first<=n,"invalid pinned quota");
++            if(n>r.first)r.overflow=std::make_unique<RamSlab>((n-r.first)*r.bytes,false);
++            size_t locked=r.ram->pinned?r.first:0;
++            pinned+=locked*r.bytes;pinnedExperts+=locked;pageableExperts+=n-locked;
++            allocated+=n*r.bytes;
++            r.host.slots.resize(n);
++            width=std::min(width,int(n/K));
++        }
++        std::fprintf(stderr,"ram_actual_mib=%.7f pinned_experts=%zu pageable_experts=%zu pinned_mib=%.7f pageable_mib=%.7f\n",
++                     double(allocated)/MiB,pinnedExperts,pageableExperts,double(pinned)/MiB,double(allocated-pinned)/MiB);
+@@ -283 +318,2 @@
+-            auto dst=reserveSlot(r,ids[e],e,epoch,result);
++            int temp=protect&&(!incoming[e]||r.peer.loc[ids[e]]>=0||!r.entries.writable(epoch))?e:-1;
++            auto dst=reserveSlot(r,ids[e],e,epoch,result,temp);
+--- a/src/worker.cpp
++++ b/src/worker.cpp
+@@ -16 +16 @@
+-namespace {
++namespace qalt_worker __attribute__((visibility("hidden"))) {
+@@ -29 +29 @@
+-struct alignas(32) Inputs {__m256i q[D/32];float scale[D/32];__m256 val[D/256][4][8];};
++struct alignas(32) [[gnu::visibility("default")]] Inputs {__m256i q[D/32];float scale[D/32];__m256 val[D/256][4][8];};
+@@ -125 +125 @@
+-struct Matrix {
++struct [[gnu::visibility("default")]] Matrix {
+@@ -141,0 +142 @@
++using namespace qalt_worker;
