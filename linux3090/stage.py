@@ -10,8 +10,8 @@ import tempfile
 here = Path(__file__).resolve().parent
 repo = here.parent
 
-def stage(root, engine, source_only):
-    if sys.platform != 'linux':
+def stage(root, engine, source_only, *, verify=False):
+    if sys.platform != 'linux' and not (verify and source_only):
         raise SystemExit('Linux only. Keep the normal Windows launcher on Windows.')
     root = root.resolve()
     if root == repo or repo in root.parents:
@@ -19,7 +19,7 @@ def stage(root, engine, source_only):
     output = root / engine
     if output.exists() or output.is_symlink():
         raise SystemExit(f'Refusing to replace {output}')
-    # base.sha256 pins the Git blobs from cd3529e, before checkout filters.
+    # base.sha256 pins this release's sources before checkout filters.
     manifest = {}
     for line in (here / 'base.sha256').read_text().splitlines():
         digest, name = line.split('  ', 1)
@@ -33,7 +33,7 @@ def stage(root, engine, source_only):
             raise SystemExit(f'Source revision mismatch for {name}')
         manifest[name] = data
     if not {'src/core.cu', 'src/install_1214.py', 'LICENSE', 'qalt.example.json'} <= manifest.keys():
-        raise SystemExit('Incomplete base.sha256 for cd3529e')
+        raise SystemExit('Incomplete base.sha256')
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         checkout = Path(tmp) / engine
@@ -46,10 +46,19 @@ def stage(root, engine, source_only):
             for f in sorted((here / group).iterdir()):
                 if f.is_file() and f.suffix in ('.cpp', '.cuh', '.hpp', '.py', '.sh'):
                     (linux / f.name).write_bytes(f.read_bytes().replace(b'\r\n', b'\n'))
+        patch = shutil.which('patch')
+        if not patch and sys.platform == 'win32' and (git := shutil.which('git')):
+            patch = shutil.which('patch', path=str(Path(git).parents[1] / 'usr' / 'bin'))
+        if not patch:
+            raise SystemExit('GNU patch is required')
+        command = [patch, '--batch', '--forward', '--fuzz=0', '-p1']
         for overlay in ['speed.diff'] + ([] if engine == 'speed' else [engine + '.diff']):
             data = (here / overlay).read_bytes().replace(b'\r\n', b'\n')
-            subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', '-p1'],
-                           cwd=checkout, input=data, check=True)
+            if verify:
+                subprocess.run(command + ['--dry-run', '--silent'], cwd=checkout, input=data, check=True)
+            subprocess.run(command, cwd=checkout, input=data, check=True)
+        if verify and any(checkout.rglob('*.rej')):
+            raise SystemExit(f'Patch rejects in {engine}')
         if not source_only:
             subprocess.run(['bash', 'linux/build.sh'], cwd=checkout, check=True)
         checkout.rename(output)

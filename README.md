@@ -233,9 +233,11 @@ Install [training dependencies](eagle/requirements.txt) in a separate environmen
 <details>
 <summary>Routing presets</summary>
 
-- `exact` keeps all selected routes. Use it for parity checks.
+- `exact` is the default. It keeps all selected experts for lossless routing on factual and multilingual tasks. Use temperature 0 for greedy parity checks.
 - `balanced` prunes routes conservatively to reduce transfers.
 - `fast` favors cached experts. Check quality on your own prompts before switching.
+
+On DeepSeek, `balanced` and `fast` keep at least four of six experts during decoding (`floor=4`). The chat server discourages repeated cycles and stops persistent loops. The dashboard starts at temperature 0.6.
 
 Change presets while idle in the dashboard or start with `.\qalt-server.cmd --preset exact`.
 

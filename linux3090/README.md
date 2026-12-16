@@ -105,12 +105,12 @@ python3 linux3090/run.py "$DEPLOY" split --route overlap
 
 ## Windows verification
 
-This add-on changes zero Windows or RTX 5090 runtime or build files. From a full clone, run `python3 linux3090/check_isolation.py`. Against `cd3529e`, it checks 27 Linux additions, allows only the three public documentation edits and `.gitignore`, compares all 139 protected upstream files byte for byte and verifies the source manifest.
+Run `python3 linux3090/check_isolation.py` from a Git checkout with GNU patch installed. It checks the 27 add-on files and the current source manifest, then dry-runs and applies all three engine patch sequences in temporary copies outside the checkout. It does not build or run CUDA.
 
 Use the helper from the Linux-enabled clone to check a separate Windows installation. In PowerShell, point `$Stock` to the actual single-GPU installation. Save a new manifest outside both folders before introducing the add-on, then compare after the change.
 
 ```powershell
-$Stock = 'C:\QALT'
+$Stock = Join-Path $HOME 'QALT'
 $Before = Join-Path $env:TEMP 'qalt-5090-before.json'
 python .\linux3090\verify_single.py "$Stock" --save "$Before"
 # After adding the module, before running inference

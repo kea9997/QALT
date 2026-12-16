@@ -207,7 +207,7 @@ def session(a,env,tok):
         print(json.dumps(dict(label=label,cached_tokens=skipped,**counters,**({'ids':output} if 'TC_PREFIX' in env else {}),text=b''.join(tok.raw(k) for k in output if k!=1).decode('utf8','replace')),ensure_ascii=False))
 
 # Minimum K, SSD mass, RAM mass, optional cold-read cap.
-PRESETS={'exact':None,'balanced':(3,.55,.70,None),'fast':(2,.40,.55,0),
+PRESETS={'exact':None,'balanced':(4,.75,.90,None),'fast':(4,.65,.85,2),
          'qwen4-mtp':(2,.40,.55,0),
          'dflash':(2,.45,.60,None)}
 

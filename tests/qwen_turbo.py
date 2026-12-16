@@ -20,6 +20,8 @@ with patch.object(server.text, 'cublas_dir', return_value=root):
         (['--preset', 'balanced', '--tc-prefill', '--prefill-ram-cap', '16'], 'balanced', 'cap16', True),
         (['--preset', 'fast', '--prefill-vram-only'], 'fast', 'vram-only', True),
         (['--prefill-zero-ssd'], entry['preset'], 'zero-ssd', True),
+        (['--prefill-vram-only'], entry['preset'], 'vram-only', True),
+        (['--prefill-ram-cap', '16'], entry['preset'], 'cap16', True),
         (['--no-tc-prefill'], entry['preset'], 'full', False),
     ]:
         a, env = server.options(['--model', name, *args], cfg)
@@ -30,7 +32,9 @@ with patch.object(server.text, 'cublas_dir', return_value=root):
             for mode in server.BUDGETS:
                 assert server.policy_options(a, current, dict(preset='balanced', prefill_mode=mode))['prefill_mode'] == mode
         server.select_model(a, next(k for k, v in cfg["models"].items() if v["arch"] == "deepseek41"))
-        d, original = server.options(args, cfg)
+        # An implicit Qwen budget cannot apply to exact DeepSeek on switch-back.
+        qwen_only = args and args[0].startswith('--prefill-') and cfg['preset'] == 'exact'
+        d, original = server.options([] if qwen_only else args, cfg)
         assert (a.preset, a.tc_prefill, env) == (d.preset, d.tc_prefill, original)
         server.select_model(a, name)
         assert (a.preset, a.qwen_mode, a.tc_prefill) == (preset, tier, tensor)

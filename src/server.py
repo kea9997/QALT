@@ -306,6 +306,44 @@ class Template:
         return prompt + prefix, prompt.endswith("<think>"), allowed, prefix
 
 
+def loop_guard(tokens, exact_greedy):
+    """Return (next token to discourage, stop). Inspect at most 5 * 64 IDs."""
+    if not exact_greedy and len(tokens) >= 16 and tokens[-16:] == [tokens[-1]] * 16:
+        return tokens[-1], tokens[-32:] == [tokens[-1]] * 32
+    repeats = 5 if exact_greedy else 3
+    for p in range(16 if exact_greedy else 8, min(64, len(tokens) // repeats) + 1):
+        if tokens[-1] != tokens[-1-p]:
+            continue
+        cycle = tokens[-p:]
+        if tokens[-repeats*p:] == cycle * repeats:
+            if exact_greedy or tokens[-5*p:] == cycle * 5:
+                return None, True
+            return cycle[0], False
+    if not exact_greedy and len(tokens) >= 32:
+        win = tokens[-256:]
+        tail = win[-8:]
+        hits = [win[idx + 8] for idx in range(len(win) - 8) if win[idx:idx + 8] == tail]
+        if len(hits) >= 6:
+            return None, True
+        if len(hits) >= 3:
+            return list(dict.fromkeys(hits)), False
+    return None, False
+
+
+def adjust_logits(logits, tokens, penalty, discourage):
+    if (penalty == 1 or not tokens) and discourage is None:
+        return logits
+    scores = logits.copy()  # Keep the decoder's cached logits intact.
+    if penalty != 1 and tokens:
+        import numpy as np
+        seen = list(set(tokens[-256:]))
+        values = scores[seen]
+        scores[seen] = np.where(values < 0, values * penalty, values / penalty)
+    if discourage is not None:
+        scores[discourage] -= 8.
+    return scores
+
+
 def sample(logits, temperature, top_p):
     if not temperature:
         return int(logits.argmax())
@@ -998,7 +1036,7 @@ class Engine:
         self.check(self.lib.qalt_stats(self.ptr, counters)==0)
         return counters
 
-    def generate(self, ids, out, limit, temp, top_p, poll, source, on_prefix=None):
+    def generate(self, ids, out, limit, temp, top_p, poll, source, on_prefix=None, repetition_penalty=1.0):
         before = self.stats()
         start = clock()
         self.telemetry.begin(source, len(ids), start)
@@ -1010,24 +1048,28 @@ class Engine:
             decode = codecs.getincrementaldecoder("utf8")("replace")
             finish = "length"
             generated = []
+            exact_greedy = self.args.preset == "exact" and not temp
+            discourage = None
             spec = None
-            if self.spec_cfg:
+            # Native greedy and speculative picks bypass the Python logits.
+            if self.spec_cfg and repetition_penalty == 1:
                 from qwen_spec import Speculator
                 spec = Speculator(self, ids, self.spec_cfg, temp, top_p)
+            use_spec = spec is not None
             queue = []
             for i in range(limit):
-                if i and spec:
+                if i and use_spec:
                     if not queue:
                         queue = spec.batch(token, limit-i)
                         batch_start = i
                     token = queue.pop(0)
-                elif i and self.generic and not temp:
+                elif i and self.generic and not temp and repetition_penalty == 1 and discourage is None:
                     token = self.lib.decoder_step(self.ptr, token, 1, None)
                     self.check(token >= 0)
                 else:
                     if i:
                         self.predict(token)
-                    token = sample(self.logits, temp, top_p)
+                    token = sample(adjust_logits(self.logits, generated, repetition_penalty, discourage), temp, top_p)
                 generated.append(token)
                 now = clock()
                 if not i:
@@ -1037,9 +1079,13 @@ class Engine:
                 eos = token in self.chat.eog if self.chat.generic else token == self.chat.eos
                 if not eos:
                     out.feed(decode.decode(self.chat.bpe.raw(token)))
-                stopped = eos or out.done
-                if i and spec and (not queue or stopped):
+                discourage, runaway = loop_guard(generated, exact_greedy)
+                stopped = eos or out.done or runaway
+                if i and use_spec and (not queue or stopped or discourage is not None):
                     spec.commit(generated[batch_start:])
+                    # Discard unconsumed guesses and resume with target logits.
+                    if discourage is not None:
+                        use_spec = False
                     now = clock()
                 if stopped:
                     finish = "tool_calls" if out.calls else "stop"
@@ -1361,6 +1407,8 @@ class DecoderSession:
         temp = float(req["temperature"]) if req.get("temperature") is not None else 0
         top_p = float(req["top_p"]) if req.get("top_p") is not None else 1
         require(0 <= temp <= 2 and 0 < top_p <= 1, "invalid temperature or top_p")
+        rp = req.get("repetition_penalty", 1.0)
+        require(type(rp) in (int, float) and .5 <= rp <= 2, "repetition_penalty must be between 0.5 and 2")
         limit = req.get("max_completion_tokens")
         if limit is None:
             limit = req.get("max_tokens")
@@ -1392,7 +1440,8 @@ class DecoderSession:
             out.feed(prefix)
         try:
             finish, usage, metrics = engine.generate(ids, out, min(limit, a.ctx-len(ids)),
-                                                     temp, top_p, self.poll, source, adapter.start if adapter else None)
+                                                     temp, top_p, self.poll, source, adapter.start if adapter else None,
+                                                     repetition_penalty=rp)
         except (ValueError, RecursionError) as exc:
             return self.error(500, f"Invalid model output ({exc})")
         extra = {}
@@ -1698,6 +1747,20 @@ def options(argv=None, config=None):
     if a.snapshot_namespace and not re.fullmatch("[a-zA-Z0-9_-]{1,64}", a.snapshot_namespace):
         p.error("invalid snapshot namespace")
     a.qwen_tensor = a.layer_prefill and a.tc_prefill is not False
+    if a.arch == "qwen_moe":
+        if a.prefill_ram_cap not in (None, 0, 16):
+            p.error("Qwen supports RAM caps 0 and 16")
+        budgets = sum((a.prefill_ram_cap is not None, a.prefill_zero_ssd, a.prefill_vram_only))
+        if budgets > 1:
+            p.error("choose a single prefill budget")
+        if budgets and not (a.layer_prefill and a.prewarm_ram):
+            p.error("Qwen prefill budgets require layer prefill and prewarm")
+        # Qwen uses requested_tier. Keep its budget out of the shared
+        # environment when switching back to exact DeepSeek.
+        if (a.preset == "exact" and not a.explicit_preset
+                and a.models[a.model_id].get("preset", a.preset) != "exact"):
+            a.prefill_ram_cap = None
+            a.prefill_zero_ssd = a.prefill_vram_only = False
     if a.tc_prefill is None:
         # Launcher preference only. Explicit precision, budget, preset and
         # cache switches remain usable without inheriting a conflicting mask.
@@ -1728,11 +1791,6 @@ def options(argv=None, config=None):
         k, tau, ram, miss = text.PRESETS[a.preset]
         env.update(TC_DYN_K=str(k), TC_DYN_TAU=str(tau), TC_DYN_RAM_TAU=str(ram),
                    TC_DYN_MAX_MISS=str(6 if miss is None else miss))
-    if a.arch == "qwen_moe":
-        if a.prefill_ram_cap not in (None, 0, 16):
-            p.error("Qwen supports RAM caps 0 and 16")
-        if a.prefill_zero_ssd and not a.prewarm_ram:
-            p.error("Qwen zero-ssd requires prewarm")
     text.tensor_env(a, p, env)
     a.initial_preset, a.initial_tensor = a.preset, a.tc_prefill
     select_model(a, a.model_id)

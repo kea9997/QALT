@@ -59,8 +59,8 @@ assert not env and exact.exact_fp32 and exact.quant=='IQ2_XS' and not exact.draf
 for name in ('balanced','fast','dflash'):
     a,env=check_policy(name)
     assert a.quant=='IQ2_XS' and not a.mmq
-    assert int(env['TC_DYN_K'])==(3 if name=='balanced' else 2)
-    params={'balanced':(.55,.70,6),'fast':(.40,.55,0),'dflash':(.45,.60,6)}
+    assert int(env['TC_DYN_K'])==(2 if name=='dflash' else 4)
+    params={'balanced':(.75,.90,6),'fast':(.65,.85,2),'dflash':(.45,.60,6)}
     assert (a.dyn_tau,a.dyn_ram_tau,int(env['TC_DYN_MAX_MISS']))==params[name]
     if name=='dflash':
         assert a.draft==4 and a.combined and a.confidence==55
@@ -74,7 +74,7 @@ print('default and four presets PASS')
 a,env=check_policy('qwen4-mtp','--eagle-k','2','--eagle-conf','0')
 assert a.eagle.name=='eagle_v3.bin' and a.draft==2 and a.confidence==0 and a.dyn_max_miss==0
 a,env=check_policy('balanced','--eagle','eagle/eagle_v3.bin')
-assert a.dyn_k==3 and a.spark_dk is None
+assert a.dyn_k==4 and a.spark_dk is None
 a,env=check_policy('qwen4-mtp','--mmq','--ngram','--eagle-k','4','--eagle-conf','100')
 assert a.mmq and a.ngram and a.draft==4 and a.confidence==100 and a.dyn_max_miss==0
 print('qwen4-mtp and balanced + EAGLE PASS')
