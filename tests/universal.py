@@ -77,6 +77,9 @@ def config(tmp):
             assert server.run_hook(a.hooks, "pre_load_yield_cmd")
             assert server.run_hook(a.hooks, "post_unload_resume_cmd", wait=False)
             assert run.call_args.args[0] == ["test", "pause"] and start.call_args.args[0] == ["test", "resume"]
+            # The managed launcher can have a closed Windows stdin on exit.
+            for command in (run, start):
+                assert command.call_args.kwargs["stdin"] == server.subprocess.DEVNULL
     assert cfg.storage_mode(171<<30,155<<30) == "ram-resident"
     assert cfg.storage_mode((171<<30)-1,155<<30) == "3-tier-nvme"
     print("PASS config, CLI precedence, simulated hooks, storage threshold")

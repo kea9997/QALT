@@ -330,6 +330,39 @@ def loop_guard(tokens, exact_greedy):
     return None, False
 
 
+def repeated_phrase(tokens, raw):
+    """Detect imminent copying of a long prose fragment in the same sentence."""
+    # A comma can split a short loop into identical clauses that never
+    # reach the longer prose check below. Stop the third copy at its start.
+    if len(tokens) >= 8 and raw(tokens[-1]) == b",":
+        for n in range(4, min(40, len(tokens)//2)+1):
+            if tokens[-n-1] != tokens[-1] or tokens[-2*n:-n] != tokens[-n:]:
+                continue
+            if not raw(tokens[-n]).startswith(b" "):
+                continue
+            clause = b"".join(map(raw, tokens[-n:-1])).decode("utf-8", "replace")
+            if len(set(clause.split())) >= 3 and clause.replace(" ", "").isalpha():
+                return tokens[-n]
+    width = 14
+    if len(tokens) < 2*width:
+        return None
+    tail = tokens[-width:]
+    for gap in range(width, min(64, len(tokens)-width)+1):
+        if tokens[-gap-1] != tail[-1] or tokens[-gap-width:-gap] != tail:
+            continue
+        # Intervene only between words. Leave templates, lists, equations,
+        # code fragments, byte fragments and repeated single words alone.
+        following = tokens[-gap]
+        if not raw(following).startswith(b" "):
+            continue
+        phrase = b"".join(map(raw, tail)).decode("utf-8", "replace")
+        if len(set(phrase.split())) >= 4 and phrase.replace(" ", "").isalpha():
+            between = b"".join(map(raw, tokens[-gap:-width]))
+            if not re.search(r"[.?!。！？\r\n]", between.decode("utf-8", "replace")):
+                return following
+    return None
+
+
 def adjust_logits(logits, tokens, penalty, discourage):
     if (penalty == 1 or not tokens) and discourage is None:
         return logits
@@ -347,16 +380,8 @@ def adjust_logits(logits, tokens, penalty, discourage):
 def sample(logits, temperature, top_p):
     if not temperature:
         return int(logits.argmax())
-    import numpy as np
-    scores = logits.astype(np.float64)
-    scores -= scores.max()
-    probs = np.exp(scores / temperature)
-    probs /= probs.sum()
-    if top_p < 1:
-        order = np.argsort(-probs)
-        probs[order[np.cumsum(probs[order]) - probs[order] >= top_p]] = 0
-        probs /= probs.sum()
-    return int(np.random.choice(len(probs), p=probs))
+    from qwen_spec import draw_logits
+    return draw_logits(logits, temperature, top_p)
 
 
 class ModelSpec(c.Structure):
@@ -389,6 +414,8 @@ def load_library(runner=False):
     lib.qalt_open.argtypes = [s,s,s,s,s,p,i,i,i]
     lib.qalt_open.restype = p
     lib.qalt_stats.argtypes = [p,p]
+    if hasattr(lib, "qalt_expert_stats"):
+        lib.qalt_expert_stats.argtypes = [p,p]
     lib.qalt_draft_status.argtypes = [p,p,p]
     lib.qalt_draft.argtypes = [p,i,i,p,p]
     lib.qalt_verify.argtypes = [p,p,i,p,p]
@@ -488,7 +515,8 @@ def run_hook(hooks, key, *, wait=True):
     port = hooks.get("yield_check_port")
     if wait and port and not _port_listening(port):
         return False
-    flags = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    # On managed shutdown the supervisor's redirected stdin may already be closed.
+    flags = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
         if wait:
@@ -632,6 +660,8 @@ class Telemetry:
                 "zero-ssd" if a.prefill_zero_ssd else "full")
         if a.arch != "deepseek41":
             mode = a.qwen_mode
+        elif a.preset == "turbo" and a.turbo_auto:
+            mode = "auto"
         self.engine = dict(name=ENGINE_NAME, arch=a.arch, available_models=list(a.models),
                            model_arches={k:v["arch"] for k,v in a.models.items()}, state="loading", loaded=False, model=a.model_id, quant=a.quant, preset=a.preset,
                            ctx=a.ctx, tc_prefill=a.tc_prefill and (a.arch=="qwen_moe" or a.preset!="exact"), prefill_mode=mode, prewarm_s=None,
@@ -727,7 +757,7 @@ class Telemetry:
                                        new_tokens=metrics["new"], completion_tokens=metrics["completion"],
                                        **{k: metrics[k] for k in ("kv_source", "restore_ms", "ttft_s", "prefill_tok_s", "decode_tok_s",
                                                                   "tool_calls", "finish_reason")},
-                                       **{k: metrics[k] for k in SPEC_KEYS if k in metrics}))
+                                       **{k: metrics[k] for k in (*SPEC_KEYS, "effective_prefill") if k in metrics}))
             self.active = None
             self.engine.update(state="error" if engine.failed else "idle", cached_tokens=engine.cached,
                                snapshot_available=engine.kv.active.policy == engine.policy)
@@ -765,19 +795,58 @@ def disk_index(args, readonly=False, vocab=None):
     return cls(root, args.quant, args.ctx, tag, vocab=vocab)
 
 
-PRESETS = ("exact", "balanced", "fast")
+# Adaptive is a server policy. The native ABI still has four modes.
+PRESETS = ("exact", "balanced", "fast", "turbo", "adaptive")
+# Native policy index 3, DeepSeek only. Keep legacy text CLI presets separate.
+TURBO_ROUTE = (2, .50, .65, 1)
 BUDGETS = {"vram-only": 0, "cap16": 16, "zero-ssd": -1, "full": -2}
+TURBO_SHORT = 128
+TURBO_RESIDENT = 512
+TURBO_ANSWER_OPENING = 48
+ADAPTIVE_REASONING_OPENING = 64
+
+
+def thought_boundary(out, count, budget):
+    """Prefer a completed sentence in the last quarter of a long budget."""
+    if count >= budget:
+        return True
+    if budget < 64 or count * 4 < budget * 3:
+        return False
+    parts = out.parts["reasoning_content"]
+    if out.pending.strip() or not parts:
+        return False
+    # The parser can buffer a newline as the start of a tool delimiter.
+    # Don't mistake a decimal point or numbered list for a sentence end.
+    tail = "".join(parts[-3:]) + out.pending
+    return tail.endswith("\n") or bool(re.search(r"(?:(?<!\d)\.|[!?。！？])\s*$", tail))
+
+
+def effective_prefill(mode, new_tokens):
+    if mode == "auto":
+        if new_tokens <= TURBO_SHORT:
+            return "full"
+        return "zero-ssd" if new_tokens <= TURBO_RESIDENT else "vram-only"
+    return mode
 
 
 def policy_options(a, current, req):
     require(req and set(req) <= {"preset", "prefill_mode"}, "expected preset or prefill_mode")
     preset = req.get("preset", current["preset"])
     mode = req.get("prefill_mode", current["prefill_mode"])
-    require(preset in PRESETS and isinstance(mode, str) and mode in BUDGETS, "unknown preset or prefill mode")
-    if preset == "exact":
+    if "prefill_mode" not in req and preset != current["preset"]:
+        if preset == "turbo":
+            mode = "auto"
+        elif mode == "auto":
+            mode = "vram-only"
+    require(preset in PRESETS and isinstance(mode, str) and
+            (mode in BUDGETS or (mode == "auto" and preset == "turbo")), "unknown preset or prefill mode")
+    require(preset not in ("turbo", "adaptive") or a.arch == "deepseek41", "preset requires DeepSeek")
+    if preset == "adaptive":
+        require(a.layer_prefill, "adaptive requires layer prefill")
+    if preset in ("exact", "adaptive"):
         mode = "full"
     require(mode == "full" or a.layer_prefill, "layer prefill disabled")
-    require(mode == "full" or (a.arch != "qwen_moe" and BUDGETS[mode] < 0) or a.prewarm_ram, "resident budgets require prewarm")
+    require(mode == "full" or (a.arch != "qwen_moe" and mode == "zero-ssd") or a.prewarm_ram, "resident budgets require prewarm")
     return dict(preset=preset, prefill_mode=mode)
 
 
@@ -793,6 +862,23 @@ def deepseek_spec(cfg, quant):
     if not qalt_config.deepseek(dict(cfg,quant=quant))["eagle"]:
         spec["mtp_max"] = 0
     return spec if spec["spec_max"] and (spec["prompt_lookup"] or spec["mtp_max"]) else None
+
+
+def draft_options(cfg, preset, gguf):
+    """Change proposals per request, leaving the verifier and model settings intact."""
+    if gguf or preset not in ("exact", "turbo", "adaptive"):
+        return cfg
+    opts = dict(cfg, adaptive_lookup=True, series_draft=cfg.get("prompt_lookup", False))
+    if preset == "exact":
+        # Each wrong proposal loads six routed weights per layer before the
+        # target can reject it. Prefer one target step over weak EAGLE guesses.
+        opts["spec_min_p"] = max(.98, cfg.get("spec_min_p", 0))
+        opts["adaptive_verify"] = True
+    elif preset == "adaptive":
+        # Dynamic verification reuses resident weights. Let suffix lookup
+        # expand after matches and probe EAGLE at the model's own cutoff.
+        opts["spec_min_p"] = max(.85, cfg.get("spec_min_p", 0))
+    return opts
 
 
 class Engine:
@@ -916,6 +1002,10 @@ class Engine:
         a = self.args
         cap = a.prefill_ram_cap if self.mode == "ram-cap" else ""
         key = f"{a.preset}/{self.mode}/{cap}/{a.tc_prefill}/{a.layer_prefill}"
+        if self.mode == "auto":
+            key += f"/resident-{TURBO_RESIDENT}"
+        if a.preset == "adaptive":
+            key += f"/reason-{ADAPTIVE_REASONING_OPENING}/answer-{TURBO_ANSWER_OPENING}"
         if self.qwen and self.mode != "full":
             key += f"/{self.alloc.get('gpu_experts')}/{self.alloc.get('host_experts')}"
         return key
@@ -924,8 +1014,10 @@ class Engine:
         a = self.args
         policy = policy_options(a, self.telemetry.engine, req)
         preset, mode = policy["preset"], policy["prefill_mode"]
-        tc = self.tensor_available and (self.qwen or preset != "exact")
-        self.check(self.lib.decoder_set_policy(self.ptr, PRESETS.index(preset), BUDGETS[mode], tc) == 0)
+        tc = self.tensor_available and (self.qwen or preset not in ("exact", "adaptive"))
+        native = "exact" if preset == "adaptive" else preset
+        self.check(self.lib.decoder_set_policy(self.ptr, PRESETS.index(native),
+                                                BUDGETS[effective_prefill(mode, 0)], tc) == 0)
         result = dict(preset=preset, prefill_mode=mode, tc_prefill=tc)
         with self.telemetry.lock:
             a.preset, self.mode, a.tc_prefill = preset, mode, tc
@@ -979,6 +1071,12 @@ class Engine:
         buf = (c.c_int * len(ids))(*ids)
         start = self.lib.decoder_prepare_prefix(self.ptr, buf, len(ids))
         self.check(0 <= start < len(ids))
+        if self.mode == "auto":
+            # Evaluate short inputs with the same broader coverage as the
+            # opening. The first token comes from prefill logits, before
+            # generate() can change the decoding policy.
+            new_tokens = len(ids) - start
+            self._native_policy("balanced" if new_tokens <= TURBO_SHORT else "turbo", new_tokens)
         cut = None
         if not manual:
             if not start:
@@ -1036,13 +1134,33 @@ class Engine:
         self.check(self.lib.qalt_stats(self.ptr, counters)==0)
         return counters
 
-    def generate(self, ids, out, limit, temp, top_p, poll, source, on_prefix=None, repetition_penalty=1.0):
+    def expert_stats(self):
+        counters = (c.c_uint64*5)()
+        self.check(self.lib.qalt_expert_stats(self.ptr, counters)==0)
+        return counters
+
+    def _native_policy(self, preset, new_tokens=0):
+        # Change only the native runner, at a committed verifier boundary.
+        # Snapshot keys and dashboard state retain the requested preset.
+        budget = BUDGETS[effective_prefill(self.mode, new_tokens)]
+        self.check(self.lib.decoder_set_policy(self.ptr, PRESETS.index(preset),
+                                                budget, self.args.tc_prefill) == 0)
+
+    def generate(self, ids, out, limit, temp, top_p, poll, source, on_prefix=None, repetition_penalty=1.0,
+                 think_limit=0):
         before = self.stats()
         start = clock()
         self.telemetry.begin(source, len(ids), start)
+        opening = False
+        adaptive = self.args.preset == "adaptive"
+        precision_refreshes = 0
         try:
             poll()
             cached = self.prefill(ids, poll)
+            profile_io = (not self.gguf and os.getenv("QALT_IO_STATS") == "1"
+                          and hasattr(self.lib, "qalt_expert_stats"))
+            if profile_io:
+                io_start = self.expert_stats()
             if on_prefix:
                 on_prefix(len(ids), cached)
             decode = codecs.getincrementaldecoder("utf8")("replace")
@@ -1054,13 +1172,60 @@ class Engine:
             # Native greedy and speculative picks bypass the Python logits.
             if self.spec_cfg and repetition_penalty == 1:
                 from qwen_spec import Speculator
-                spec = Speculator(self, ids, self.spec_cfg, temp, top_p)
+                cfg = draft_options(self.spec_cfg, self.args.preset, self.gguf)
+                spec = Speculator(self, ids, cfg, temp, top_p)
             use_spec = spec is not None
             queue = []
+            forced_end = False
+            end_id = None
+            if self.args.preset == "exact" or adaptive:
+                think_limit = 0
+            if think_limit and limit >= 3:
+                # Leave room for a visible reply on short requests too.
+                think_limit = min(think_limit, (limit - 1) // 2)
+                marker = self.chat.encode("</think>")
+                if len(marker) == 1 and self.chat.bpe.raw(marker[0]) == b"</think>":
+                    end_id = marker[0]
+            # Keep broad expert coverage while the model chooses language and
+            # answer structure. Arbitrary numeric RAM caps have no live setter.
+            switchable = adaptive or (self.args.preset == "turbo" and self.mode != "ram-cap")
+            # Protect the setup of the reasoning trace and the start of
+            # the visible answer independently. Neither is a token limit.
+            broad_until = 24
+            if adaptive:
+                broad_until = ADAPTIVE_REASONING_OPENING if out.thinking else 8
+            if switchable:
+                self._native_policy("exact" if adaptive else "balanced")
+                opening = True
             for i in range(limit):
-                if i and use_spec:
+                if switchable and i >= broad_until and not queue:
+                    # A recurring thought is a reason to restore precision,
+                    # never to penalize a token or to terminate reasoning.
+                    if adaptive and out.thinking and loop_guard(generated, False) != (None, False):
+                        precision_refreshes += 1
+                        if not opening:
+                            self._native_policy("exact")
+                            opening = True
+                        broad_until = i + ADAPTIVE_REASONING_OPENING
+                    elif opening:
+                        self._native_policy("turbo")
+                        opening = False
+                # Only switch at a committed boundary. Ingest the previous
+                # anchor before emitting the model's own end-of-thinking ID.
+                closing = (end_id is not None and not queue and i + 1 < limit
+                           and not decode.getstate()[0] and out.thinking and out.block is None
+                           and thought_boundary(out, i, think_limit))
+                if closing:
+                    self.predict(token)
+                    if spec:
+                        spec.observe_scalar(token)
+                    token, forced_end = end_id, True
+                elif i and use_spec:
                     if not queue:
-                        queue = spec.batch(token, limit-i)
+                        remaining = limit-i
+                        if end_id is not None and i < think_limit:
+                            remaining = min(remaining, think_limit-i)
+                        queue = spec.batch(token, remaining)
                         batch_start = i
                     token = queue.pop(0)
                 elif i and self.generic and not temp and repetition_penalty == 1 and discourage is None:
@@ -1069,6 +1234,8 @@ class Engine:
                 else:
                     if i:
                         self.predict(token)
+                        if spec and self.args.preset == "turbo":
+                            spec.observe_scalar(token)
                     token = sample(adjust_logits(self.logits, generated, repetition_penalty, discourage), temp, top_p)
                 generated.append(token)
                 now = clock()
@@ -1077,19 +1244,47 @@ class Engine:
                 self.telemetry.token(i, first, now, out.thinking)
                 poll()
                 eos = token in self.chat.eog if self.chat.generic else token == self.chat.eos
+                was_thinking = out.thinking
                 if not eos:
                     out.feed(decode.decode(self.chat.bpe.raw(token)))
-                discourage, runaway = loop_guard(generated, exact_greedy)
+                answer_start = (end_id is not None or (adaptive and was_thinking)) and not out.thinking
+                if answer_start:
+                    end_id = None
+                # In Exact, let DeepSeek end its own reasoning. A repeated
+                # subproblem is not a reliable signal that reasoning is done.
+                if (self.args.preset == "exact" or adaptive) and not self.gguf and out.thinking:
+                    discourage, runaway = None, False
+                else:
+                    discourage, runaway = loop_guard(generated, exact_greedy)
+                if (self.args.preset == "turbo" and discourage is None and not runaway
+                        and not out.allowed and not out.thinking and not eos):
+                    discourage = repeated_phrase(generated, self.chat.bpe.raw)
+                    if discourage is not None and "".join(out.parts["content"]).count("```") % 2:
+                        discourage = None
                 stopped = eos or out.done or runaway
-                if i and use_spec and (not queue or stopped or discourage is not None):
+                if i and use_spec and not closing and (not queue or stopped or answer_start or discourage is not None):
                     spec.commit(generated[batch_start:])
+                    if answer_start:
+                        queue.clear()
                     # Discard unconsumed guesses and resume with target logits.
                     if discourage is not None:
+                        queue.clear()
                         use_spec = False
                     now = clock()
+                elif i and not use_spec and spec and self.args.preset == "turbo" and discourage is None:
+                    # The penalty has been applied with target logits. The
+                    # scalar step published the correct EAGLE state and KV.
+                    use_spec = True
                 if stopped:
                     finish = "tool_calls" if out.calls else "stop"
                     break
+                # A natural </think> can land inside a verified draft. Only
+                # switch after committing its prefix and dropping the tail.
+                if answer_start and switchable:
+                    broad_until = i + 1 + TURBO_ANSWER_OPENING
+                    if not opening:
+                        self._native_policy("exact" if adaptive else "balanced")
+                        opening = True
             if not out.done and (finish != "length" or out.block is None):
                 out.feed(decode.decode(b"", final=True), final=True)
             self.step(token)
@@ -1099,6 +1294,12 @@ class Engine:
         except Exception:
             self.reset()
             raise
+        finally:
+            if adaptive:
+                # A later request must always prefill with all six experts.
+                self._native_policy("exact")
+            elif opening:
+                self._native_policy("turbo")
         ttft = first-start
         metrics = dict(kv_source=self.kv.origin, restore_ms=self.kv.restore_ms, prompt=len(ids), cached=cached, new=len(ids)-cached,
                        prefill_tok_s=round((len(ids)-cached)/ttft, 4), ttft_s=round(ttft, 6),
@@ -1106,12 +1307,41 @@ class Engine:
                        tool_calls=len(out.calls), finish_reason=finish)
         if spec:
             metrics.update(spec.metrics())
+        if profile_io:
+            # Begin after prefill, end after the last anchor. Includes
+            # rejected drafts. Disk waits overlap compute and DMA.
+            io_end = self.expert_stats()
+            metrics["expert_io"] = dict(read_bytes=io_end[0]-io_start[0],
+                                        host_wait_ms=(io_end[1]-io_start[1])/1e6,
+                                        h2d_bytes=io_end[2]-io_start[2],
+                                        duplicate_slots=io_end[3], unique_experts=io_end[4])
+            if adaptive:
+                metrics["expert_io"]["reasoning_refreshes"] = precision_refreshes
+            if spec and spec.steps:
+                # Only verifier windows contribute to routedCount. Count
+                # all verified rows, including proposals later rejected.
+                rows = spec.steps + spec.drafts
+                routes = spec.routes.value - spec.start[1]
+                metrics["expert_io"]["experts_per_layer"] = round(
+                    routes / (rows * self.telemetry.engine["n_layer"]), 4)
+        if think_limit:
+            metrics["thinking_limited"] = forced_end
+        if self.mode == "auto":
+            metrics["effective_prefill"] = effective_prefill(self.mode, len(ids)-cached) if len(ids)>cached else "cached"
         gpu, ram, ng, nh, io, kv, tokens = self.stats()
         with self.telemetry.lock:
             self.telemetry.engine["ssd_mb_tok"] = round((io-before[4])/1e6/max(1,tokens-before[6]),6)
+            if profile_io:
+                metrics["expert_io"].update(host_experts=nh, host_used_mib=round(ram/MIB),
+                                            ssd_mb_tok=self.telemetry.engine["ssd_mb_tok"])
             if self.gguf:
                 self.telemetry.engine.update(gpu_cache_mib=round(gpu/MIB), ram_actual_mib=round(ram/MIB),
                     gpu_experts=ng,host_experts=nh,kv_bytes=kv,timeline_mib=round(kv/MIB,2))
+            elif nh > (self.telemetry.engine.get("host_experts") or 0):
+                # Extra host slabs fill on demand. Keep the initial allocation
+                # as a lower bound until more slots actually contain weights.
+                self.telemetry.engine.update(host_experts=nh, ram_actual_mib=max(
+                    round(ram/MIB), self.telemetry.engine.get("ram_actual_mib") or 0))
         self.telemetry.finish(self, metrics)
         print(dumps(metrics), flush=True)
         usage = dict(prompt_tokens=len(ids), completion_tokens=i+1, total_tokens=len(ids)+i+1,
@@ -1417,6 +1647,9 @@ class DecoderSession:
         require(type(limit) is int and limit > 0, "expected a positive token limit")
         include_usage = (req.get("stream_options") or {}).get("include_usage")
         prompt, thinking, allowed, prefix = engine.chat.render(req)
+        think_limit = (getattr(a, "turbo_thinking_limit", 0)
+                       if thinking and not adapter and not req.get("tools") and a.preset == "turbo"
+                       and req.get("reasoning_effort") == "low" else 0)
         ids = engine.chat.encode(prompt)
         if len(ids) >= a.ctx or (adapter and len(ids)+limit > a.ctx):
             detail = f" Requested output is {limit} tokens." if adapter else ""
@@ -1441,14 +1674,21 @@ class DecoderSession:
         try:
             finish, usage, metrics = engine.generate(ids, out, min(limit, a.ctx-len(ids)),
                                                      temp, top_p, self.poll, source, adapter.start if adapter else None,
-                                                     repetition_penalty=rp)
+                                                     repetition_penalty=rp, think_limit=think_limit)
         except (ValueError, RecursionError) as exc:
             return self.error(500, f"Invalid model output ({exc})")
         extra = {}
+        if "thinking_limited" in metrics:
+            extra["thinking_limited"] = metrics["thinking_limited"]
+        if "expert_io" in metrics:
+            extra["expert_io"] = metrics["expert_io"]
         if engine.generic:
             extra["timings"] = {k:metrics[k] for k in ("ttft_s","prefill_tok_s","decode_tok_s","cached","new")}
         if "spec_steps" in metrics:
             extra["timings"] = {k: metrics[k] for k in (*SPEC_KEYS, "ttft_s", "prefill_tok_s", "decode_tok_s")}
+        if "effective_prefill" in metrics:
+            extra.setdefault("timings", {k: metrics[k] for k in ("ttft_s", "prefill_tok_s", "decode_tok_s")})
+            extra["timings"]["effective_prefill"] = metrics["effective_prefill"]
         if adapter:
             self.publish()
             message = adapter.finish(finish, out.stop_sequence, usage["completion_tokens"], **extra)
@@ -1537,7 +1777,7 @@ class Server(ThreadingHTTPServer):
             t.engine, t.active, t.turn_start = data[:3]
             if len(data) > 3:
                 t.slots, t.snapshots, t.turns = data[3:]
-            if t.engine["prefill_mode"] in BUDGETS and len(data) > 3:
+            if t.engine["prefill_mode"] in (*BUDGETS, "auto") and len(data) > 3:
                 self.policy = {k: t.engine[k] for k in ("preset", "prefill_mode")}
 
     def start_load(self, req, *, auto=False):
@@ -1684,6 +1924,9 @@ def select_model(a, name):
     if not hasattr(a, "initial_preset"):
         return
     a.preset, a.tc_prefill = a.initial_preset, a.initial_tensor
+    if a.preset in ("turbo", "adaptive") and a.arch != "deepseek41":
+        # A model switch must never pass the DeepSeek-only index to GGUF.
+        a.preset = cfg.get("preset", "exact")
     if a.arch in qalt_index.GENERIC_ARCHES:
         if not a.explicit_preset:
             a.preset = cfg.get("preset",a.preset)
@@ -1705,6 +1948,8 @@ def options(argv=None, config=None):
 
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--standby", action="store_true", help="start telemetry and HTTP without loading CUDA")
+    p.add_argument("--turbo-thinking-limit", type=int, default=0,
+                   help="soft token limit for DeepSeek Turbo low reasoning without tools (0 disables)")
     p.add_argument("--auto-load", action=argparse.BooleanOptionalAction, help="allow chat requests to wake the model")
     p.add_argument("--idle-unload-min", type=float, help="minutes idle before standby (0 disables)")
     p.add_argument("--host")
@@ -1742,11 +1987,20 @@ def options(argv=None, config=None):
     if a.model_id != MODEL_ID and a.model_id not in a.models:
         a.models[a.model_id] = a.models[MODEL_ID]
     select_model(a,a.model or a.model_id)
+    if a.preset == "turbo" and a.arch != "deepseek41" and a.explicit_preset:
+        p.error("--preset turbo requires a DeepSeek model")
+    if a.preset == "adaptive" and (a.arch != "deepseek41" or not a.layer_prefill or
+            a.prefill_vram_only or a.prefill_zero_ssd or a.prefill_ram_cap is not None or
+            a.tc_prefill or a.turbo_thinking_limit):
+        p.error("adaptive requires DeepSeek full layer prefill and unrestricted reasoning")
     if a.idle_unload_min < 0 or not math.isfinite(a.idle_unload_min * 60):
         p.error("--idle-unload-min must be finite and non-negative")
     if a.snapshot_namespace and not re.fullmatch("[a-zA-Z0-9_-]{1,64}", a.snapshot_namespace):
         p.error("invalid snapshot namespace")
     a.qwen_tensor = a.layer_prefill and a.tc_prefill is not False
+    a.turbo_auto = (a.preset == "turbo" and a.explicit_preset and a.layer_prefill
+                    and a.prewarm_ram and a.tc_prefill is not False and not a.prefill_zero_ssd
+                    and not a.prefill_vram_only and a.prefill_ram_cap is None)
     if a.arch == "qwen_moe":
         if a.prefill_ram_cap not in (None, 0, 16):
             p.error("Qwen supports RAM caps 0 and 16")
@@ -1766,6 +2020,8 @@ def options(argv=None, config=None):
         # cache switches remain usable without inheriting a conflicting mask.
         prefill = os.environ.get("QALT_FAST_PREFILL", os.environ.get("V5090_FAST_PREFILL"))
         mode = cfg["prefill_mode"] if a.preset == cfg["preset"] else "full"
+        if a.preset == "turbo" and a.preset != cfg["preset"]:
+            mode = "vram-only"
         if prefill == "vram" and a.preset == "fast":
             mode = "vram-only"
         a.tc_prefill = (mode != "full" and a.preset != "exact"
@@ -1776,6 +2032,8 @@ def options(argv=None, config=None):
                 a.prefill_zero_ssd = mode == "zero-ssd"
                 if mode == "cap16":
                     a.prefill_ram_cap = 16
+    if not 0 <= a.turbo_thinking_limit <= 65536:
+        p.error("--turbo-thinking-limit must be 0..65536")
     if not 1 <= a.ctx <= 65536 or not 1 <= a.port <= 65535:
         p.error("ctx must be 1..65536 and port must be 1..65535")
     if a.prefill_zero_ssd and (not a.layer_prefill or a.preset == "exact"):
@@ -1787,8 +2045,8 @@ def options(argv=None, config=None):
         env["TC_PREWARM_RAM"] = str(text.ROOT / cfg["legacy_deepseek"]["expert_rank"])
     if a.prefill_zero_ssd:
         env["TC_PREFILL_ZERO_SSD"] = "1"
-    if a.preset != "exact":
-        k, tau, ram, miss = text.PRESETS[a.preset]
+    if a.preset not in ("exact", "adaptive"):
+        k, tau, ram, miss = TURBO_ROUTE if a.preset == "turbo" else text.PRESETS[a.preset]
         env.update(TC_DYN_K=str(k), TC_DYN_TAU=str(tau), TC_DYN_RAM_TAU=str(ram),
                    TC_DYN_MAX_MISS=str(6 if miss is None else miss))
     text.tensor_env(a, p, env)

@@ -1,6 +1,3 @@
-<p align="center">
-  <img src="docs/qalt_release_card.png" width="100%" alt="QALT · DeepSeek-V4.1-Flash-1214 · RTX 5090 Laptop 24 GB · 682.5 tok/s 4K prefill · 58.05 tok/s math decode">
-</p>
 <p align="center"><a href="README.md">English</a> | <a href="README_KO.md">한국어</a></p>
 <p align="center">
   <a href="https://github.com/kea9997/QALT/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-ff2d87"></a>
@@ -12,13 +9,15 @@
 
 # QALT
 
-Run a **223 GB MoE model on one 24 GB laptop GPU**. With 64 GB of RAM and two NVMe drives, DeepSeek-V4.1-Flash-1214 reached **58.05 tok/s** on math and **682.5 tok/s** on 4K prefill. When the idle timer expires, QALT unloads the model, returns to **0 MiB of VRAM** and keeps the local API listening.
+Run a **223 GB MoE model on one 24 GB laptop GPU**. QALT keeps frequently used expert weights in VRAM and RAM and reads the rest from NVMe. The Windows tray unloads the model when idle and keeps the local API listening.
+
+**[v1.2.0](https://github.com/kea9997/QALT/releases/tag/v1.2.0) · DeepSeek 1214** — Exact keeps all six routed experts by default. Opt-in Adaptive uses two to six during generation. Across 14 requests with reasoning enabled, average completion time fell from 19.99 to 14.14 seconds. A separate long coding request returned no answer. [Measurements and limitations](docs/BENCHMARKS.md#deepseek-1214-v120)
 
 [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Hardware](#what-runs-on-your-hardware) · [Connect agents](#connect-agents--tools) · [Linux dual RTX 3090](docs/LINUX_MULTIGPU.md)
 
 ## Why QALT
 
-Only **44.5%** of DeepSeek’s experts fit in VRAM and pinned RAM in this run. On the Korean workload, **97.4%** of expert requests hit VRAM. The difference comes from which experts the router uses repeatedly.
+In an earlier Fast benchmark, only **44.5%** of DeepSeek’s experts fit in VRAM and pinned RAM. On the Korean workload, **97.4%** of expert requests hit VRAM. The difference comes from which experts the router uses repeatedly.
 
 ```mermaid
 flowchart LR
@@ -46,15 +45,26 @@ Decode excludes the first token. TTFT measures time to first token. Each row rep
 
 ### DeepSeek-V4.1-Flash-1214
 
-`IQ2_XXS-Engram-Q3_K` · 222.88 GB · `fast` · `vram-only` · 65,536 tokens · NVMe 61:39
+`IQ2_XXS-Engram-Q3_K` · full prefill · 65,536-token context
 
-| 512-token generations | Lookup only (tok/s) | Lookup + 1214 EAGLE (tok/s) |
+| Workload | Exact (default) | Adaptive (opt-in) |
 |---|---:|---:|
-| Math | 28.80 | **58.05** |
-| Numbers | 24.11 | **30.86** |
-| Korean | **30.79** | 30.09 |
-| Code | 20.23 | **21.79** |
-| Total tokens / total decode time | 25.30 | **31.07** |
+| Reasoning on · 14 requests pooled | 15.39 tok/s | 19.07 tok/s |
+| Reasoning on · interval merge code | 14.83 tok/s | 23.22 tok/s |
+| Mean time to first visible answer | 18.16 s | 12.17 s |
+| Mean time to completion | 19.99 s | 14.14 s |
+| Reasoning on · correct answer and format | 10/10 | 10/10 |
+| Reasoning off · correct answer and format | 7/10 | 6/10 |
+| Reasoning off · 512-token code | 13.00 tok/s | 26.73 tok/s |
+| Reasoning off · four 512-token tasks pooled | 18.28 tok/s | 35.56 tok/s |
+
+Both modes completed all 14 requests. Output lengths and cache states differed, and only ten questions were scored. A separate Adaptive request for an LRU cache and tests used the entire 8,192-token allowance on reasoning and returned no answer. Prefer Exact for longer code and accuracy-sensitive work.
+
+The 512-token runs measure generation speed only. Excluding number sequences brings Adaptive to 31.01 tok/s. [Protocol and reproduction commands](docs/BENCHMARKS.md#deepseek-1214-v120)
+
+#### Historical measurements
+
+These results used earlier configurations. Perplexity and greedy parity apply to Exact.
 
 | Other measurements | Result | Conditions |
 |---|---:|---|
@@ -66,7 +76,7 @@ Decode excludes the first token. TTFT measures time to first token. Each row rep
 | Held-out perplexity | **3.1491** | `exact` |
 | Greedy parity | **PASS** | `exact` |
 
-Pooled throughput increased **22.8%** across the four generations. Available cache differed between runs, and lookup supplied every proposal in the fastest math run. The comparison cannot isolate the effect of EAGLE. The hybrid numbers run accepted 165 of 166 MTP proposals.
+We withdrew the earlier math headline and its pooled result after finding a repeated, incorrect response. [Measurement correction](docs/BENCHMARKS.md#historical-correction)
 
 ### Same engine, two more model families
 
@@ -124,6 +134,16 @@ python src/install_1214.py --verify
 
 The installer checks the pinned SHA256 of the 140 MB ZIP and each of the four files. Allow 320 MB free for installation. For offline installation, append `--archive <path-to-zip>` to the first command. `--verify` checks local files without downloading. A conflicting file stops installation. Use a separate checkout to keep custom weights.
 
+#### Upgrading to v1.2.0
+
+Exit the QALT server and tray, preserve local changes and use a developer PowerShell. Rebuild the native DLL for the updated runtime. Your existing `qalt.json` and model files stay in place.
+
+```powershell
+git pull --ff-only
+.\build.cmd --universal
+.\qalt.cmd doctor
+```
+
 ### 2. Check the environment and choose a model
 
 ```powershell
@@ -159,6 +179,8 @@ Start-Process http://127.0.0.1:8089/
 **For B without `models/hot_experts_general.bin`, replace the tray command with `.\qalt-server.cmd --no-prewarm-ram`** and open [the dashboard](http://127.0.0.1:8089/) in your browser. For a foreground server with the default settings, run `.\qalt-server.cmd`. Run one launcher at a time.
 
 The tray starts in standby. Click the pink Q and send a message. The first request waits for the model to load. Idle unload defaults to 20 minutes. Keep the unauthenticated API on loopback. Automatic KV snapshots in `cache/kv_snapshots/` can contain recoverable prompt text. Use `.\qalt-server.cmd --no-auto-snapshot` to disable automatic saves.
+
+For DeepSeek 1214, choose **Preset → Adaptive** or run `.\qalt-adaptive.cmd` in place of the tray. The dedicated launcher uses port 8096 for the [dashboard](http://127.0.0.1:8096/) and API (`http://127.0.0.1:8096/v1`). Switching presets in the dashboard keeps the current port. Adaptive lets the model end its own reasoning. Total output and context limits still apply.
 
 ## Connect agents & tools
 
@@ -234,12 +256,52 @@ Install [training dependencies](eagle/requirements.txt) in a separate environmen
 <summary>Routing presets</summary>
 
 - `exact` is the default. It keeps all selected experts for lossless routing on factual and multilingual tasks. Use temperature 0 for greedy parity checks.
+- `adaptive` is an optional DeepSeek 1214 mode. It keeps all six experts for prefill and through the verification window covering the first 64 reasoning tokens, or the first eight generated tokens when reasoning is disabled. It then uses Turbo's cache and weight rules to select two to six experts. Repeated reasoning restores all six for at least 64 more tokens at a verification boundary. When the model naturally ends reasoning, it restores all six through the window covering the first 48 answer tokens. Outputs can differ from Exact.
 - `balanced` prunes routes conservatively to reduce transfers.
 - `fast` favors cached experts. Check quality on your own prompts before switching.
+- `turbo` is an experimental DeepSeek server preset. Auto prefill uses Balanced routing for up to 128 new prompt tokens. Generation uses Balanced until the first verification boundary at or after 24 output tokens. Turbo then retains GPU hits and experts with at least 26% of the routing weight. It favors staged experts and restores the strongest remaining routes as needed to cover at least 50% with at least two experts. This approximation may change the answer. Use Exact for accuracy-sensitive work.
 
-On DeepSeek, `balanced` and `fast` keep at least four of six experts during decoding (`floor=4`). The chat server discourages repeated cycles and stops persistent loops. The dashboard starts at temperature 0.6.
+Turbo adjusts draft length based on recent matches. With prompt lookup enabled, it can also extrapolate regular numeric columns at both zero and nonzero temperatures. The target model verifies proposals. After a loop penalty clears, Turbo resumes speculative verification.
+
+For accuracy-sensitive chat, start `.\qalt-server.cmd --preset exact`. DeepSeek 1214 keeps all six routed experts in prefill and generation. During reasoning, Exact suppresses the loop guard and never injects an end-of-thinking marker. EOS, request stops, output and context limits still apply.
+
+Start Adaptive with `.\qalt-adaptive.cmd` on `http://127.0.0.1:8096/v1`. Avoid loading a second copy on the same GPU. During reasoning, Adaptive uses repetition signals to restore all six experts. It does not accept a separate thinking limit. Request stops, output limits and context limits still apply.
+
+For measurements, use `.\qalt-adaptive.cmd --no-auto-snapshot --snapshot-namespace bench36` and `python tests/deepseek_bench.py --port 8096 --suite adaptive --tokens 512`. Use `adaptive-chat`, `adaptive-quality` and `adaptive-code` for reasoning-enabled chat, ten scored questions and a full LRU implementation with tests. These suites clear KV. With `QALT_IO_STATS=1`, `expert_io.experts_per_layer` averages active experts per layer across verified rows including rejected drafts.
+
+DeepSeek Exact uses the higher of the configured EAGLE confidence threshold and 0.98. When prompt lookup is enabled, it adjusts suffix draft length to recent matches and proposes continuations of regular numeric sequences. The target verifies every proposal and commits only accepted tokens.
+
+On Windows, Exact can retain weights fetched for drafts if the union of experts fits in both tiers. Rejected proposals earn no frequency credit. GPU eviction favours keeping recently used weights and GPU-only copies. Recency carries more weight when fetching an expert from SSD. The first wave of prefill SSD reads overlaps pinned RAM uploads.
+
+After eight consecutive EAGLE probes below the confidence threshold, Exact skips three verification windows between probes until a proposal clears the threshold. Short suffix matches start with a single proposed token. These adjustments preserve target verification, expert count and reasoning termination.
+
+With full cache seeding, up to five early prefill calls check available memory. Missing layers have first claim on the growth budget. Within the configured ceiling, the first extension can add up to 8 GiB and the second up to 4 GiB. Each extension checks for 10 GiB of remaining physical and commit headroom. New slots fill on demand.
+
+Use a dedicated server with `.\qalt-server.cmd --preset exact --port 8096 --no-auto-snapshot --snapshot-namespace bench32`. Run `python tests/deepseek_bench.py --port 8096 --suite exact --tokens 192` for four greedy prompts in both orders with reasoning off and ten short correctness checks. Use `--suite exact-chat` for reasoning-enabled streaming on a trace, logic, interval merge and follow-up. Both suites clear KV state.
+
+Before launch, set `$env:QALT_IO_STATS='1'` in PowerShell for optional `expert_io` counters. Decode reads and uploads include rejected drafts. Host waits can overlap GPU work. Only `ssd_mb_tok` includes prefill. Set `$env:QALT_LEGACY_CACHE='1'` to compare the old cache path. Remove those environment variables after testing.
+
+`--suite exact-quality` clears KV and streams the same ten checks with low reasoning, temperature 0.6, top-p 0.95 and an 8192-token total output allowance. Format violations count as failures.
+
+`--suite exact-reuse` generates an interval merge function with low reasoning at temperature zero. It runs the same follow-up with and without KV reuse and checks that both reasoning and answer match when the 1214 chat template replaces the final thinking delimiter.
+
+The experimental `.\qalt-turbo.cmd` forwards to `.\qalt-server.cmd --preset turbo --turbo-thinking-limit 256`. The limit applies only to OpenAI-compatible Turbo chats with `reasoning_effort="low"` and no tools. Use `--turbo-thinking-limit 0` to disable it.
+
+With a limit, the server reserves roughly half of a short output allowance for the answer. For budgets of 64 tokens or more, it looks for a sentence ending in the last quarter of the budget. If still thinking, it inserts the end-of-thinking marker at a complete verification and UTF-8 boundary. For the first 48 answer tokens, Turbo returns to Balanced routing before switching back at a verification boundary. Manual numeric RAM caps prevent this policy change. Early termination can reduce accuracy. Check `thinking_limited` in the response or the streaming usage event.
+
+For a dedicated test run, launch `.\qalt-turbo.cmd --port 8096 --no-auto-snapshot --snapshot-namespace bench31` and run `python tests/deepseek_bench.py --port 8096 --suite speed`. Each suite clears KV state. Avoid running it on a shared server.
+
+- `speed` measures four prompts in both orders at temperature zero with reasoning off. `quality` checks Fast and Turbo.
+- `chat` streams eight requests, including a follow-up, at temperature 0.6, top-p 0.95 and low reasoning with up to 8192 tokens. Compare `content_s` (first visible answer) with `wall_s` (completion). Inspect generated code before testing it.
+- `audit` compares Exact and Turbo on ten scored prompts and one free-form question with reasoning off. `interactive` runs the six extra scored prompts in streaming low-effort mode. Review factual explanations separately.
+
+On DeepSeek, `balanced` and `fast` keep at least four of six experts during decoding (`floor=4`). For Balanced and Fast the chat server discourages repeated cycles and stops persistent loops. The dashboard starts at temperature 0.6.
 
 Change presets while idle in the dashboard or start with `.\qalt-server.cmd --preset exact`.
+
+Rebuild with `.\build.cmd --universal` before using Turbo. Choose **Turbo (beta)** in the dashboard or run `.\qalt-server.cmd --preset turbo`. Auto prefill uses Full for up to 128 uncached tokens, VRAM and RAM for 129-512, and VRAM only for longer inputs. This experimental cutoff trades some first-token latency for broader expert coverage on short prompts. Override it in the Prefill menu. Check the actual choice in `timings.effective_prefill`. The v1.2.0 table compares Exact and Adaptive only.
+
+For a paired test, start a dedicated server with `.\qalt-server.cmd --port 8096 --preset fast --tc-prefill --prefill-vram-only --no-auto-snapshot --snapshot-namespace bench28`. Once loaded, run `python tests/deepseek_bench.py --port 8096 --rounds 2`. This resets all active KV slots, alternates order and prints JSON lines with answers, finish reasons and engine timings. Expert caches remain warm. Review the text and check incomplete answers separately.
 
 </details>
 
@@ -256,7 +318,7 @@ python3 linux3090/run.py "$DEPLOY" --check
 python3 linux3090/run.py "$DEPLOY"
 ```
 
-Wave 2 peaked at **48.35 tok/s** on a clean host and measured **37.02 tok/s** in `exact`. Wave 3 defaults measured 36.28 tok/s in a separate session. See [ablation results and `--pin-mib` guidance](docs/LINUX_MULTIGPU.md#measured-decode-speed). All Windows and RTX 5090 runtime and build files are unchanged. [Compare installations with `verify_single.py`](linux3090/README.md#windows-verification).
+Wave 2 peaked at **48.35 tok/s** on a clean host and measured **37.02 tok/s** in `exact`. Wave 3 defaults measured 36.28 tok/s in a separate session. See [ablation results and `--pin-mib` guidance](docs/LINUX_MULTIGPU.md#measured-decode-speed). The Linux add-on stages a separate copy of the pinned sources. [Compare installations with `verify_single.py`](linux3090/README.md#windows-verification).
 
 ## Roadmap
 

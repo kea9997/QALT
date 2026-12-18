@@ -410,11 +410,39 @@ extern "C" int qalt_stats(ArchRunner* r,QaltStats* out){
     if(!r||!out)return -1;
     *out=r->snapshot();return 0;
 }
+extern "C" int qalt_expert_stats(ArchRunner* r,QaltExpertStats* out){
+    auto ds=dynamic_cast<arch_deepseek41*>(r);
+    if(!ds||!out||!ds->d->t.stripe)return -1;
+    auto& pool=*ds->d->t.stripe;
+    *out={};
+    for(int i=0;i<pool.count;i++)out->read_bytes+=pool.disks[i].requestedBytes;
+    out->wait_ns=pool.diskWaitNs;
+    out->upload_bytes=pool.uploadBytes;
+    for(auto& layer:pool.layers){
+        for(auto slot:layer.entries.slots)if(slot.id>=0){
+            ++out->resident;
+            if(layer.host.loc[slot.id]>=0)++out->duplicates;
+        }
+        for(auto slot:layer.host.slots)if(slot.id>=0&&layer.entries.loc[slot.id]<0)++out->resident;
+    }
+    return 0;
+}
 extern "C" int qalt_prepare_prefix(ArchRunner* r,const int* x,int n){
     return invokeRunner(r,[&]{require(x&&n>0&&n<=r->spec.max_ctx,"invalid prefix");return r->prepare_prefix(x,n);});
 }
 extern "C" int qalt_prefill(ArchRunner* r,const int* x,int n,float* y,TwinResult* t,uint64_t* s){
-    return invokeRunner(r,[&]{require(x&&y&&n>0&&n<=r->spec.max_ctx,"invalid suffix");return r->prefill(x,n,y,t,s);});
+    return invokeRunner(r,[&]{
+        require(x&&y&&n>0&&n<=r->spec.max_ctx,"invalid suffix");
+        if(auto ds=dynamic_cast<arch_deepseek41*>(r)){
+            auto& pool=*ds->d->t.stripe;
+            if(pool.hostRetries&&pool.policy.floor==tc::K){
+                ds->idle();
+                --pool.hostRetries;
+                if(pool.extendHost()&&pool.extensions>=2)pool.hostRetries=0;
+            }
+        }
+        return r->prefill(x,n,y,t,s);
+    });
 }
 extern "C" int qalt_eval(ArchRunner* r,const int* x,int n,float* y){
     return invokeRunner(r,[&]{require(x&&y&&n>0,"invalid eval");return r->eval(x,n,y);});

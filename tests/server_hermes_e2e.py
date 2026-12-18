@@ -107,18 +107,24 @@ def fixtures(tok):
 
 def unit(tok, probe):
     from unittest.mock import patch
-    with patch.dict("os.environ", V5090_FAST_PREFILL="vram"):
+    # Exercise the Fast launcher independently of the user's local preset.
+    base = server.qalt_config.load()
+    fast = dict(base, preset="fast", prefill_mode="full")
+    with patch.dict("os.environ", V5090_FAST_PREFILL="vram", QALT_FAST_PREFILL="vram"):
+        exact, env = server.options([], config=dict(base, preset="exact", prefill_mode="full"))
+        assert exact.preset == "exact" and not exact.tc_prefill
+        assert not any(k in env for k in ("TC_DYN_K", "TC_TENSOR_PREFILL", "TC_PREFILL_RAM_CAP"))
         for overrides in (["--preset", "exact"], ["--preset", "balanced"], ["--no-layer-prefill"],
                           ["--no-prewarm-ram"], ["--no-tc-prefill"]):
-            _, env = server.options(overrides)
+            _, env = server.options(overrides, config=fast)
             assert "TC_TENSOR_PREFILL" not in env and "TC_PREFILL_RAM_CAP" not in env
-        _, env = server.options([])
+        _, env = server.options([], config=fast)
         assert env["TC_PREFILL_RAM_CAP"] == "0" and env["TC_TENSOR_PREFILL"] == "1"
-        _, env = server.options(["--prefill-ram-cap", "16"])
+        _, env = server.options(["--prefill-ram-cap", "16"], config=fast)
         assert env["TC_PREFILL_RAM_CAP"] == "16"
-        _, env = server.options(["--prefill-zero-ssd"])
+        _, env = server.options(["--prefill-zero-ssd"], config=fast)
         assert env["TC_PREFILL_ZERO_SSD"] == "1" and "TC_PREFILL_RAM_CAP" not in env
-        _, env = server.options(["--tc-prefill"])
+        _, env = server.options(["--tc-prefill"], config=fast)
         assert env["TC_TENSOR_PREFILL"] == "1" and "TC_PREFILL_RAM_CAP" not in env
     print("PASS launcher defaults and overrides")
     prompt, thinking, _, _ = tok.render(dict(messages=history(), tools=TOOLS, reasoning_effort="low"))
@@ -287,7 +293,7 @@ def live(tok, probe, preset, tier, release):
     with socket.socket() as s:
         assert s.connect_ex(("127.0.0.1", PORT)) != 0, f"{PORT} already in use"
     command = [str(ROOT / "qalt-server.cmd"), "--exit-on-stdin-eof", "--port", str(PORT)]
-    if not release and (tier or preset != "fast"):
+    if not release:
         command += ["--preset", preset]
         if tier:
             command += ["--tc-prefill"]

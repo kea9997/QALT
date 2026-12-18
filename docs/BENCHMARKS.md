@@ -2,6 +2,71 @@
 
 [English](../README.md) · [한국어](../README_KO.md)
 
+## DeepSeek 1214 v1.2.0
+
+DeepSeek-V4.1-Flash-1214 IQ2_XXS-Engram-Q3_K on a Windows RTX 5090 Laptop (24 GB), 64 GB system RAM, two NVMe drives, 65,536-token context and full prefill. Exact keeps six expert routes. Adaptive starts with six and chooses two to six during generation based on routing weights and cache residency. Neither preset forces reasoning to end. Output limits, stop conditions and context limits still apply.
+
+### Reasoning enabled
+
+| Streaming workload | Exact | Adaptive |
+|---|---:|---:|
+| All 14 requests, pooled decode | 15.39 tok/s | 19.07 tok/s |
+| Output tokens / total wall time | 13.12 tok/s | 14.97 tok/s |
+| First visible answer, mean | 18.16 s | 12.17 s |
+| Completion, mean / median | 19.99 / 13.87 s | 14.14 / 12.01 s |
+| Interval merge, decode | 14.83 tok/s | 23.22 tok/s |
+| Interval merge, tokens / wall time | 1,424 / 98.89 s | 740 / 34.98 s |
+| Correct answer and required format | 10/10 | 10/10 |
+| Natural stops | 14/14 | 14/14 |
+
+The chat suite covers tracing, logic, interval merging and a follow-up. The quality suite adds ten scored requests, including a second trace and logic run. Temperature was 0.6, top-p 0.95, reasoning effort low and total output allowance 8,192 tokens. Decode includes reasoning tokens and excludes each first token. The visible answer may start much later than the first token. Each suite ran once per preset. Exact used the previous six-expert run with the same questions. Sampling, available RAM and cache state differed. The sample cannot establish equivalent accuracy. Shorter outputs contributed to the change in completion time. Both generated interval functions passed five fixed and 500 randomized inputs with input preservation checked.
+
+**Long code failure, outside the 14 requests.** Adaptive spent 332.42 seconds generating 8,192 reasoning tokens (24.85 tok/s) on the LRU cache and pytest request. It hit the total output limit and returned no code. The 11 returns to full expert coverage during reasoning did not prevent this failure. There was no matching long Exact run. Count this as an incomplete answer.
+
+### Reasoning disabled
+
+| Measurement | Exact | Adaptive |
+|---|---:|---:|
+| Code, 512 tokens | 13.00 tok/s | 26.73 tok/s |
+| Four tasks pooled | 18.28 tok/s | 35.56 tok/s |
+| Excluding number sequences | 15.70 tok/s | 31.01 tok/s |
+| Code expert SSD reads per decode token | 208.4 MB | 54.5 MB |
+| Code expert uploads per decode token | 591.5 MB | 128.5 MB |
+| Separate short checks with format scoring | 7/10 | 6/10 |
+
+After warm-up, generate 512 tokens at temperature zero for numbers, code, math and Korean, then reverse the order. Reset KV between tasks and keep expert caches. All eight generations reached the limit. These measure throughput only. Divide the sum of tokens after each first token by the sum of decode times. Expert transfers exclude prefill and include discarded speculative work. Adaptive averaged 4.47 experts per layer across verification rows, 4.23 for code.
+
+### Reproduce on Windows
+
+Use an isolated 1214 server. Tests reset KV state and print model output. Keep logs private and inspect generated code before running it. In one developer PowerShell after setup and model preparation, start one server at a time.
+
+```powershell
+$env:QALT_IO_STATS = '1'
+.\qalt-adaptive.cmd --no-auto-snapshot --snapshot-namespace bench-adaptive
+# Stop the first server before starting the comparison.
+.\qalt-server.cmd --preset exact --port 8096 --no-auto-snapshot --snapshot-namespace bench-exact
+```
+
+In a second shell, run the matching suites while each server is loaded. Set `$mode` to `'exact'` for the second pass. The final long code request is separate from the pooled results.
+
+```powershell
+$mode = 'adaptive'
+foreach ($suite in @($mode, "$mode-chat", "$mode-quality", "$mode-code")) {
+    .\.venv\Scripts\python.exe tests/deepseek_bench.py --port 8096 --suite $suite --tokens 512
+    if ($LASTEXITCODE) { throw "Failed suite $suite" }
+}
+```
+
+[Prompts and checks](../tests/deepseek_bench.py) · [한국어 결과와 실행 방법](../README_KO.md#벤치마크)
+
+### Historical correction
+
+The original Fast math run reported 58.05 tok/s. It repeated an English phrase 59 times without producing the requested numbers. We withdrew that result and the 31.07 tok/s aggregate that included it. Earlier prefill and Exact perplexity values belong to separate tests.
+
+초기 Fast 수학 측정에서는 같은 영어 구절이 59회 반복됐고 요청한 숫자는 나오지 않았습니다. 이 실행과 이를 포함한 합산값을 대표 성능에서 제외했습니다. 위 동적 모드의 장문 코드 요청도 본문이 없어 실패로 집계했습니다.
+
+## Earlier IQ2_XS runs
+
 RTX 5090 Laptop · 64 GB · Windows · IQ2_XS · 65,536 tokens. Each row is a single measurement. The final prompt token produces the first sample. Decode throughput counts the remaining tokens. Engine TTFT excludes startup, HTTP parsing and tokenization. Wire TTFT includes request processing up to the first model delta.
 
 ## Sprint 15 · Tensor Core prefill

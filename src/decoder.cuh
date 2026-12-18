@@ -88,8 +88,15 @@ struct Decoder {
             checkpoints.pop_back();
         }
     }
-    void saveTurn(){
+    void saveTurn(bool promptEnd=false){
         if(!pos||(!checkpoints.empty()&&checkpoints.back().end==pos))return;
+        // The next chat render can replace the last prompt token (the
+        // thinking delimiter). Save the common prefix before it scrolls
+        // out of the ring. Never rewind the live decoder or trust a token
+        // without prepare() checking it against the new input.
+        int end=pos;
+        if(promptEnd&&t.turbo&&t.stripe->policy.floor==tc::K&&pos>1&&pos>liveFloor&&
+           (checkpoints.empty()||checkpoints.back().end<pos-1))--end;
         std::unique_ptr<Arena> host;
         if(checkpoints.size()==16){
             host=std::move(checkpoints.front().host);
@@ -99,10 +106,10 @@ struct Decoder {
             spareCheckpoints.pop_back();
         }else host=std::make_unique<Arena>(sizeof(Snapshot),true);
         auto s=t.compute.s;
-        copyWindow<false><<<(L+3)*W+3,64,0,s>>>(timeline,(Snapshot*)snapshot.ptr,pos);
+        copyWindow<false><<<(L+3)*W+3,64,0,s>>>(timeline,(Snapshot*)snapshot.ptr,end);
         check(cudaMemcpyAsync(host->ptr,snapshot.ptr,sizeof(Snapshot),cudaMemcpyDeviceToHost,s));
         check(cudaStreamSynchronize(s));
-        checkpoints.push_back({pos,std::move(host)});
+        checkpoints.push_back({end,std::move(host)});
     }
     void reset(){
         check(cudaStreamSynchronize(t.transfer));
@@ -606,7 +613,7 @@ struct Decoder {
             }
             pos+=count;n-=count;reports+=count*L;
             if(!n)moveRows<false><<<dim3(D/256,1),256,0,s>>>(d,layer->r+count-1,nullptr,nullptr);
-            if(!n||pos%interval==0)saveTurn();
+            if(!n||pos%interval==0)saveTurn(!n&&pos%interval!=0);
         }
         collapse<<<20,256,0,s>>>(d->h,&d->b,d->x);
         norm<<<1,256,0,s>>>(d->x,out_norm,D);

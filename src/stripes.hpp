@@ -10,17 +10,19 @@ struct Striped {
         Byte* device=nullptr;
         uint64_t start[maxDrives]{},part[maxDrives]{},base[maxDrives]{},bytes=0,offset[3]{};
         Tier entries,host;
-        std::unique_ptr<RamSlab> ram,overflow;
-        size_t first=0;
+        std::unique_ptr<RamSlab> ram,overflow,tail;
+        size_t first=0,tailStart=0;
         bool seen[N]{};
         int priority[N]{};
         Byte* cpuPtr(size_t i){
+            if(tail&&i>=tailStart)return tail->ptr+(i-tailStart)*bytes;
             return i<first?ram->ptr+i*bytes:overflow->ptr+(i-first)*bytes;
         }
         bool pageable(Byte* src)const{
-            return ram&&(!ram->pinned||(overflow&&uintptr_t(src)-uintptr_t(overflow->ptr)<(host.size()-first)*bytes));
+            return ram&&(!ram->pinned||(overflow&&!overflow->pinned&&
+                   uintptr_t(src)-uintptr_t(overflow->ptr)<(host.size()-first)*bytes));
         }
-        void begin(){entries.begin();host.begin();}
+        void begin(bool shortHistory=false){entries.begin(shortHistory);host.begin();}
     } layers[L];
     std::unique_ptr<Arena> stage;
     AsyncDisk disks[maxDrives];
@@ -41,6 +43,11 @@ struct Striped {
     Byte* extraSlots=nullptr;
     int extraCount=0;
     uint64_t bypasses=0;
+    uint64_t diskWaitNs=0,uploadBytes=0;
+    bool exactCache=GetEnvironmentVariableW(L"QALT_LEGACY_CACHE",nullptr,0)==0;
+    size_t hostTarget=0;
+    int hostRetries=0;
+    int extensions=0;
     ~Striped(){if(streaming)std::fprintf(stderr,"admission_bypasses=%llu\n",bypasses);}
     explicit Striped(Index& idx,Pool& gpu){
         size_t reserve=4*L;
@@ -149,6 +156,7 @@ struct Striped {
         auto available=std::min(m.ullAvailPhys,m.ullAvailPageFile);
         unsigned extra=opt("TC_PAGE_MIB",0);
         require(extra<=10240,"pageable cache budget");
+        if(!extra&&exactCache&&policy.floor==K)hostTarget=mb*MiB;
         size_t budget=std::min<size_t>((mb+extra)*MiB,available>margin?available-margin:0);
         if(streaming||extraSlots)require(largest<=12*MiB,"expert too large for bypass ring");
         size_t allocated=0,pinned=0;
@@ -174,6 +182,55 @@ struct Striped {
         std::fprintf(stderr,"ram_actual_mib=%zu pinned_mib=%zu policy=%s stripe_a_pct=%u\n",
                      allocated/MiB,pinned/MiB,aging?"lfu":"lru",cumulative[0]);
     }
+    // WDDM and model loading can temporarily depress the initial memory
+    // budget. Retry between requests. The slabs used by DMA never move.
+    bool extendHost(){
+        if(!hostTarget||extensions>=2)return false;
+        MEMORYSTATUSEX m{};m.dwLength=sizeof m;
+        if(!GlobalMemoryStatusEx(&m))return false;
+        size_t allocated=0,missing=0;
+        for(auto& r:layers){
+            if(!r.ram){++missing;continue;}
+            if(!r.ram->pinned||r.tail||(r.overflow&&!r.overflow->pinned))return false;
+            allocated+=r.host.size()*r.bytes;
+        }
+        constexpr size_t reserve=10240*MiB;
+        if(allocated>=hostTarget||
+           m.ullAvailPhys<=reserve||m.ullAvailPageFile<=reserve)return false;
+        size_t extra=std::min<size_t>({hostTarget-allocated,(extensions?4096:8192)*MiB,
+                          m.ullAvailPhys-reserve,(m.ullAvailPageFile-reserve)/2});
+        if(extra<1024*MiB)return false;
+        size_t added=0;
+        // Startup pressure can stop the first allocation before the last
+        // layers. Give them first claim instead of vetoing all later growth.
+        size_t catchup=missing?std::min(extra/missing,allocated/std::max<size_t>(1,L-missing)):0;
+        size_t share=(extra-catchup*missing)/L;
+        for(auto& r:layers){
+            size_t quota=share+(r.ram?0:catchup);
+            size_t n=std::min<size_t>(N-r.host.size(),quota/r.bytes);
+            if(!n||(!r.ram&&n<U))continue;
+            size_t bytes=n*r.bytes;
+            if(!GlobalMemoryStatusEx(&m)||m.ullAvailPhys<reserve+bytes||
+               m.ullAvailPageFile<reserve+2*bytes)break;
+            auto slab=std::make_unique<RamSlab>(bytes,true,true);
+            if(!slab->pinned)break;
+            // Never move a previous pinned slab. Only pinned growth can
+            // reach this path, so no pageable staging is needed for tail.
+            if(!r.ram){
+                r.first=n;
+                r.ram=std::move(slab);
+            }else if(r.overflow){
+                r.tailStart=r.host.size();
+                r.tail=std::move(slab);
+            }else r.overflow=std::move(slab);
+            r.host.slots.resize(r.host.size()+n);
+            added+=bytes;
+        }
+        if(added)++extensions;
+        if(added)std::fprintf(stderr,"cache_extension_mib=%zu ram_actual_mib=%zu pinned_mib=%zu\n",
+                              added/MiB,(allocated+added)/MiB,(allocated+added)/MiB);
+        return added!=0;
+    }
     Byte* buffer(){return (Byte*)((uintptr_t(stage->ptr)+4095)&~uintptr_t(4095));}
     Byte* reserveSlot(Layer& r,int id,int lane,uint64_t epoch,TwinResult& result,int extra=-1){
         // Remember one previous miss. Once full, protect the resident set
@@ -185,11 +242,15 @@ struct Striped {
             require(extra<extraCount,"unavailable verification slot");
             target=extraSlots+extra*12*MiB;
         }else if(bypass){target=streaming+(bypassed++)*12*MiB;++bypasses;}
-        else target=r.device+r.entries.put(id,epoch,&result)*r.bytes;
+        else{
+            auto host=exactCache&&policy.floor==K&&!r.host.empty()?&r.host:nullptr;
+            target=r.device+r.entries.put(id,epoch,&result,nullptr,host,L)*r.bytes;
+        }
         needsRead[lane]=!incoming[lane];
         if(needsRead[lane]){
             result.reads+=3;result.disk_bytes+=r.bytes;
-            auto dst=r.host.empty()?buffer()+lane*r.bytes:r.cpuPtr(r.host.put(id,epoch));
+            auto gpu=exactCache&&policy.floor==K&&r.entries.aging?&r.entries:nullptr;
+            auto dst=r.host.empty()?buffer()+lane*r.bytes:r.cpuPtr(r.host.put(id,epoch,nullptr,gpu));
             incoming[lane]=dst;
             enqueue(r,id,lane,dst);
         }
@@ -197,8 +258,9 @@ struct Striped {
         return target;
     }
     // Select on the pre-eviction snapshot. The router selects with correction
-    // bias but combines with unbiased weights, so protect both leaders.
+    // bias but combines with unbiased weights.
     struct Policy {
+        bool residentFirst=false;
         int floor=K,cap=K;
         float tau=1,ram=1;
         Policy(){
@@ -214,7 +276,7 @@ struct Striped {
             ram=read("TC_DYN_RAM_TAU",tau);
             require(floor>=1&&floor<=K&&cap>=0&&cap<=K&&tau>=0&&ram>=tau&&ram<=1,"bad routing policy");
         }
-        void select(const Layer& layer,Route* routes,int count)const{
+        void select(const Layer& layer,Route* routes,int count,bool decode=false)const{
             bool selected[N]{};
             for(int j=0;j<count;j++){
                 auto& r=routes[j];
@@ -227,6 +289,43 @@ struct Striped {
                 }
                 float mass=0;
                 int cold=0;
+                // Count mandatory experts and GPU hits before deciding
+                // whether the route warrants optional RAM and disk reads.
+                if(decode&&residentFirst){
+                    // Verify each row against the same pre-dispatch cache.
+                    // The router's ranking includes a correction bias, but
+                    // only the unbiased weights contribute to the output.
+                    int kept=0;
+                    auto keep=[&](int e){
+                        int id=r.id[e];
+                        selected[id]=true;
+                        ++kept;
+                        mass+=r.w[e];
+                    };
+                    for(int i=0;i<K;i++){
+                        int e=rank[i];
+                        if(layer.entries.loc[r.id[e]]>=0)keep(e);
+                    }
+                    // The router normalizes to 1.5. Count GPU hits first,
+                    // retain any expert contributing >=26% and prefer
+                    // already staged experts until we cover 55%.
+                    constexpr float scale=1.5f;
+                    for(int i=0;i<K;i++){
+                        int e=rank[i],id=r.id[e];
+                        if(selected[id])continue;
+                        bool host=layer.host.loc[id]>=0;
+                        if(r.w[e]>=.26f*scale||(host&&mass<.55f*scale))keep(e);
+                    }
+                    // Restore coverage in weight order, even when that
+                    // requires multiple disk reads on a cold layer.
+                    for(int i=0;i<K;i++){
+                        int e=rank[i];
+                        if(selected[r.id[e]])continue;
+                        if(kept<floor||mass<tau*scale||
+                           (r.w[e]>=.23f*scale&&mass<.55f*scale))keep(e);
+                    }
+                    continue;
+                }
                 for(int i=0;i<K;i++){
                     int e=rank[i],id=r.id[e];
                     bool hot=layer.entries.loc[id]>=0,host=layer.host.loc[id]>=0;
@@ -297,7 +396,9 @@ struct Striped {
             require(i<DWORD(n),"stripe wait failed");
             int e=ids[i]/maxDrives,k=ids[i]%maxDrives;
             disks[k].wait(e,DWORD(r.part[k]));
-            if(profile.row)profile.waits+=std::chrono::duration<double,std::milli>(Profile::Clock::now()-start).count();
+            auto elapsed=Profile::Clock::now()-start;
+            diskWaitNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+            if(profile.row)profile.waits+=std::chrono::duration<double,std::milli>(elapsed).count();
             sendPart(l,e,stream,r.base[k],r.part[k]);
             if(++pieces[e]==count)complete(e);
         }
@@ -311,6 +412,7 @@ struct Striped {
             ptr=tmp;
         }
         check(cudaMemcpyAsync(destination[e]+offset,ptr,bytes,cudaMemcpyHostToDevice,stream));
+        uploadBytes+=bytes;
     }
 };
 }

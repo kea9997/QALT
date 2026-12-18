@@ -134,7 +134,7 @@ def load(path=ROOT / "qalt.json"):
             type(cfg["auto_load"]) is bool and type(idle) in (int, float) and
             math.isfinite(idle) and idle >= 0 and
             type(cfg["vram_guard_mib"]) is int and cfg["vram_guard_mib"] >= 0 and
-            cfg["preset"] in ("fast", "balanced", "exact") and
+            cfg["preset"] in ("fast", "balanced", "exact", "turbo") and
             cfg["prefill_mode"] in ("vram-only", "cap16", "zero-ssd", "full")):
         raise ValueError("invalid qalt.json server setting")
     cfg["drives"] = letters(cfg["drives"])

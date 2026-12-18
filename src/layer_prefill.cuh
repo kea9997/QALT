@@ -115,7 +115,9 @@ inline void prewarm(Twin& t,const wchar_t* path){
         if(++used==U)flush();
     }
     flush();
-    if(GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)){
+    // Newly available slots fill on demand. Avoid a second prewarm pass.
+    if(fill&&pool.hostTarget)pool.hostRetries=5;
+    if(GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)||pool.hostTarget){
         // Warm the fixed shared/router pool too. Do not charge the first
         // user prompt for a one-time shared weight transfer.
         for(int l=0;l<L;l++){
@@ -349,7 +351,8 @@ struct LayerPrefill {
             }
         };
         times.mark(s,PrefillTimes::Wait);
-        bool direct=tc&&layer.ram&&layer.ram->pinned&&!layer.overflow&&!ram.empty();
+        bool pinned=layer.ram&&layer.ram->pinned&&(!layer.overflow||layer.overflow->pinned);
+        bool direct=tc&&pinned&&!ram.empty();
         if(!direct)resident(hot.size());
         times.mark(s,PrefillTimes::Expert);
         auto byUse=[](Job* a,Job* b){return a->size()>b->size();};
@@ -397,8 +400,19 @@ struct LayerPrefill {
             return pool.buffer()+(batch%2)*wave*layer.bytes;
         };
         auto release=[&](){stageFree[batch++%2].mark(copy);};
+        // Pinned RAM hits do not need the staging ring. Start the first
+        // wave of disk misses while the copy stream handles those hits.
+        auto submit=[&](int i,int count,Byte* tmp){
+            for(int j=0;j<count;j++){
+                auto& job=*cold[i+j];
+                auto src=job.host>=0?layer.cpuPtr(job.host):tmp+j*layer.bytes;
+                queuePair(pool,layer,job.id,j,src);
+            }
+        };
+        bool early=pool.hostTarget&&pinned&&!ram.empty()&&!cold.empty();
+        if(early)submit(0,std::min(wave,int(cold.size())),staging());
         for(int i=0;i<int(ram.size());i+=wave){
-            if(layer.ram->pinned&&!layer.overflow){
+            if(pinned){
                 for(int j=i;j<std::min(i+wave,int(ram.size()));j++)
                     upload(*ram[j],layer.cpuPtr(ram[j]->host),nullptr);
                 continue;
@@ -411,11 +425,7 @@ struct LayerPrefill {
         for(int i=0;i<int(cold.size());i+=wave){
             auto tmp=staging();
             int count=std::min(wave,int(cold.size())-i);
-            for(int j=0;j<count;j++){
-                auto& job=*cold[i+j];
-                auto src=job.host>=0?layer.cpuPtr(job.host):tmp+j*layer.bytes;
-                queuePair(pool,layer,job.id,j,src);
-            }
+            if(i||!early)submit(i,count,tmp);
             readPairs(pool,count,[&](int j){
                 auto& job=*cold[i+j];
                 auto stage=tmp+j*layer.bytes;

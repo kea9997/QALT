@@ -15,7 +15,39 @@
 @@ -221 +223 @@
 -    uint64_t cpuCount=0,cpuWait=0;
 +    uint64_t cpuCount=0,cpuWait=0,routerWait=0;
-@@ -492,0 +495,49 @@
+@@ -413,17 +414,0 @@
+-extern "C" int qalt_expert_stats(ArchRunner* r,QaltExpertStats* out){
+-    auto ds=dynamic_cast<arch_deepseek41*>(r);
+-    if(!ds||!out||!ds->d->t.stripe)return -1;
+-    auto& pool=*ds->d->t.stripe;
+-    *out={};
+-    for(int i=0;i<pool.count;i++)out->read_bytes+=pool.disks[i].requestedBytes;
+-    out->wait_ns=pool.diskWaitNs;
+-    out->upload_bytes=pool.uploadBytes;
+-    for(auto& layer:pool.layers){
+-        for(auto slot:layer.entries.slots)if(slot.id>=0){
+-            ++out->resident;
+-            if(layer.host.loc[slot.id]>=0)++out->duplicates;
+-        }
+-        for(auto slot:layer.host.slots)if(slot.id>=0&&layer.entries.loc[slot.id]<0)++out->resident;
+-    }
+-    return 0;
+-}
+@@ -434,12 +419 @@
+-    return invokeRunner(r,[&]{
+-        require(x&&y&&n>0&&n<=r->spec.max_ctx,"invalid suffix");
+-        if(auto ds=dynamic_cast<arch_deepseek41*>(r)){
+-            auto& pool=*ds->d->t.stripe;
+-            if(pool.hostRetries&&pool.policy.floor==tc::K){
+-                ds->idle();
+-                --pool.hostRetries;
+-                if(pool.extendHost()&&pool.extensions>=2)pool.hostRetries=0;
+-            }
+-        }
+-        return r->prefill(x,n,y,t,s);
+-    });
++    return invokeRunner(r,[&]{require(x&&y&&n>0&&n<=r->spec.max_ctx,"invalid suffix");return r->prefill(x,n,y,t,s);});
+@@ -520,0 +495,49 @@
 +
 +// Linux runner uses the same DeepSeek policy and turbo dispatch as qalt_open.
 +extern "C" int qalt_linux_step(ArchRunner* r,int id,TwinResult* out){
@@ -67,14 +99,34 @@
 +}
 --- a/src/decoder.cuh
 +++ b/src/decoder.cuh
-@@ -113 +113,3 @@
+@@ -91 +91 @@
+-    void saveTurn(bool promptEnd=false){
++    void saveTurn(){
+@@ -93,7 +92,0 @@
+-        // The next chat render can replace the last prompt token (the
+-        // thinking delimiter). Save the common prefix before it scrolls
+-        // out of the ring. Never rewind the live decoder or trust a token
+-        // without prepare() checking it against the new input.
+-        int end=pos;
+-        if(promptEnd&&t.turbo&&t.stripe->policy.floor==tc::K&&pos>1&&pos>liveFloor&&
+-           (checkpoints.empty()||checkpoints.back().end<pos-1))--end;
+@@ -109 +102 @@
+-        copyWindow<false><<<(L+3)*W+3,64,0,s>>>(timeline,(Snapshot*)snapshot.ptr,end);
++        copyWindow<false><<<(L+3)*W+3,64,0,s>>>(timeline,(Snapshot*)snapshot.ptr,pos);
+@@ -112 +105 @@
+-        checkpoints.push_back({end,std::move(host)});
++        checkpoints.push_back({pos,std::move(host)});
+@@ -120 +113,3 @@
 -        logEngram();lookups.clear();
 +        logEngram();
 +        // Cached entries contain immutable weight rows only, keyed by file offset.
 +        if(!getenv("QALT_KEEP_ROWS"))lookups.clear();
-@@ -538 +540 @@
+@@ -545 +540 @@
 -                if(lookups.occupied>57344)lookups.clear();
 +                if(lookups.occupied>EngramReads::full)lookups.clear();
+@@ -616 +611 @@
+-            if(!n||pos%interval==0)saveTurn(!n&&pos%interval!=0);
++            if(!n||pos%interval==0)saveTurn();
 --- a/src/engram.hpp
 +++ b/src/engram.hpp
 @@ -32 +32,2 @@
@@ -108,9 +160,52 @@
 +        for(auto &slot:slots)if(slot.id<0||(!fixed[slot.id]&&slot.used!=epoch))return true;
 +        return false;
 +    }
-@@ -29 +34 @@
+@@ -13,2 +18,2 @@
+-    void begin(bool shortHistory=false){
+-        if(aging&&++visits%(shortHistory?8:32)==0)for(auto& f:freq)f/=2;
++    void begin(){
++        if(aging&&++visits%32==0)for(auto& f:freq)f/=2;
+@@ -24,2 +29 @@
+-    int put(int id,uint64_t epoch,TwinResult* result=nullptr,const ExpertTier* gpu=nullptr,
+-            const ExpertTier* host=nullptr,uint64_t sweep=0){
++    int put(int id,uint64_t epoch,TwinResult* result=nullptr){
+@@ -27,9 +30,0 @@
+-        // A RAM hit can displace a GPU-only copy and cause a later SSD
+-        // miss. During a disk read, favour the previous sweep instead:
+-        // the incoming weight will already occupy both tiers.
+-        const int uniqueCredit=host&&host->loc[id]<0?1:4;
+-        auto score=[&](Entry x){
+-            int recent=host&&epoch-x.used<=sweep?2:0;
+-            return 4*freq[x.id]+recent+(host&&host->loc[x.id]<0?uniqueCredit:0);
+-        };
+-        int duplicate=-1,mostHits=0;
+@@ -38,9 +33,2 @@
+-            if(x.id<0){choice=i;duplicate=-1;break;}
 -            if(x.used==epoch)continue;
+-            // A frequent GPU resident already has a durable copy. Prefer
+-            // recycling its RAM mirror over the sole copy of another expert.
+-            // Never discard a current source or a just-admitted cold entry.
+-            if(gpu&&gpu->loc[x.id]>=0&&gpu->freq[x.id]>mostHits){
+-                duplicate=i;
+-                mostHits=gpu->freq[x.id];
+-            }
++            if(x.id<0){choice=i;break;}
 +            if(x.used==epoch||fixed[x.id])continue;
+@@ -49,2 +37,2 @@
+-            int delta=aging?score(x)-score(y):0;
+-            if(delta?delta<0:x.used<y.used)choice=i;
++            bool compareCounts=aging&&freq[x.id]!=freq[y.id];
++            if(compareCounts?freq[x.id]<freq[y.id]:x.used<y.used)choice=i;
+@@ -52 +39,0 @@
+-        if(duplicate>=0)choice=duplicate;
+@@ -63 +50 @@
+-    RamSlab(size_t bytes,bool tryPin,bool optionalPin=false){
++    RamSlab(size_t bytes,bool tryPin){
+@@ -73 +59,0 @@
+-            if(optionalPin)return;
+@@ -78 +64 @@
+-    ~RamSlab(){if(pinned)cudaFreeHost(allocation);else if(ptr)VirtualFree(ptr,0,MEM_RELEASE);}
++    ~RamSlab(){if(pinned)cudaFreeHost(allocation);else VirtualFree(ptr,0,MEM_RELEASE);}
 --- a/src/layer_prefill.cuh
 +++ b/src/layer_prefill.cuh
 @@ -76 +76,3 @@
@@ -133,7 +228,10 @@
 @@ -109 +121 @@
 -        }else if((fill||nh<4400)&&h[l]<int(layer.host.size())&&hostBytes+layer.bytes<=42*1024*MiB){
 +        }else if((fill||nh<4400)&&h[l]<int(layer.host.size())&&(local||hostBytes+layer.bytes<=42*1024*MiB)){
-@@ -117,0 +130,66 @@
+@@ -118,3 +130,67 @@
+-    // Newly available slots fill on demand. Avoid a second prewarm pass.
+-    if(fill&&pool.hostTarget)pool.hostRetries=5;
+-    if(GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)||pool.hostTarget){
 +    if(getenv("QALT_SECOND_MIB")&&pool.count==1){
 +        std::vector<uint64_t> positions,sizes;
 +        for(int x:order){
@@ -200,9 +298,51 @@
 +            t.dual=std::move(dual);
 +        }
 +    }
-@@ -361 +439 @@
++    if(GetEnvironmentVariableW(L"TC_TENSOR_PREFILL",nullptr,0)){
+@@ -354,2 +430 @@
+-        bool pinned=layer.ram&&layer.ram->pinned&&(!layer.overflow||layer.overflow->pinned);
+-        bool direct=tc&&pinned&&!ram.empty();
++        bool direct=tc&&layer.ram&&layer.ram->pinned&&!layer.overflow&&!ram.empty();
+@@ -364 +439 @@
 -        if(preserve)freeGpu=freeHost=0;
 +        if(preserve||pool.protect)freeGpu=freeHost=0;
+@@ -403,3 +478,14 @@
+-        // Pinned RAM hits do not need the staging ring. Start the first
+-        // wave of disk misses while the copy stream handles those hits.
+-        auto submit=[&](int i,int count,Byte* tmp){
++        for(int i=0;i<int(ram.size());i+=wave){
++            if(layer.ram->pinned&&!layer.overflow){
++                for(int j=i;j<std::min(i+wave,int(ram.size()));j++)
++                    upload(*ram[j],layer.cpuPtr(ram[j]->host),nullptr);
++                continue;
++            }
++            auto tmp=staging();
++            for(int j=i;j<std::min(i+wave,int(ram.size()));j++)
++                upload(*ram[j],layer.cpuPtr(ram[j]->host),tmp+(j-i)*layer.bytes);
++            release();
++        }
++        for(int i=0;i<int(cold.size());i+=wave){
++            auto tmp=staging();
++            int count=std::min(wave,int(cold.size())-i);
+@@ -411,18 +496,0 @@
+-        };
+-        bool early=pool.hostTarget&&pinned&&!ram.empty()&&!cold.empty();
+-        if(early)submit(0,std::min(wave,int(cold.size())),staging());
+-        for(int i=0;i<int(ram.size());i+=wave){
+-            if(pinned){
+-                for(int j=i;j<std::min(i+wave,int(ram.size()));j++)
+-                    upload(*ram[j],layer.cpuPtr(ram[j]->host),nullptr);
+-                continue;
+-            }
+-            auto tmp=staging();
+-            for(int j=i;j<std::min(i+wave,int(ram.size()));j++)
+-                upload(*ram[j],layer.cpuPtr(ram[j]->host),tmp+(j-i)*layer.bytes);
+-            release();
+-        }
+-        for(int i=0;i<int(cold.size());i+=wave){
+-            auto tmp=staging();
+-            int count=std::min(wave,int(cold.size())-i);
+-            if(i||!early)submit(i,count,tmp);
 --- a/src/multi.cuh
 +++ b/src/multi.cuh
 @@ -131,0 +132 @@
@@ -214,6 +354,9 @@
 +        auto waitStart=Profile::Clock::now();
 @@ -180,0 +183 @@
 +        t.routerWait+=std::chrono::duration_cast<std::chrono::nanoseconds>(Profile::Clock::now()-waitStart).count();
+@@ -188 +191 @@
+-        layer.begin(pool.exactCache&&!dynamic);pool.bypassed=0;
++        layer.begin();pool.bypassed=0;
 @@ -230,0 +234,17 @@
 +        Group remoteGroup{};int remoteCount=0;
 +        auto dual=t.dual.get();
@@ -238,49 +381,185 @@
 @@ -253 +273 @@
 -            if(r.cpu)continue;
 +            if(r.cpu||r.remote)continue;
-@@ -278 +298 @@
--                if(t.turbo&&r.job.pos[0]>0){
+@@ -267,6 +287,3 @@
+-        // The weights are immutable even when the proposed token is rejected.
+-        // Retain the whole union only when both tiers can pin all of it.
+-        // Do not reward a speculative hit until commit accepts that row.
+-        const bool retain=pool.exactCache&&!dynamic&&!pool.streaming&&
+-                          total<=int(v.size())&&total<=int(h.size());
+-        // Smaller tiers and approximate policies retain the scratch ring.
++        // Only the anchor is guaranteed to be consumed. Draft-only misses
++        // use the existing pinned slab and device ring, never an LFU slot.
++        // A stream dependency guards ring reuse without a host barrier.
+@@ -281 +298 @@
+-                if(t.turbo&&!retain&&r.job.pos[0]>0){
 +                if((t.turbo&&r.job.pos[0]>0)||(pool.protect&&!v.writable(epoch))){
-@@ -287 +307 @@
+@@ -290 +307 @@
 -                    int extra=overflow>0?--overflow:-1;
 +                    int extra=(!pool.protect&&overflow>0)?--overflow:-1;
-@@ -320,0 +341 @@
+@@ -323,0 +341 @@
 +        if(remoteCount)dual->finish(w,s,remoteGroup,remoteCount);
 --- a/src/qwen_spec.py
 +++ b/src/qwen_spec.py
-@@ -96 +96 @@
+@@ -118,3 +118 @@
 -        self.lookup_n = self.mtp_calls = 0
+-        self.adaptive_verify = cfg.get("adaptive_verify", False)
+-        self.empty_probes = self.skip_probes = 0
 +        self.lookup_n = self.mtp_calls = self.mtp_accepted = 0
-@@ -153,0 +154,2 @@
+@@ -137,3 +135 @@
+-        if self.skip_probes:
+-            self.skip_probes -= 1
+-        elif self.mtp and not draft and cap and self.status() == 2:
++        if self.mtp and not draft and cap and self.status() == 2:
+@@ -154,7 +149,0 @@
+-            # EAGLE still receives every committed target row. When it
+-            # rarely clears the confidence floor, sample its readiness
+-            # once per four windows until it has a useful proposal again.
+-            if self.adaptive_verify:
+-                self.empty_probes = 0 if draft else self.empty_probes + 1
+-                if self.empty_probes >= 8:
+-                    self.skip_probes = 3
+@@ -186,0 +176,2 @@
 +        if not self.from_lookup:
 +            self.mtp_accepted += accepted
-@@ -167 +169,2 @@
+@@ -214 +205,2 @@
 -                    lookup_n=self.lookup_n, vram_hit_rate=hits/routes if routes else None)
 +                    lookup_n=self.lookup_n, mtp_proposed=self.drafts - self.lookup_n,
 +                    mtp_accepted=self.mtp_accepted, vram_hit_rate=hits/routes if routes else None)
+@@ -219,2 +210,0 @@
+-        if cfg.get("adaptive_verify"):
+-            return ExactLookup(ids)
+@@ -316,21 +305,0 @@
+-class ExactLookup(AdaptiveLookup):
+-    """Pay for extra six-expert rows only after a suffix has earned them."""
+-    def __init__(self, prompt, window=8192):
+-        super().__init__(prompt, window)
+-        self.width = 2
+-        self.short_hits = 0
+-
+-    def propose(self, cap):
+-        draft = super().propose(cap)
+-        if draft and len(self.key) < 5 and self.short_hits < 2:
+-            return draft[:1]
+-        return draft
+-
+-    def observe(self, accepted, proposed):
+-        if len(self.key) < 5:
+-            self.short_hits = min(2, self.short_hits + 1) if accepted else 0
+-        super().observe(accepted, proposed)
+-        if accepted == proposed:
+-            self.width = min(self.width, proposed + 1)
+-
+-
 --- a/src/stripes.hpp
 +++ b/src/stripes.hpp
 @@ -8,0 +9,2 @@
 +    bool protect=false,secondTouch=false;
 +    uint64_t copied=0;
+@@ -13,2 +15,2 @@
+-        std::unique_ptr<RamSlab> ram,overflow,tail;
+-        size_t first=0,tailStart=0;
++        std::unique_ptr<RamSlab> ram,overflow;
++        size_t first=0;
 @@ -15,0 +18,3 @@
 +        // Preserve the original warm-cache routing mask when physical
 +        // backing is permuted between the host and secondary GPU.
 +        bool permuted=false,logicalHost[N]{};
-@@ -151 +156 @@
+@@ -18 +22,0 @@
+-            if(tail&&i>=tailStart)return tail->ptr+(i-tailStart)*bytes;
+@@ -22,4 +26,3 @@
+-            return ram&&(!ram->pinned||(overflow&&!overflow->pinned&&
+-                   uintptr_t(src)-uintptr_t(overflow->ptr)<(host.size()-first)*bytes));
+-        }
+-        void begin(bool shortHistory=false){entries.begin(shortHistory);host.begin();}
++            return ram&&(!ram->pinned||(overflow&&uintptr_t(src)-uintptr_t(overflow->ptr)<(host.size()-first)*bytes));
++        }
++        void begin(){entries.begin();host.begin();}
+@@ -46,5 +48,0 @@
+-    uint64_t diskWaitNs=0,uploadBytes=0;
+-    bool exactCache=GetEnvironmentVariableW(L"QALT_LEGACY_CACHE",nullptr,0)==0;
+-    size_t hostTarget=0;
+-    int hostRetries=0;
+-    int extensions=0;
+@@ -158,2 +156 @@
 -        require(extra<=10240,"pageable cache budget");
+-        if(!extra&&exactCache&&policy.floor==K)hostTarget=mb*MiB;
 +        require(extra<=57344,"pageable cache budget");
-@@ -181 +186 @@
+@@ -185,49 +181,0 @@
+-    // WDDM and model loading can temporarily depress the initial memory
+-    // budget. Retry between requests. The slabs used by DMA never move.
+-    bool extendHost(){
+-        if(!hostTarget||extensions>=2)return false;
+-        MEMORYSTATUSEX m{};m.dwLength=sizeof m;
+-        if(!GlobalMemoryStatusEx(&m))return false;
+-        size_t allocated=0,missing=0;
+-        for(auto& r:layers){
+-            if(!r.ram){++missing;continue;}
+-            if(!r.ram->pinned||r.tail||(r.overflow&&!r.overflow->pinned))return false;
+-            allocated+=r.host.size()*r.bytes;
+-        }
+-        constexpr size_t reserve=10240*MiB;
+-        if(allocated>=hostTarget||
+-           m.ullAvailPhys<=reserve||m.ullAvailPageFile<=reserve)return false;
+-        size_t extra=std::min<size_t>({hostTarget-allocated,(extensions?4096:8192)*MiB,
+-                          m.ullAvailPhys-reserve,(m.ullAvailPageFile-reserve)/2});
+-        if(extra<1024*MiB)return false;
+-        size_t added=0;
+-        // Startup pressure can stop the first allocation before the last
+-        // layers. Give them first claim instead of vetoing all later growth.
+-        size_t catchup=missing?std::min(extra/missing,allocated/std::max<size_t>(1,L-missing)):0;
+-        size_t share=(extra-catchup*missing)/L;
+-        for(auto& r:layers){
+-            size_t quota=share+(r.ram?0:catchup);
+-            size_t n=std::min<size_t>(N-r.host.size(),quota/r.bytes);
+-            if(!n||(!r.ram&&n<U))continue;
+-            size_t bytes=n*r.bytes;
+-            if(!GlobalMemoryStatusEx(&m)||m.ullAvailPhys<reserve+bytes||
+-               m.ullAvailPageFile<reserve+2*bytes)break;
+-            auto slab=std::make_unique<RamSlab>(bytes,true,true);
+-            if(!slab->pinned)break;
+-            // Never move a previous pinned slab. Only pinned growth can
+-            // reach this path, so no pageable staging is needed for tail.
+-            if(!r.ram){
+-                r.first=n;
+-                r.ram=std::move(slab);
+-            }else if(r.overflow){
+-                r.tailStart=r.host.size();
+-                r.tail=std::move(slab);
+-            }else r.overflow=std::move(slab);
+-            r.host.slots.resize(r.host.size()+n);
+-            added+=bytes;
+-        }
+-        if(added)++extensions;
+-        if(added)std::fprintf(stderr,"cache_extension_mib=%zu ram_actual_mib=%zu pinned_mib=%zu\n",
+-                              added/MiB,(allocated+added)/MiB,(allocated+added)/MiB);
+-        return added!=0;
+-    }
+@@ -238 +186 @@
 -        bool bypass=streaming&&bypassed<K&&!r.seen[id]&&r.entries.slots.back().id>=0;
 +        bool bypass=streaming&&secondTouch&&bypassed<K&&!r.seen[id]&&r.entries.slots.back().id>=0;
-@@ -192 +197 @@
--            auto dst=r.host.empty()?buffer()+lane*r.bytes:r.cpuPtr(r.host.put(id,epoch));
+@@ -245,4 +193 @@
+-        else{
+-            auto host=exactCache&&policy.floor==K&&!r.host.empty()?&r.host:nullptr;
+-            target=r.device+r.entries.put(id,epoch,&result,nullptr,host,L)*r.bytes;
+-        }
++        else target=r.device+r.entries.put(id,epoch,&result)*r.bytes;
+@@ -252,2 +197 @@
+-            auto gpu=exactCache&&policy.floor==K&&r.entries.aging?&r.entries:nullptr;
+-            auto dst=r.host.empty()?buffer()+lane*r.bytes:r.cpuPtr(r.host.put(id,epoch,nullptr,gpu));
 +            auto dst=(protect||r.host.empty())?buffer()+lane*r.bytes:r.cpuPtr(r.host.put(id,epoch));
-@@ -232 +237 @@
+@@ -331 +275 @@
 -                    bool hot=layer.entries.loc[id]>=0,host=layer.host.loc[id]>=0;
 +                    bool hot=layer.entries.loc[id]>=0,host=layer.permuted?layer.logicalHost[id]:(layer.host.loc[id]>=0);
-@@ -306,0 +312 @@
+@@ -399,3 +343 @@
+-            auto elapsed=Profile::Clock::now()-start;
+-            diskWaitNs+=std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+-            if(profile.row)profile.waits+=std::chrono::duration<double,std::milli>(elapsed).count();
++            if(profile.row)profile.waits+=std::chrono::duration<double,std::milli>(Profile::Clock::now()-start).count();
+@@ -407,0 +350 @@
 +        copied+=bytes;
+@@ -415 +357,0 @@
+-        uploadBytes+=bytes;
 --- a/src/twin.h
 +++ b/src/twin.h
 @@ -4 +4,3 @@
@@ -305,3 +584,10 @@
 @@ -70 +71 @@
 -            if constexpr(VNNI)r=_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(),a,z);
 +            if constexpr(VNNI)r=qalt_vnni(_mm256_setzero_si256(),a,z);
+--- a/src/qalt_core.h
++++ b/src/qalt_core.h
+@@ -39,4 +38,0 @@
+-// DeepSeek verification counters. Wait time overlaps GPU work. Last two
+-// fields describe current residency, not cumulative transfers.
+-typedef struct {uint64_t read_bytes,wait_ns,upload_bytes,duplicates,resident;} QaltExpertStats;
+-TWIN_API int qalt_expert_stats(ArchRunner*,QaltExpertStats*);

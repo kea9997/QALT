@@ -36,6 +36,10 @@ TWIN_API ArchRunner* qalt_open(const char* arch,const char* model,const char* qu
     const char* weights,const char* pack,const QaltIndex* index,int ctx,int gpu_mib,int ram_mib);
 TWIN_API const ModelSpec* qalt_spec(ArchRunner*);
 TWIN_API int qalt_stats(ArchRunner*,QaltStats*);
+// DeepSeek verification counters. Wait time overlaps GPU work. Last two
+// fields describe current residency, not cumulative transfers.
+typedef struct {uint64_t read_bytes,wait_ns,upload_bytes,duplicates,resident;} QaltExpertStats;
+TWIN_API int qalt_expert_stats(ArchRunner*,QaltExpertStats*);
 TWIN_API int qalt_prepare_prefix(ArchRunner*,const int*,int);
 TWIN_API int qalt_prefill(ArchRunner*,const int*,int,float*,TwinResult*,uint64_t*);
 // Generic GGUF also supports predict=1 for a device-side greedy choice.

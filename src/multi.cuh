@@ -181,11 +181,11 @@ struct Window {
         bool dynamic=pool.policy.floor<K;
         // Future draft rows cannot add experts to an earlier token.
         if(dynamic&&t.turbo){
-            for(int i=0;i<count;i++)pool.policy.select(layer,reply+i,1);
+            for(int i=0;i<count;i++)pool.policy.select(layer,reply+i,1,true);
         }else if(dynamic)pool.policy.select(layer,reply,count);
         Request req[U]{};
         int total=0;
-        layer.begin();pool.bypassed=0;
+        layer.begin(pool.exactCache&&!dynamic);pool.bypassed=0;
         for(int k=0;k<count;k++){
             auto& out=reports[k*L+l];
             if(k)out.vram_hits+=4;
@@ -264,9 +264,12 @@ struct Window {
             // subsequently recorded for another expert.
             t.ready.mark(copy);t.ready.block(s);launch();
         };
-        // Only the anchor is guaranteed to be consumed. Draft-only misses
-        // use the existing pinned slab and device ring, never an LFU slot.
-        // A stream dependency guards ring reuse without a host barrier.
+        // The weights are immutable even when the proposed token is rejected.
+        // Retain the whole union only when both tiers can pin all of it.
+        // Do not reward a speculative hit until commit accepts that row.
+        const bool retain=pool.exactCache&&!dynamic&&!pool.streaming&&
+                          total<=int(v.size())&&total<=int(h.size());
+        // Smaller tiers and approximate policies retain the scratch ring.
         int next=0;
         do{
             int begin=next,lane=0;
@@ -275,7 +278,7 @@ struct Window {
                 int i=pending[next];
                 auto& r=req[i];
                 auto& report=reports[r.job.pos[0]*L+l];
-                if(t.turbo&&r.job.pos[0]>0){
+                if(t.turbo&&!retain&&r.job.pos[0]>0){
                     if(lane==pool.extraCount)break;
                     r.dst=pool.destination[i]=pool.extraSlots+lane++*12*MiB;
                     if(r.ram<0){

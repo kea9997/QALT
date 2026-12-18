@@ -486,8 +486,9 @@ body[data-state=prefilling] #state { color:var(--cyan); background:#0a2834 }
     <span id="tier">연결 중</span>
   </div>
   <div id="policy">
-    <label><span data-en="Preset">프리셋</span><select id="preset" disabled title="정밀은 모든 전문가 경로를 유지해 지식 질문과 한국어에 권장합니다(시스템 RAM 64GB 이상). 균형은 일부 경로만 줄이고, 고속은 속도를 우선합니다." data-en-title="Exact keeps all selected routes. Recommended for factual questions and Korean with 64 GB or more of system RAM. Balanced prunes lightly. Fast prioritizes speed."><option value="fast" data-en="Fast">고속</option><option value="balanced" data-en="Balanced">균형</option><option value="exact" selected data-en="Exact">정밀</option></select></label>
-    <label><span data-en="Prefill">프리필</span><select id="prefillMode" disabled>
+    <label><span data-en="Preset">프리셋</span><select id="preset" name="preset" disabled title="정밀은 모든 전문가 경로를 유지해 지식 질문과 한국어에 권장합니다(시스템 RAM 64GB 이상). 균형은 일부 경로만 줄이고, 고속은 속도를 우선합니다. DeepSeek의 동적 모드와 터보는 전문가 수를 줄여 정확도가 낮아질 수 있습니다." data-en-title="Exact keeps all selected routes. Recommended for factual questions and Korean with 64 GB or more of system RAM. Balanced prunes lightly. Fast prioritizes speed. Adaptive and Turbo use fewer experts on DeepSeek and may reduce accuracy."><option value="adaptive" hidden disabled data-en="Adaptive">동적</option><option value="turbo" hidden disabled data-en="Turbo (beta)">터보 (실험)</option><option value="fast" data-en="Fast">고속</option><option value="balanced" data-en="Balanced">균형</option><option value="exact" selected data-en="Exact">정밀</option></select></label>
+    <label><span data-en="Prefill">프리필</span><select id="prefillMode" name="prefill_mode" disabled>
+      <option value="auto" hidden disabled data-en="Auto" title="새 입력이 128토큰 이하면 전체, 129~512토큰은 VRAM과 RAM, 513토큰부터는 VRAM만 사용합니다." data-en-title="New tokens use full prefill up to 128, VRAM and RAM for 129–512, and VRAM only from 513.">자동</option>
       <option value="vram-only" data-en="VRAM only">VRAM 전용</option><option value="cap16" data-en="RAM cap 16">RAM 한도 16</option>
       <option value="zero-ssd" data-en="Zero SSD">SSD 제외</option><option value="full" data-en="Full">전체</option>
     </select></label>
@@ -772,10 +773,16 @@ async function control(path,body) {
     controls();
   }
 }
+const fullPrefill = () => ['exact','adaptive'].includes($('preset').value);
+const deepSeekPreset = preset => ['adaptive','turbo'].includes(preset);
 const policy = () => ({preset:$('preset').value,prefill_mode:$('prefillMode').value});
 const canLoad = () => phase==='standby' || (phase==='error' && !latest?.engine.loaded);
-$('preset').onchange = $('prefillMode').onchange = () => {
-  if ($('preset').value==='exact') $('prefillMode').value='full';
+$('preset').onchange = $('prefillMode').onchange = event => {
+  if (event.target.id==='preset') {
+    if ($('preset').value==='turbo') $('prefillMode').value='auto';
+    else if ($('prefillMode').value==='auto') $('prefillMode').value='vram-only';
+  }
+  if (fullPrefill()) $('prefillMode').value='full';
   if (!canLoad()) return control('config',policy());
   draftPolicy=true;
   put('tier',policyText());
@@ -788,8 +795,18 @@ const modelName = id => ({
 let selection;
 function selectModel(id) {
   selection = id;
+  const deepSeek = latest?.engine.model_arches?.[id] === 'deepseek41';
+  for (const option of $('preset').options) {
+    if (deepSeekPreset(option.value)) option.disabled = option.hidden = !deepSeek;
+  }
+  if (!deepSeek && deepSeekPreset($('preset').value)) {
+    $('preset').value='exact';
+    $('prefillMode').value='full';
+    draftPolicy=true;
+  }
   if (latest?.engine.model_arches?.[id]) put('arch', latest.engine.model_arches[id]);
   for(const key of ['modelChoice','standbyChoice']) $(key).value=id;
+  if (canLoad()) controls();
 }
 $('standbyChoice').onchange = e => selectModel(e.target.value);
 $('modelChoice').onchange = async e => {
@@ -815,7 +832,9 @@ function controls() {
   $('autoWake').disabled = $('autoSleep').disabled = applying || !latest;
   $('reset').disabled = $('clear').disabled = busy;
   $('preset').disabled = pending || (!ready && !canLoad());
-  $('prefillMode').disabled = $('preset').disabled || $('preset').value==='exact';
+  $('prefillMode').disabled = $('preset').disabled || fullPrefill();
+  const autoTier = $('prefillMode').querySelector('[value="auto"]');
+  autoTier.disabled = autoTier.hidden = $('preset').value!=='turbo';
   $('modelChoice').disabled = $('preset').disabled;
   $('standbyChoice').hidden = $('load').hidden = !canLoad();
   $('standbyChoice').disabled = pending;
@@ -999,7 +1018,7 @@ function render({engine:e,active:a,gpu:g,host:h,nvme,series,recent_turns:turns,k
     put('sleepClock',tr('절전까지 ','Sleep in ')+[Math.floor(left/60),left%60].map(v=>String(v).padStart(2,'0')).join(':'));
   }
   if (!['standby','error'].includes(e.state)) draftPolicy=false;
-  if (!applying && !draftPolicy) {
+  if (!applying && !draftPolicy && (!deepSeekPreset(e.preset) || selection===e.model)) {
     $('preset').value = e.preset;
     $('prefillMode').value = e.prefill_mode;
   }
@@ -1014,7 +1033,7 @@ function render({engine:e,active:a,gpu:g,host:h,nvme,series,recent_turns:turns,k
   put('diskCount',tr('저장 ','Snapshots ')+count+'/8');
   state(e.state);
   put('arch',e.model_arches?.[selection] || e.arch || 'deepseek41');
-  put('tier',policyText()+(e.tc_prefill && $('preset').value!=='exact'?' · TC':''));
+  put('tier',policyText()+(e.tc_prefill && !fullPrefill()?' · TC':''));
   put('uptime',tr('가동 ','UP ')+duration(e.uptime_s));
   $('uptime').title = tr('RAM 예열 ','RAM prewarm ')+fixed(e.prewarm_s,2)+seconds();
   put('gpuName',g.name || 'GPU');

@@ -13,11 +13,14 @@ $py = '.\.venv\Scripts\python.exe'
 & $py -X utf8 tests/guard.py
 & $py -X utf8 tests/universal.py
 & $py -X utf8 tests/qwen_turbo.py
+& $py -X utf8 tests/deepseek_turbo.py
+& $py -X utf8 tests/repetition.py
+& $py -X utf8 tests/install_1214.py
 .\tests\build-numeric.cmd
 .\bin\numeric.exe
 ```
 
-The guard checks 66 rejected argument combinations. The universal test reads the built DLL and checks for SM 86, 89 and 120. The numeric script compiles [tests/numeric.cu](tests/numeric.cu) for SM 120. To run it, set `CUDA_PATH` or `TOOLCHAIN` in the same shell and provide the 1017 Q8_0 DSpark GGUF in the IQ1_M pack or pass its path to the executable. Report skipped GPU or model tests explicitly. Linux currently builds a [CUDA probe](docs/LINUX_MULTIGPU.md) only.
+The guard checks 66 rejected argument combinations. The universal test reads the built DLL and checks for SM 86, 89 and 120. The numeric script compiles [tests/numeric.cu](tests/numeric.cu) for SM 120. To run it, set `CUDA_PATH` or `TOOLCHAIN` in the same shell and provide the 1017 Q8_0 DSpark GGUF in the IQ1_M pack or pass its path to the executable. Report skipped GPU or model tests explicitly. Run `python linux3090/check_isolation.py` from a Git checkout to check the [Linux dual-GPU patch stacks](docs/LINUX_MULTIGPU.md). See the [DeepSeek protocol](docs/BENCHMARKS.md#deepseek-1214-v120) for model-based checks.
 
 ## Keep the public tree portable
 

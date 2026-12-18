@@ -126,7 +126,7 @@ extern "C" int decoder_set_policy(Decoder* d,int preset,int budget,int tensor){
     try{
         why.clear();require(d,"null decoder");
         std::lock_guard<std::mutex> lock(d->guard);
-        require(!d->t.poisoned&&d->t.stripe&&preset>=0&&preset<=2&&
+        require(!d->t.poisoned&&d->t.stripe&&preset>=0&&preset<=3&&
                 (budget==-2||budget==-1||budget==0||budget==16)&&(tensor==0||tensor==1)&&
                 (preset||(!tensor&&budget==-2)),"invalid policy");
         auto layer=d->layer.get();
@@ -140,10 +140,12 @@ extern "C" int decoder_set_policy(Decoder* d,int preset,int budget,int tensor){
             layer->cap=std::max(-1,budget);
         }
         auto& p=d->t.stripe->policy;
-        p.floor=preset==0?K:4;
-        p.cap=preset==2?2:K;
-        p.tau=preset==0?0.f:preset==1?.75f:.65f;
-        p.ram=preset==0?0.f:preset==1?.90f:.85f;
+        p.residentFirst=preset==3;
+        // Turbo uses top-two prefill and a coverage-based decode floor.
+        p.floor=preset==0?K:preset==3?2:4;
+        p.cap=preset==3?1:preset==2?2:K;
+        p.tau=preset==0?0.f:preset==1?.75f:preset==3?.50f:.65f;
+        p.ram=preset==0?0.f:preset==1?.90f:preset==3?.65f:.85f;
         return 0;
     }catch(const std::exception& e){why=e.what();return -1;}
 }

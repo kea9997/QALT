@@ -161,6 +161,7 @@ inline void fastExperts(int type,const Group& g,int count,Work* w,cudaStream_t s
     dim3 grid((gate?H:D)/4,count);
     switch(type){
 #define SEND(Q) case Q: if(width==1)mmqExpert<Q,gate,1><<<grid,128,0,s>>>(g,w); \
+                        else if(width==2)mmqExpert<Q,gate,2><<<grid,128,0,s>>>(g,w); \
                         else if(width<=5)mmqExpert<Q,gate,5><<<grid,128,0,s>>>(g,w); \
                      else mmqExpert<Q,gate,B><<<grid,128,0,s>>>(g,w);break
         SEND(13);SEND(16);SEND(17);SEND(18);SEND(19);SEND(22);SEND(29);
