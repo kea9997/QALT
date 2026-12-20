@@ -1,0 +1,663 @@
+{
+  "builds": [
+    "25dbdd0",
+    "8eb65f7"
+  ],
+  "context": 262144,
+  "requests": [
+    {
+      "name": "Merge sorted lists",
+      "prompt": "Write Python 3 code only. Implement a stable merge of two sorted lists without sorting or heapq. Include four assert tests with empty lists, duplicates and negatives.",
+      "reasoning_budget": 96,
+      "runs": [
+        {
+          "prompt": 49,
+          "cached_tokens": 0,
+          "generated": 279,
+          "prompt_s": 0.0814184679184109,
+          "gen_s": 1.3681680459994823,
+          "pp": 601.8290598283265,
+          "tg": 203.19141410506614,
+          "accepted": 132,
+          "drafts": 146,
+          "eos": true,
+          "output_token_sha256": "739e3b28197a3fb8ee32b9fc33af13718ce1fd3587d0d3bb04bb67b2cfa5698e"
+        },
+        {
+          "prompt": 49,
+          "cached_tokens": 0,
+          "generated": 279,
+          "prompt_s": 0.06699451105669141,
+          "gen_s": 1.3383593601174653,
+          "pp": 731.4032034435735,
+          "tg": 207.7170065710905,
+          "accepted": 133,
+          "drafts": 145,
+          "eos": true,
+          "output_token_sha256": "739e3b28197a3fb8ee32b9fc33af13718ce1fd3587d0d3bb04bb67b2cfa5698e"
+        }
+      ]
+    },
+    {
+      "name": "Explain GPU splits",
+      "prompt": "한국어로 설명해줘. 두 대의 GPU가 텐서를 나눠 계산하는 방식과 레이어를 나눠 계산하는 방식을 각각 예시를 들어 비교하고 마지막에 추천 기준을 한 줄로 알려줘.",
+      "reasoning_budget": 96,
+      "runs": [
+        {
+          "prompt": 63,
+          "cached_tokens": 0,
+          "generated": 394,
+          "prompt_s": 0.1442029238678515,
+          "gen_s": 2.248166013043374,
+          "pp": 436.88434540851347,
+          "tg": 174.80915453747582,
+          "accepted": 151,
+          "drafts": 242,
+          "eos": true,
+          "output_token_sha256": "7799917724603c09cba20fdb5eeaf212e7d255b188ca57a764f5eb5bbcbc1fd8"
+        },
+        {
+          "prompt": 63,
+          "cached_tokens": 0,
+          "generated": 394,
+          "prompt_s": 0.13348448602482677,
+          "gen_s": 2.241736649069935,
+          "pp": 471.9649591959521,
+          "tg": 175.31051212596722,
+          "accepted": 152,
+          "drafts": 241,
+          "eos": true,
+          "output_token_sha256": "7799917724603c09cba20fdb5eeaf212e7d255b188ca57a764f5eb5bbcbc1fd8"
+        }
+      ]
+    },
+    {
+      "name": "Powers in JSON",
+      "prompt": "Output only a JSON array with 30 objects. For n=1 through 30 each object must have keys \"id\", \"square\", and \"cube\", with integer values.",
+      "reasoning_budget": 96,
+      "runs": [
+        {
+          "prompt": 51,
+          "cached_tokens": 0,
+          "generated": 692,
+          "prompt_s": 0.09335556719452143,
+          "gen_s": 3.3262181458994746,
+          "pp": 546.2984322481085,
+          "tg": 207.74344005424217,
+          "accepted": 339,
+          "drafts": 352,
+          "eos": true,
+          "output_token_sha256": "20597d5cf895ca9d66d836c88cbf8bf553eb2c4d5fa5ba08e7b15760702c1052"
+        },
+        {
+          "prompt": 51,
+          "cached_tokens": 0,
+          "generated": 692,
+          "prompt_s": 0.08020619815215468,
+          "gen_s": 3.2007498648017645,
+          "pp": 635.8610827463827,
+          "tg": 215.88691062642488,
+          "accepted": 339,
+          "drafts": 352,
+          "eos": true,
+          "output_token_sha256": "20597d5cf895ca9d66d836c88cbf8bf553eb2c4d5fa5ba08e7b15760702c1052"
+        }
+      ]
+    },
+    {
+      "name": "Book dataclass",
+      "prompt": "Generate a Python dataclass for a Book with ISBN, title, authors, publisher, published year and price. Add to_dict and from_dict methods and one round trip test. Return code only.",
+      "reasoning_budget": 96,
+      "runs": [
+        {
+          "prompt": 54,
+          "cached_tokens": 0,
+          "generated": 352,
+          "prompt_s": 0.09355008811689913,
+          "gen_s": 1.7697023029904813,
+          "pp": 577.2308833373006,
+          "tg": 198.33844336805834,
+          "accepted": 162,
+          "drafts": 189,
+          "eos": true,
+          "output_token_sha256": "bc095f4000b369960d0105778f8286b612e1ae5aa165d21d05b7d0a02fda88eb"
+        },
+        {
+          "prompt": 54,
+          "cached_tokens": 0,
+          "generated": 352,
+          "prompt_s": 0.08249743795022368,
+          "gen_s": 1.7481636661104858,
+          "pp": 654.5657821832222,
+          "tg": 200.7821160022991,
+          "accepted": 162,
+          "drafts": 189,
+          "eos": true,
+          "output_token_sha256": "bc095f4000b369960d0105778f8286b612e1ae5aa165d21d05b7d0a02fda88eb"
+        }
+      ]
+    },
+    {
+      "name": "CSV multiples",
+      "prompt": "Reply with 24 lines of CSV. In each line include the following columns, in order: index, index times two, index times five, index times seven. Start from index 1. Do not include a header.",
+      "reasoning_budget": 96,
+      "runs": [
+        {
+          "prompt": 60,
+          "cached_tokens": 0,
+          "generated": 290,
+          "prompt_s": 0.1241726300213486,
+          "gen_s": 1.3831635089591146,
+          "pp": 483.19826993826575,
+          "tg": 208.94131324899107,
+          "accepted": 142,
+          "drafts": 147,
+          "eos": true,
+          "output_token_sha256": "c4d4d625d7a0d6cffce59fe74a4ada2c306ca552fadee28690dcb6741bbed066"
+        },
+        {
+          "prompt": 60,
+          "cached_tokens": 0,
+          "generated": 290,
+          "prompt_s": 0.11303882906213403,
+          "gen_s": 1.31794016296044,
+          "pp": 530.7910608930655,
+          "tg": 219.28157902922547,
+          "accepted": 143,
+          "drafts": 146,
+          "eos": true,
+          "output_token_sha256": "c4d4d625d7a0d6cffce59fe74a4ada2c306ca552fadee28690dcb6741bbed066"
+        }
+      ]
+    },
+    {
+      "name": "FastAPI startup",
+      "prompt": "We have an offline local FastAPI service with Python 3.12. Propose a short plan to find a slow startup regression. Include three specific commands and explain their output. Do not run anything.",
+      "reasoning_budget": 96,
+      "runs": [
+        {
+          "prompt": 56,
+          "cached_tokens": 0,
+          "generated": 286,
+          "prompt_s": 0.10493895201943815,
+          "gen_s": 1.594479164108634,
+          "pp": 533.6435987051497,
+          "tg": 178.74175242630048,
+          "accepted": 115,
+          "drafts": 170,
+          "eos": true,
+          "output_token_sha256": "4d8cc05204a1926c07ae4db16f315f29f21405f92024e185a2054df6e19f2e86"
+        },
+        {
+          "prompt": 56,
+          "cached_tokens": 0,
+          "generated": 286,
+          "prompt_s": 0.09301969292573631,
+          "gen_s": 1.5849865360651165,
+          "pp": 602.0230581142474,
+          "tg": 179.81225298452077,
+          "accepted": 115,
+          "drafts": 170,
+          "eos": true,
+          "output_token_sha256": "4d8cc05204a1926c07ae4db16f315f29f21405f92024e185a2054df6e19f2e86"
+        }
+      ]
+    },
+    {
+      "name": "Pytest suite",
+      "prompt": "Write a concise pytest suite for a function parse_duration(s: str) -> int that accepts 1h30m, 45s, 2h and 0s, returns seconds and rejects duplicate units, negative numbers and malformed input. Include parametrization. Output only code.",
+      "reasoning_budget": 96,
+      "runs": [
+        {
+          "prompt": 74,
+          "cached_tokens": 0,
+          "generated": 251,
+          "prompt_s": 0.12105402396991849,
+          "gen_s": 1.3014817479997873,
+          "pp": 611.297316464166,
+          "tg": 192.08874837024672,
+          "accepted": 111,
+          "drafts": 139,
+          "eos": true,
+          "output_token_sha256": "906e37cd88aec62ceeea6174052cd0157c828b840b915b6e433c0228d8604feb"
+        },
+        {
+          "prompt": 74,
+          "cached_tokens": 0,
+          "generated": 251,
+          "prompt_s": 0.10742616187781096,
+          "gen_s": 1.2859406801871955,
+          "pp": 688.8452375704285,
+          "tg": 194.4102118019995,
+          "accepted": 111,
+          "drafts": 139,
+          "eos": true,
+          "output_token_sha256": "906e37cd88aec62ceeea6174052cd0157c828b840b915b6e433c0228d8604feb"
+        }
+      ]
+    },
+    {
+      "name": "Dates in JSON",
+      "prompt": "Emit a JSON array of records for the first 14 days of January 2025 with three string fields date, weekday and month. Return JSON only.",
+      "reasoning_budget": 96,
+      "runs": [
+        {
+          "prompt": 47,
+          "cached_tokens": 0,
+          "generated": 437,
+          "prompt_s": 0.1291494609322399,
+          "gen_s": 2.1312646120786667,
+          "pp": 363.91944388106447,
+          "tg": 204.57337748162587,
+          "accepted": 209,
+          "drafts": 227,
+          "eos": true,
+          "output_token_sha256": "1a7225600559f454ee405777382757376a5fdddb69032f8beeeee031fb5cb981"
+        },
+        {
+          "prompt": 47,
+          "cached_tokens": 0,
+          "generated": 437,
+          "prompt_s": 0.12063728109933436,
+          "gen_s": 2.05244935490191,
+          "pp": 389.5976398978983,
+          "tg": 212.4291149784971,
+          "accepted": 209,
+          "drafts": 227,
+          "eos": true,
+          "output_token_sha256": "1a7225600559f454ee405777382757376a5fdddb69032f8beeeee031fb5cb981"
+        }
+      ]
+    },
+    {
+      "name": "Flatten a dict",
+      "prompt": "Write a small Python function that flattens arbitrarily nested dicts into dotted keys. Include an example with a list value, an empty dict, and two nested keys. Return code only.",
+      "reasoning_budget": 256,
+      "runs": [
+        {
+          "prompt": 53,
+          "cached_tokens": 0,
+          "generated": 401,
+          "prompt_s": 0.09318795497529209,
+          "gen_s": 2.0153259008657187,
+          "pp": 568.7430313719456,
+          "tg": 198.47906476474745,
+          "accepted": 185,
+          "drafts": 215,
+          "eos": true,
+          "output_token_sha256": "ba260f7f31f5df16506f46a97462a43a9ee12d65c47d904f7c2c0557412bb153"
+        },
+        {
+          "prompt": 53,
+          "cached_tokens": 0,
+          "generated": 401,
+          "prompt_s": 0.08118031709454954,
+          "gen_s": 1.9881088370457292,
+          "pp": 652.8676149203959,
+          "tg": 201.19622856985444,
+          "accepted": 185,
+          "drafts": 215,
+          "eos": true,
+          "output_token_sha256": "ba260f7f31f5df16506f46a97462a43a9ee12d65c47d904f7c2c0557412bb153"
+        }
+      ]
+    },
+    {
+      "name": "CSV aggregation",
+      "prompt": "실용적인 예시와 함께 설명해 줘. 5GB 크기의 CSV 파일을 메모리를 적게 쓰면서 날짜별로 집계하고 싶어. 파이썬 표준 라이브러리만 써서 코드를 짜줘.",
+      "reasoning_budget": 256,
+      "runs": [
+        {
+          "prompt": 62,
+          "cached_tokens": 0,
+          "generated": 662,
+          "prompt_s": 0.1362195189576596,
+          "gen_s": 3.712978241033852,
+          "pp": 455.14769450383346,
+          "tg": 178.02420512325688,
+          "accepted": 266,
+          "drafts": 395,
+          "eos": true,
+          "output_token_sha256": "fd5d60f327f6ee218d4ecbdd503a321e9256e79a2a702987f99312ba577761ca"
+        },
+        {
+          "prompt": 62,
+          "cached_tokens": 0,
+          "generated": 662,
+          "prompt_s": 0.12504868698306382,
+          "gen_s": 3.70087480195798,
+          "pp": 495.80688526859205,
+          "tg": 178.60642020375622,
+          "accepted": 265,
+          "drafts": 396,
+          "eos": true,
+          "output_token_sha256": "fd5d60f327f6ee218d4ecbdd503a321e9256e79a2a702987f99312ba577761ca"
+        }
+      ]
+    },
+    {
+      "name": "Review plan",
+      "prompt": "Produce one JSON object with a property called \"actions\" containing 12 objects. Each object must contain keys \"action\", \"file\", and \"description\". Plan a code review for a Python REST backend. JSON only.",
+      "reasoning_budget": 256,
+      "runs": [
+        {
+          "prompt": 60,
+          "cached_tokens": 0,
+          "generated": 761,
+          "prompt_s": 0.12402990809641778,
+          "gen_s": 4.1057553379796445,
+          "pp": 483.7542889522863,
+          "tg": 185.10601276450632,
+          "accepted": 325,
+          "drafts": 435,
+          "eos": true,
+          "output_token_sha256": "ee459ca88658dc897d57ed0e8f4fd3425086f6126f15c6b80c89563f5776f9df"
+        },
+        {
+          "prompt": 60,
+          "cached_tokens": 0,
+          "generated": 761,
+          "prompt_s": 0.11209086002781987,
+          "gen_s": 4.060606766026467,
+          "pp": 535.2800396491612,
+          "tg": 187.16414658977257,
+          "accepted": 325,
+          "drafts": 435,
+          "eos": true,
+          "output_token_sha256": "ee459ca88658dc897d57ed0e8f4fd3425086f6126f15c6b80c89563f5776f9df"
+        }
+      ]
+    },
+    {
+      "name": "Streaming diagnosis",
+      "prompt": "A streaming response works through curl but the browser waits for the entire response. Write a practical diagnosis with three likely causes, how to check each and one regression test.",
+      "reasoning_budget": 256,
+      "runs": [
+        {
+          "prompt": 48,
+          "cached_tokens": 0,
+          "generated": 516,
+          "prompt_s": 0.06591928214766085,
+          "gen_s": 2.9990835380740464,
+          "pp": 728.1632693219989,
+          "tg": 171.71912467990907,
+          "accepted": 196,
+          "drafts": 319,
+          "eos": true,
+          "output_token_sha256": "0fd4158f211b1dd5957af98f78f6eea597a1a53d04b053ac1fd26a5b5044a984"
+        },
+        {
+          "prompt": 48,
+          "cached_tokens": 0,
+          "generated": 516,
+          "prompt_s": 0.052379328990355134,
+          "gen_s": 2.99076131102629,
+          "pp": 916.3920371877707,
+          "tg": 172.19695804586826,
+          "accepted": 197,
+          "drafts": 318,
+          "eos": true,
+          "output_token_sha256": "0fd4158f211b1dd5957af98f78f6eea597a1a53d04b053ac1fd26a5b5044a984"
+        }
+      ]
+    }
+  ],
+  "cuda": {
+    "512": [
+      [
+        {
+          "prompt": 512,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 0.22491594706662,
+          "gen_s": 0.752341307932511,
+          "pp": 2276.4059493226855,
+          "tg": 168.80636309736244,
+          "accepted": 46,
+          "drafts": 81,
+          "eos": false,
+          "output_token_sha256": "e3f98cdd9c768851173c8c6494cc43fcf879d46b6ad643385a19d1352e386e0e"
+        }
+      ],
+      [
+        {
+          "prompt": 512,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 0.19309570593759418,
+          "gen_s": 0.7543999750632793,
+          "pp": 2651.534882735669,
+          "tg": 168.34571076085626,
+          "accepted": 46,
+          "drafts": 81,
+          "eos": false,
+          "output_token_sha256": "e3f98cdd9c768851173c8c6494cc43fcf879d46b6ad643385a19d1352e386e0e"
+        }
+      ]
+    ],
+    "4096": [
+      [
+        {
+          "prompt": 4096,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 1.0164361570496112,
+          "gen_s": 0.6920927739702165,
+          "pp": 4029.7661309977175,
+          "tg": 183.50141018155654,
+          "accepted": 54,
+          "drafts": 72,
+          "eos": false,
+          "output_token_sha256": "8ee55b921c147571dc834c7881fb77412ee8d4ef79e44d3491c85a8a7794aa30"
+        },
+        {
+          "prompt": 4096,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 1.026595250936225,
+          "gen_s": 0.6919354021083564,
+          "pp": 3989.8879293125183,
+          "tg": 183.54314523151388,
+          "accepted": 54,
+          "drafts": 72,
+          "eos": false,
+          "output_token_sha256": "8ee55b921c147571dc834c7881fb77412ee8d4ef79e44d3491c85a8a7794aa30"
+        },
+        {
+          "prompt": 4096,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 1.0246923540253192,
+          "gen_s": 0.6942244321107864,
+          "pp": 3997.297319443833,
+          "tg": 182.93795799415622,
+          "accepted": 54,
+          "drafts": 72,
+          "eos": false,
+          "output_token_sha256": "8ee55b921c147571dc834c7881fb77412ee8d4ef79e44d3491c85a8a7794aa30"
+        }
+      ],
+      [
+        {
+          "prompt": 4096,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 1.0058615300804377,
+          "gen_s": 0.6932639540173113,
+          "pp": 4072.1310811762005,
+          "tg": 183.19140821336964,
+          "accepted": 54,
+          "drafts": 72,
+          "eos": false,
+          "output_token_sha256": "8ee55b921c147571dc834c7881fb77412ee8d4ef79e44d3491c85a8a7794aa30"
+        },
+        {
+          "prompt": 4096,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 1.009559720987454,
+          "gen_s": 0.6944201418664306,
+          "pp": 4057.214164600077,
+          "tg": 182.88640023985366,
+          "accepted": 54,
+          "drafts": 72,
+          "eos": false,
+          "output_token_sha256": "8ee55b921c147571dc834c7881fb77412ee8d4ef79e44d3491c85a8a7794aa30"
+        },
+        {
+          "prompt": 4096,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 1.0132163900416344,
+          "gen_s": 0.6930370919872075,
+          "pp": 4042.571794393979,
+          "tg": 183.25137495287805,
+          "accepted": 54,
+          "drafts": 72,
+          "eos": false,
+          "output_token_sha256": "8ee55b921c147571dc834c7881fb77412ee8d4ef79e44d3491c85a8a7794aa30"
+        }
+      ]
+    ],
+    "16384": [
+      [
+        {
+          "prompt": 16384,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 3.959421014878899,
+          "gen_s": 0.7489818010944873,
+          "pp": 4137.9787444758795,
+          "tg": 169.56353253765963,
+          "accepted": 51,
+          "drafts": 76,
+          "eos": false,
+          "output_token_sha256": "87c34921c47764d8634b5f74ff2f10fca3dca98fb1d4dd526cafaaa3e39ec146"
+        },
+        {
+          "prompt": 16384,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 3.979068407090381,
+          "gen_s": 0.7485144569072872,
+          "pp": 4117.546702842561,
+          "tg": 169.66940161014222,
+          "accepted": 51,
+          "drafts": 76,
+          "eos": false,
+          "output_token_sha256": "87c34921c47764d8634b5f74ff2f10fca3dca98fb1d4dd526cafaaa3e39ec146"
+        }
+      ],
+      [
+        {
+          "prompt": 16384,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 3.9300645939074457,
+          "gen_s": 0.7503537219017744,
+          "pp": 4168.888222702288,
+          "tg": 169.25350843615198,
+          "accepted": 51,
+          "drafts": 76,
+          "eos": false,
+          "output_token_sha256": "87c34921c47764d8634b5f74ff2f10fca3dca98fb1d4dd526cafaaa3e39ec146"
+        },
+        {
+          "prompt": 16384,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 3.948794478084892,
+          "gen_s": 0.7509996069129556,
+          "pp": 4149.114391981728,
+          "tg": 169.107944705915,
+          "accepted": 51,
+          "drafts": 76,
+          "eos": false,
+          "output_token_sha256": "87c34921c47764d8634b5f74ff2f10fca3dca98fb1d4dd526cafaaa3e39ec146"
+        }
+      ]
+    ],
+    "32768": [
+      [
+        {
+          "prompt": 32768,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 8.241294418927282,
+          "gen_s": 0.7538840910419822,
+          "pp": 3976.0744288838555,
+          "tg": 168.46090998480514,
+          "accepted": 53,
+          "drafts": 74,
+          "eos": false,
+          "output_token_sha256": "d089ef304604cee6776966bd924082b06ddf9fb57a5b8dffb82d6b0742494c33"
+        }
+      ],
+      [
+        {
+          "prompt": 32768,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 8.302235689014196,
+          "gen_s": 0.7553830731194466,
+          "pp": 3946.888672813727,
+          "tg": 168.1266161757345,
+          "accepted": 53,
+          "drafts": 74,
+          "eos": false,
+          "output_token_sha256": "d089ef304604cee6776966bd924082b06ddf9fb57a5b8dffb82d6b0742494c33"
+        }
+      ]
+    ],
+    "262016": [
+      [
+        {
+          "prompt": 262016,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 94.32477095117792,
+          "gen_s": 1.007719192886725,
+          "pp": 2777.8069043562086,
+          "tg": 126.02717195074374,
+          "accepted": 50,
+          "drafts": 77,
+          "eos": false,
+          "output_token_sha256": "be2bcf7c93d78320c81a68c9c60bf2c299b336d6110c842bf1d83f1141399ad9"
+        }
+      ],
+      [
+        {
+          "prompt": 262016,
+          "cached_tokens": 0,
+          "generated": 128,
+          "prompt_s": 100.0068370399531,
+          "gen_s": 1.0130882100202143,
+          "pp": 2619.980870861096,
+          "tg": 125.35927152628294,
+          "accepted": 50,
+          "drafts": 77,
+          "eos": false,
+          "output_token_sha256": "be2bcf7c93d78320c81a68c9c60bf2c299b336d6110c842bf1d83f1141399ad9"
+        }
+      ]
+    ]
+  },
+  "hermes": [
+    {
+      "duration_s": 83.43956991797313,
+      "decode_tok_s": 129.04754206991294,
+      "prefill_tok_s": 3158.1869080866445,
+      "prompt_tokens": 261632,
+      "completion_tokens": 53,
+      "reused": 0
+    },
+    {
+      "duration_s": 83.26193862687796,
+      "decode_tok_s": 129.25693290513965,
+      "prefill_tok_s": 3164.6980911501596,
+      "prompt_tokens": 261632,
+      "completion_tokens": 53,
+      "reused": 0
+    }
+  ]
+}

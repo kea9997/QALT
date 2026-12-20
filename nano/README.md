@@ -2,18 +2,17 @@
 
 [English](../README.md) · [한국어](../README_KO.md) · [Linux multi-GPU](../docs/LINUX_MULTIGPU.md)
 
-**Read large codebases locally with a 128K context window on two 24 GB RTX 3090s.** QALT Native runs Mistral Nano 95B on Linux. The two cards in the test system used PCIe 4.0 ×8 each and ran without GPU peer access.
+**Run Mistral Nano 95B with up to 256K context on two 24 GB RTX 3090s.** The Linux launcher defaults to 128K. The experimental 256K profile uses `QALT_NANO_CONTEXT=262144`.
 
-[Build and run](#build-and-run) · [Reproduce the benchmarks](#unit-tests-and-benchmarks) · [Compare benchmark results](#controlled-ab-results)
+[Build and run](#build-and-run) · [256K results and data](../docs/NANO_256K.md) · [Earlier 128K benchmarks](#controlled-ab-results)
 
-| Task · 130,944 input tokens | Input processing | Generation after the first token |
+| 256K profile · IQ3_XXS + MTP | Prefill | Decode |
 |---|---:|---:|
-| Locate a constant in CUDA source · `code_128k` | 2,798.7 tok/s | **150.1 tok/s** |
-| Retrieve a hidden value · `needle_128k` | 3,299.5 tok/s | **132.1 tok/s** |
+| 12 completed requests · mean | — | **195.4 tok/s** |
+| CUDA source · 16,384 input tokens | **4,159.0 tok/s** | 169.2 tok/s |
+| CUDA source · 262,016 input tokens | 2,620.0 tok/s | 125.4 tok/s |
 
-With Wave 4, reading the CUDA prompt took **46.8 seconds** and the answer used **34 tokens**. Across all 14 [controlled comparisons](#controlled-ab-results), Wave 4 reproduced every greedy output token from Wave 3.
-
-**Test configuration** · `NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS` · MTP · 131,072 tokens shared by input and output · 300 W per GPU · `sm_86`.
+The two code tests force 128 output tokens with no prefix reuse. The 12 shorter requests run until completion. The test host used PCIe 4.0 ×8 per card and a 300 W limit on each GPU.
 
 [Share a benchmark from your hardware](https://github.com/kea9997/QALT/issues/new?template=benchmark.md).
 
@@ -80,7 +79,7 @@ curl -fL --retry 3 -C - -o models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_
 curl -fL --retry 3 -C - -o models/mtp-NemoChonk-Nano-95B-A7B-Preview.gguf \
   "https://huggingface.co/mudler/NemoChonk-Nano-95B-A7B-Uncensored-APEX-GGUF/resolve/4d69ec567a57bdddb5a968d0e701b4db5bc5d5c5/mtp-NemoChonk-Nano-95B-A7B-Preview.gguf"
 python3 nano/prepare_mtp.py
-bash nano/start.sh
+QALT_NANO_CONTEXT=262144 bash nano/start.sh
 ```
 
 The expected SHA-256 of `models/mtp.gguf` is `ef632084830035f28f2549cc998793f54fe0507e84c4acdb3f9cff484b8974f8`. For nonstandard file locations, see `python3 nano/prepare_mtp.py --help`. Keep both the target and prepared head available when launching the model.
@@ -95,7 +94,7 @@ The launcher detects CUDA and picks the two RTX 3090s with the most free VRAM. I
 
 ### Streaming and tools
 
-The single-request server listens on `127.0.0.1:18196` by default. Keep it on loopback. Chat has no built-in authentication. Check readiness at `/health` and the model ID at `/v1/models`. A request and its response share the 131,072-token window.
+The single-request server listens on `127.0.0.1:18196` by default. Keep it on loopback. Chat has no built-in authentication. Check readiness at `/health` and the model ID at `/v1/models`. A request and its response share 131,072 tokens by default or 262,144 with the 256K build.
 
 ```bash
 curl -N http://127.0.0.1:18196/v1/chat/completions \

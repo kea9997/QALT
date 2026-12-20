@@ -6,7 +6,7 @@ Choose the model first. Each backend has its own build, model files and launch c
 
 | Model | What you can do | Setup |
 |---|---|---|
-| **Mistral Nano 95B** | Run 128K prompts with MTP, reuse prompt prefixes and lend VRAM between requests. | [Build the Nano server](../nano/README.md#build-and-run) |
+| **Mistral Nano 95B** | Use 128K or 256K context with MTP, reuse prompt prefixes and lend VRAM between requests. | [Build the Nano server](../nano/README.md#build-and-run) |
 | **DeepSeek V4.1 Flash 1214** | Run the seven-shard model from the command line and choose how to divide the work between GPUs. | [Install DeepSeek](#install-or-update) |
 
 The rest of this guide covers **DeepSeek 1214**. Wave 3 `turbo` is the default. Choose `speed` to distribute experts or `split` to assign 20 layers to each card. These engines build outside the checkout.
@@ -124,4 +124,4 @@ CUDA_VISIBLE_DEVICES=0,1 ./build/linux/qalt_cuda_probe
 
 ## Mistral Nano on two RTX 3090s
 
-The separate [`nano/` native CUDA backend](../nano/README.md) runs NemoChonk-Nano-95B with 128K context and MTP. It builds directly from the checkout and uses its own server and benchmarks.
+The separate [`nano/` native CUDA backend](../nano/README.md) runs NemoChonk-Nano-95B with MTP and 128K context by default. [Enable 256K](../nano/README.md#optional-256k-window-on-two-rtx-3090s) with `QALT_NANO_CONTEXT=262144 bash nano/start.sh`. It builds directly from the checkout and uses its own server and benchmarks.

@@ -2,6 +2,10 @@
 
 [English](../README.md) · [한국어](../README_KO.md)
 
+## Mistral Nano 95B · dual RTX 3090
+
+[256K measurements and prompts](NANO_256K.md) · [Earlier 128K engine comparison](NANO_COMPARE.md)
+
 ## DeepSeek 1214 v1.2.0
 
 DeepSeek-V4.1-Flash-1214 IQ2_XXS-Engram-Q3_K on a Windows RTX 5090 Laptop (24 GB), 64 GB system RAM, two NVMe drives, 65,536-token context and full prefill. Exact keeps six expert routes. Adaptive starts with six and chooses two to six during generation based on routing weights and cache residency. Neither preset forces reasoning to end. Output limits, stop conditions and context limits still apply.

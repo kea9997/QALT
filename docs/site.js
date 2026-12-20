@@ -4,9 +4,8 @@ const repo = "https://github.com/kea9997/QALT";
 const docs = repo + "/blob/main/";
 const starts = {
   nano: {
-    shell:"BASH", commands:"mkdir -p models\n# Download both GGUF files into models/ first.\npython3 nano/prepare_mtp.py && bash nano/start.sh",
-    note:["Linux · CUDA 13.2 · Python 3.11+. Before running the last line, save both GGUF files from the guide in QALT/models/. For a target-only setup, use bash nano/start.sh --no-mtp instead.",
-          "리눅스 · CUDA 13.2 · Python 3.11 이상. 마지막 줄을 실행하기 전에 설치 안내에 있는 GGUF 두 개를 QALT/models/에 저장하세요. 본 모델만 있다면 마지막 줄 대신 bash nano/start.sh --no-mtp를 실행하세요."],
+    shell:"BASH", commands:"mkdir -p models\n# Download both GGUF files into models/ first.\npython3 nano/prepare_mtp.py\nQALT_NANO_CONTEXT=262144 bash nano/start.sh",
+    note:["Linux · CUDA 13.2 · Python 3.11+. Save both GGUF files in QALT/models/ before preparing MTP. The last command selects the experimental 256K build. Omit QALT_NANO_CONTEXT for 128K.", "리눅스 · CUDA 13.2 · Python 3.11 이상. MTP 준비 전에 GGUF 두 개를 QALT/models/에 저장하세요. 마지막 명령은 실험용 256K 빌드를 선택합니다. QALT_NANO_CONTEXT를 생략하면 기본값은 128K입니다."],
     url:["nano/README.md#reproduce-the-benchmark-model","nano/README.md#reproduce-the-benchmark-model"]
   },
   windows: {
@@ -26,6 +25,10 @@ let ko = Number(new URL(location.href).searchParams.get("lang")==="ko");
 const query = new URL(location.href).searchParams;
 let target = "nano", metric = query.get("metric")==="prefill"?0:1;
 if (Object.hasOwn(window.results,query.get("tokens"))) get("length").value=query.get("tokens");
+// Links shared before the 256K build carry only the legacy token count.
+const suite = get("suite");
+if (["256k","tasks","legacy"].includes(query.get("suite"))) suite.value=query.get("suite");
+else if (Object.hasOwn(window.results,query.get("tokens"))) suite.value="legacy";
 const words = document.querySelectorAll("[data-ko]");
 words.forEach(el=>el.dataset.en=el.textContent);
 function tabs(id,attr,selected){
@@ -40,28 +43,69 @@ function guide(){
   get("guide").href=docs+item.url[ko];
   get("copy").textContent=ko?"복사":"Copy";
 }
-function chart(){
-  const n=get("length").value;
-  const values = window.results[n].map(pair=>pair[metric]);
-  const labels=["llama.cpp", "QALT", "QALT + MTP"];
-  tabs("metric","m",metric);
+function bars(labels,values,digits=1){
   get("bars").replaceChildren(...values.map((v,i)=>{
     const row=document.createElement("div");
     row.className="row";
+    if (v===Math.max(...values)) row.classList.add("peak");
     row.innerHTML="<b></b><div class='track'><i></i></div><output></output>";
     row.querySelector("b").textContent=labels[i];
     row.querySelector("i").style.width=(100*v/Math.max(...values))+"%";
-    row.querySelector("output").textContent=v.toLocaleString("en-US",{maximumFractionDigits:2,minimumFractionDigits:2})+" tok/s";
+    row.querySelector("output").textContent=v.toLocaleString("en-US",{maximumFractionDigits:digits,minimumFractionDigits:digits})+" tok/s";
     return row;
   }));
+}
+function chart(){
+  const tasks=suite.value==="tasks", legacy=suite.value==="legacy";
+  get("bars").classList.toggle("current",!legacy);
+  const text=(id,en,kr)=>{ get(id).textContent=ko?kr:en; };
+  get("legacyPrompt").hidden=!legacy;
+  get("metric").parentElement.hidden=tasks;
+  get("method").href=docs+(legacy?"docs/NANO_COMPARE.md":"docs/NANO_256K.md");
+  tabs("metric","m",metric);
+  get("permalink").hidden=true;
+  get("share").textContent=ko?"이 그래프 링크 복사":"Copy chart link";
+  if(legacy){
+    text("protocol","v1.4.0 · 128K window · identical prompt IDs · 128 forced output tokens",
+         "v1.4.0 · 128K 문맥 · 동일한 입력 토큰 · 128토큰 강제 생성");
+    text("fine","The local llama.cpp reference used standard CUDA kernels. QALT + MTP uses a separate draft head.",
+         "로컬 llama.cpp는 기본 CUDA 커널을 사용했습니다. QALT + MTP는 별도의 초안 모델을 사용합니다.");
+    return legacyChart();
+  }
+  if(tasks){
+    text("protocol","Decode speed for each completed request, in prompt order.",
+         "12개 요청의 생성 속도를 입력 순서로 표시합니다.");
+    bars(window.nanoTasks.map(row=>row[ko]),window.nanoTasks.map(row=>row[2]));
+    text("difference","Mean decode rose from 191.8 to 195.4 tok/s (+1.9%). Six requests exceeded 200 tok/s.",
+         "평균 생성 속도는 191.8에서 195.4 tok/s로 1.9% 올랐습니다. 6개 요청이 200 tok/s를 넘었습니다.");
+    text("sample","47–74 input tokens · 251–761 output tokens · one completion per task and build",
+         "입력 47~74토큰 · 출력 251~761토큰 · 빌드별로 각 요청을 한 번씩 끝까지 생성");
+    text("fine","The mean weights all 12 requests equally. Pooling tokens and decode time gives 193.0 tok/s. All outputs matched the previous build token for token.",
+         "각 요청에 같은 가중치를 적용했습니다. 전체 토큰 수를 전체 생성 시간으로 나눈 값은 193.0 tok/s입니다. 모든 응답이 이전 빌드와 토큰 단위로 일치했습니다.");
+    return;
+  }
+  const lengths=Object.keys(window.nano256);
+  bars(lengths.map(n=>Number(n).toLocaleString("en-US")+(ko?"토큰":" tokens")),
+       lengths.map(n=>window.nano256[n][1][metric]));
+  text("protocol","CUDA source · 256K window · 128 forced output tokens · no prompt reuse",
+       "CUDA 소스 코드 · 256K 문맥 · 128토큰 강제 생성 · 입력 캐시 미사용");
+  text("difference",metric?"At 16K, Nano generated 169.2 tok/s. With 262,016 input tokens, it generated 125.4 tok/s.":"Prefill peaked at 4,159 tok/s on the 16K prompt. At full capacity it fell 5.7% from the earlier 2,777.8 tok/s.",
+       metric?"16K 입력에서 169.2 tok/s, 262,016토큰 입력에서 125.4 tok/s로 생성했습니다.":"프리필은 16K 입력에서 4,159 tok/s로 가장 빨랐습니다. 문맥을 모두 채우면 이전 2,777.8 tok/s보다 5.7% 낮았습니다.");
+  text("sample","Median of three runs at 4K and two at 16K. One run at each other length.",
+       "4K는 3회, 16K는 2회 중앙값입니다. 나머지 길이는 한 번씩 측정했습니다.");
+  text("fine","The last run filled all 262,144 positions. The 195.4 tok/s average comes from the separate 12-request benchmark.",
+       "마지막 시험은 입력과 출력으로 262,144토큰을 모두 사용했습니다. 평균 195.4 tok/s는 별도의 요청 12개에서 측정한 값입니다.");
+}
+function legacyChart(){
+  const n=get("length").value;
+  const values = window.results[n].map(pair=>pair[metric]);
+  bars(["llama.cpp", "QALT", "QALT + MTP"],values,2);
   const delta=100*(values[2]/values[1]-1);
   const rate=Math.abs(delta).toFixed(1)+"%";
   const label=metric?(ko?"생성":"decode"):(ko?"프리필":"prefill");
   get("difference").textContent=ko
     ? "같은 입력에서 QALT의 MTP를 켜면 "+label+" 속도가 "+rate+(delta>=0?" 올랐습니다.":" 낮아졌습니다.")
     : "With MTP enabled, QALT’s "+label+" rate "+(delta>=0?"rose":"fell")+" by "+rate+" on this prompt.";
-  get("permalink").hidden=true;
-  get("share").textContent=ko?"이 그래프 링크 복사":"Copy chart link";
   get("sample").textContent=n==="130944"?(ko?"엔진별 1회 측정 · 입력 캐시 미사용":"One run per engine · no prompt reuse"):(ko?"엔진별 3회 측정 중앙값 · 입력 캐시 미사용":"Median of three runs per engine · no prompt reuse");
 }
 function render(){
@@ -79,8 +123,9 @@ get("lang").onclick=()=>{
 };
 get("share").onclick=async()=>{
   const url=new URL(location.pathname,location.origin);
-  url.searchParams.set("tokens",get("length").value);
-  url.searchParams.set("metric",metric?"decode":"prefill");
+  url.searchParams.set("suite",suite.value);
+  if(suite.value==="legacy") url.searchParams.set("tokens",get("length").value);
+  if(suite.value!=="tasks") url.searchParams.set("metric",metric?"decode":"prefill");
   if(ko) url.searchParams.set("lang","ko");
   url.hash="results";
   try {
@@ -91,6 +136,7 @@ get("share").onclick=async()=>{
     field.value=url.href;field.hidden=false;field.select();
   }
 };
+suite.onchange=chart;
 get("length").onchange=chart;
 document.querySelectorAll("[data-m]").forEach(el=>el.onclick=()=>{metric=Number(el.dataset.m);chart()});
 document.querySelectorAll("[data-target]").forEach(el=>el.onclick=()=>{target=el.dataset.target;guide()});

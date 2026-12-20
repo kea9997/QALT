@@ -125,4 +125,5 @@ __pycache__/
 !/.github/workflows/
 !/.github/workflows/nano.yml
 !/docs/results.js
+!/docs/nano-256k.json
 !/docs/assets/share.png

@@ -2,46 +2,46 @@
 
 # QALT
 
-[![QALT · Beyond VRAM. Beyond Limits. · Mistral Nano 95B](docs/assets/banner.svg)](https://kea9997.github.io/QALT/)
+[![QALT · Beyond VRAM. Beyond Limits. · Mistral Nano 95B · 256K](docs/assets/banner.svg)](https://kea9997.github.io/QALT/)
 
 [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
 
-[Website](https://kea9997.github.io/QALT/) · [Engine comparison](docs/NANO_COMPARE.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.4.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
+[Website](https://kea9997.github.io/QALT/) · [Nano 256K results](docs/NANO_256K.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.4.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
 
-**Mistral Nano 95B on two RTX 3090s**
+## Mistral Nano 95B · 256K on two RTX 3090s
 
-QALT is an open-source CUDA inference engine for running local models on NVIDIA GPUs. On two 24 GB RTX 3090s, its native backend ran **Mistral Nano 95B** with a **128K context window**. Given 16,384 tokens of CUDA source, Nano with MTP read **3,266.96 tokens/s** and generated **144.68 tokens/s**.
+QALT is an open-source CUDA engine for local inference. On two 24 GB RTX 3090s, QALT Native generated **195.4 tok/s on average** across 12 requests, from Python and JSON to Korean explanations. The fastest request produced CSV at **219.3 tok/s**.
 
-| Same 16K code prompt | Prefill (tok/s) | Decode (tok/s) |
+| 256K profile · CUDA source | Prefill (tok/s) | Decode (tok/s) |
 |---|---:|---:|
-| Local llama.cpp build | 1,557.12 | 76.82 |
-| QALT | **3,402.53** | 125.26 |
-| QALT + MTP | 3,266.96 | **144.68** |
+| 4,096 tokens | 4,057.2 | 183.2 |
+| 16,384 tokens | **4,159.0** | **169.2** |
+| 262,016 tokens | 2,620.0 | 125.4 |
 
-Nano IQ3_XXS · 2 × RTX 3090 24 GB · 128K context · identical prompt IDs · 128 forced output tokens · median of three runs. These are engine-reported rates. The reference used the standard CUDA path in a locally modified llama.cpp build. [Raw results and method](docs/NANO_COMPARE.md) · [Explore prompt lengths](https://kea9997.github.io/QALT/#results)
+The table uses separate code prompts, zero prefix reuse and 128 forced output tokens. Input and output share 262,144 positions. [Per-request results and raw data](docs/NANO_256K.md) · [Interactive charts](https://kea9997.github.io/QALT/?suite=256k#results)
 
 ### Start on your hardware
 
 | What do you want to run? | Tested setup | Start here |
 |---|---|---|
-| **Mistral Nano 95B** with a 128K context window and MTP | Linux · 2 × RTX 3090 24 GB | [Nano setup](nano/README.md#build-and-run) |
+| **Mistral Nano 95B** with MTP · 128K or 256K | Linux · 2 × RTX 3090 24 GB | [Nano setup](nano/README.md#build-and-run) |
 | **DeepSeek V4.1 Flash or Qwen3.8 Flash-Next** with a local chat UI and agent APIs | Windows · RTX 5090 Laptop 24 GB · 64 GB RAM · 2 NVMe drives | [Windows setup](#quick-start) |
 | **DeepSeek V4.1 Flash 1214** on two GPUs | Linux · 2 × RTX 3090 24 GB · 128 GB RAM | [DeepSeek setup](docs/LINUX_MULTIGPU.md#install-or-update) |
 
-**New to Nano?** Follow the [exact GGUF downloads and MTP preparation steps](nano/README.md#reproduce-the-benchmark-model). To try plain decoding, download just the target and run `bash nano/start.sh --no-mtp`.
+**Run the measured profile from `main`.** [Download the two GGUF files and prepare the MTP head](nano/README.md#reproduce-the-benchmark-model), then run `QALT_NANO_CONTEXT=262144 bash nano/start.sh`. The plain launcher defaults to 128K. [256K memory requirements](nano/README.md#optional-256k-window-on-two-rtx-3090s)
 
 Tried another setup? [Share a reproducible result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) so others can compare their hardware.
 
 ## Why QALT
 
-- **Read long code prompts.** QALT batches MoE experts for prefill and uses multi-token prediction (MTP) for decoding. On the same [16K input](docs/NANO_COMPARE.md), enabling MTP raised decode throughput by 15.5% and reduced prefill throughput by 4.0%.
+- **Read long code prompts.** QALT batches MoE experts for prefill. During generation, its multi-token prediction (MTP) head proposes tokens that the full model verifies. [How the 256K build works](nano/README.md#optional-256k-window-on-two-rtx-3090s)
 - **Use your existing agent client.** The Windows server streams responses and supports parallel tool calls through OpenAI and Anthropic APIs. The Linux Nano server supports [OpenAI-compatible streaming and function calls](nano/README.md#streaming-and-tools), tested with Hermes.
 - **Share the GPU with other apps.** The Windows tray frees VRAM when the model goes idle and reloads it on the next API request. On Linux, Nano’s [Python API](nano/README.md#build-and-run) can move some expert weights into RAM between requests and restore them later.
 - **Run models larger than VRAM.** QALT keeps frequently used experts in GPU and system memory. It reads the rest from NVMe while the GPU computes. In the [Qwen benchmark](#same-engine-two-more-model-families), all experts fit in memory, so inference needed **zero SSD reads for expert weights**.
 
 ### Nano v1.4.0 in action
 
-[Prepare the model and MTP files](nano/README.md#reproduce-the-benchmark-model), then run `bash nano/start.sh`. The launcher detects the GPUs, prepares a Python environment, builds the CUDA library and starts the local server.
+This earlier recording shows a Python request through the local streaming API.
 
 ![Real Nano response replay showing a Python function and two checks](docs/assets/nano.gif)
 
@@ -75,7 +75,15 @@ flowchart LR
 
 ### Mistral Nano · Linux dual RTX 3090
 
-The following task suite uses different prompts and output lengths from the [fixed 128-token comparison](docs/NANO_COMPARE.md) above. For repeats on your own hardware, start with that comparison.
+**256K · IQ3_XXS + MTP · Linux · 300 W per GPU** · [Build `8eb65f7`](https://github.com/kea9997/QALT/commit/8eb65f7c4b75c6eb7d8657aeeb0ae17ded9b7d4c)
+
+- Mean decode rose from 191.8 to **195.4 tok/s** (+1.9%). All 12 completed responses matched the previous build token for token. Pooling tokens and time gives **193.0 tok/s**.
+- At 16K input, prefill rose 0.8% and decode changed by −0.3%. At full capacity, prefill was **5.7% lower** than the previous session.
+- Through Hermes, Nano found a code in 261,632 input tokens with 512 reserved for output. The request took **83.26 s** at 3,164.7 tok/s prefill and 129.3 tok/s decode.
+
+[All 12 tasks and five input lengths](docs/NANO_256K.md) · [Earlier 128K engine comparison](docs/NANO_COMPARE.md)
+
+#### Earlier 128K task suite
 
 **NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS** · [`nano/` native CUDA backend](nano/README.md) · Wave 4 · `sm_86` · 128K context + MTP
 
@@ -366,7 +374,7 @@ For a paired test, start a dedicated server with `.\qalt-server.cmd --port 8096 
 
 ## Linux and multi-GPU
 
-**Mistral Nano 128K** has its own [CUDA backend and build instructions](nano/README.md). The commands below install **DeepSeek 1214**.
+**Mistral Nano 128K / 256K** has its own [CUDA backend and build instructions](nano/README.md). The commands below install **DeepSeek 1214**.
 
 For two 24 GB RTX 3090s, see [Linux installation and upgrades](docs/LINUX_MULTIGPU.md). Wave 3 `turbo` is the default, with `speed` and `split` available separately. Set `CUDA_HOME` to CUDA 13.2. On first install, [prepare the external model directory](linux3090/README.md#prepare-the-model) from seven GGUF shards after installing the acceleration assets.
 

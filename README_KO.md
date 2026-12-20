@@ -2,33 +2,33 @@
 
 # QALT
 
-[![QALT · Beyond VRAM. Beyond Limits. · Mistral Nano 95B](docs/assets/banner.svg)](https://kea9997.github.io/QALT/?lang=ko)
+[![QALT · Beyond VRAM. Beyond Limits. · Mistral Nano 95B · 256K](docs/assets/banner.svg)](https://kea9997.github.io/QALT/?lang=ko)
 
 [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
 
-[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [엔진 비교](docs/NANO_COMPARE.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.4.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
+[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.4.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
 
-**RTX 3090 두 장에서 실행한 미스트랄 나노 95B**
+## 미스트랄 나노 95B · RTX 3090 두 장에서 256K
 
-QALT는 NVIDIA GPU에서 로컬 모델을 실행하는 오픈소스 CUDA 추론 엔진입니다. RTX 3090 24GB 두 장에서 자체 엔진으로 **Mistral Nano 95B**를 **128K 문맥**으로 설정했습니다. MTP를 켜고 CUDA 코드 16,384토큰을 입력했을 때 **프리필 3,266.96 tok/s**, **생성 144.68 tok/s**를 기록했습니다.
+QALT는 NVIDIA GPU에서 로컬 모델을 실행하는 오픈소스 CUDA 추론 엔진입니다. RTX 3090 24GB 두 장에서 파이썬 코드, JSON, 한국어 설명 등 12개 요청을 끝까지 생성했을 때 **평균 195.4 tok/s**를 기록했습니다. 가장 빨랐던 CSV 생성은 **219.3 tok/s**였습니다.
 
-| 동일한 16K 코드 입력 | 프리필 (tok/s) | 생성 (tok/s) |
+| 256K 설정 · CUDA 코드 입력 | 프리필 (tok/s) | 생성 (tok/s) |
 |---|---:|---:|
-| 로컬 llama.cpp 빌드 | 1,557.12 | 76.82 |
-| QALT | **3,402.53** | 125.26 |
-| QALT + MTP | 3,266.96 | **144.68** |
+| 4,096토큰 | 4,057.2 | 183.2 |
+| 16,384토큰 | **4,159.0** | **169.2** |
+| 262,016토큰 | 2,620.0 | 125.4 |
 
-Nano IQ3_XXS · RTX 3090 24GB 두 장 · 문맥 128K · 동일한 입력 토큰 · 128토큰 강제 생성 · 3회 중앙값. 로컬 수정판 llama.cpp의 기본 CUDA 경로와 비교한 엔진 내부 처리량입니다. [원본 데이터와 실험 조건](docs/NANO_COMPARE.md) · [입력 길이별 그래프](https://kea9997.github.io/QALT/?lang=ko#results)
+표는 별도의 코드 입력 시험입니다. 입력 캐시를 재사용하지 않고 128토큰을 강제 생성했습니다. 입력과 출력의 합은 최대 262,144토큰입니다. [요청별 결과와 원본 데이터](docs/NANO_256K.md) · [입력 길이별 그래프](https://kea9997.github.io/QALT/?lang=ko&suite=256k#results)
 
 ### 내 장비에서 시작하기
 
 | 사용 목적 | 실측 환경 | 설치 안내 |
 |---|---|---|
-| **Mistral Nano 95B**로 128K 문맥에서 긴 코드 다루기 | 리눅스 · RTX 3090 24GB 2장 | [Nano 설치](nano/README.md#build-and-run) |
+| **Mistral Nano 95B**로 128K 또는 256K 문맥에서 긴 코드 다루기 | 리눅스 · RTX 3090 24GB 2장 | [Nano 설치](nano/README.md#build-and-run) |
 | **DeepSeek V4.1 Flash 또는 Qwen3.8 Flash-Next**로 채팅하고 에이전트 연결하기 | Windows · RTX 5090 Laptop 24GB · RAM 64GB · NVMe 2개 | [Windows 설치](#빠른-시작) |
 | **DeepSeek V4.1 Flash 1214**를 두 GPU에서 실행하기 | 리눅스 · RTX 3090 24GB 2장 · RAM 128GB | [DeepSeek 설치](docs/LINUX_MULTIGPU.md#install-or-update) |
 
-**Nano를 처음 설치한다면** [실측에 쓴 GGUF 두 개와 MTP 변환 방법](nano/README.md#reproduce-the-benchmark-model)을 확인하세요. MTP 없이 시작할 때는 대상 모델만 준비하고 `bash nano/start.sh --no-mtp`를 실행하세요.
+**실측과 같은 설정으로 시작하기** · `main`에서 [GGUF 두 개와 MTP 파일을 준비](nano/README.md#reproduce-the-benchmark-model)한 뒤 `QALT_NANO_CONTEXT=262144 bash nano/start.sh`를 실행하세요. 옵션을 생략하면 기본값은 128K입니다. [256K 추가 메모리 요구량](nano/README.md#optional-256k-window-on-two-rtx-3090s)
 
 다른 사양에서도 결과를 비교할 수 있도록 [측정값을 공유해 주세요](https://github.com/kea9997/QALT/issues/new?template=benchmark.md).
 
@@ -36,14 +36,14 @@ Nano IQ3_XXS · RTX 3090 24GB 두 장 · 문맥 128K · 동일한 입력 토큰 
 
 ## QALT의 장점
 
-- **긴 코드를 읽고 답을 생성합니다.** QALT는 프리필 단계에서 MoE 전문가 연산을 묶어 처리하고, 생성 단계에서 여러 토큰을 미리 예측하는 MTP를 지원합니다. [같은 16K 입력](docs/NANO_COMPARE.md)에서 MTP를 켜면 생성 속도는 15.5% 올랐고 프리필은 4.0% 낮아졌습니다.
+- **긴 코드를 읽고 답을 생성합니다.** 프리필 단계에서 MoE 전문가 연산을 묶어 처리합니다. 생성 단계에서는 MTP가 다음 토큰을 예측하고 본 모델이 후보를 검증합니다. [256K 동작 방식](nano/README.md#optional-256k-window-on-two-rtx-3090s)
 - **기존 에이전트를 연결할 수 있습니다.** Windows 서버는 OpenAI·Anthropic 호환 API로 스트리밍과 병렬 도구 호출을 지원합니다. 리눅스 Nano 서버도 [OpenAI 호환 스트리밍과 도구 호출](nano/README.md#streaming-and-tools)을 지원하며 Hermes에서 파일 읽기를 검증했습니다.
 - **다른 앱과 GPU 메모리를 나눠 씁니다.** Windows에서는 유휴 상태가 되면 모델을 내리고 다음 API 요청이 들어올 때 다시 올립니다. 리눅스에서는 [Nano의 Python API](nano/README.md#build-and-run)로 요청 사이에 가중치 일부를 RAM으로 옮겼다가 복구할 수 있습니다.
 - **SSD 접근을 줄입니다.** 자주 쓰는 전문가 가중치를 VRAM과 RAM에 남겨 두고, 필요한 나머지 가중치는 GPU가 연산하는 동안 읽습니다. [Qwen3.8 실측](#같은-엔진에서-실행한-다른-두-모델)에서는 모든 전문가가 메모리에 들어가 추론 중 SSD에서 읽은 전문가 가중치가 **0바이트**였습니다.
 
 ### Nano v1.4.0 실행 예시
 
-[모델과 MTP 파일을 준비](nano/README.md#reproduce-the-benchmark-model)한 뒤 `bash nano/start.sh`를 실행하면 GPU를 감지하고 필요한 패키지와 CUDA 라이브러리를 준비한 다음 로컬 서버를 시작합니다.
+기존 v1.4.0에서 로컬 스트리밍 API로 파이썬 코드를 생성한 영상입니다.
 
 ![Nano가 Python 함수와 테스트를 생성한 실제 응답 재생](docs/assets/nano.gif)
 
@@ -77,7 +77,15 @@ flowchart LR
 
 ### Mistral Nano · 리눅스 RTX 3090 두 장
 
-아래 과제별 실험은 첫 표와 입력 내용과 출력 길이가 다릅니다. 내 장비에서 같은 조건으로 비교하려면 [128토큰 고정 실험](docs/NANO_COMPARE.md)을 참고하세요.
+**256K · IQ3_XXS + MTP · Linux · GPU당 300W** · [빌드 `8eb65f7`](https://github.com/kea9997/QALT/commit/8eb65f7c4b75c6eb7d8657aeeb0ae17ded9b7d4c)
+
+- 요청별 평균 생성 속도는 191.8에서 **195.4 tok/s**로 1.9% 올랐습니다. 완료한 응답 12개 모두 이전 빌드와 출력 토큰이 일치했습니다. 생성 토큰 수와 시간을 각각 합산한 처리량은 **193.0 tok/s**입니다.
+- 16K 입력에서 프리필은 0.8% 올랐고 생성은 0.3% 낮아졌습니다. 문맥을 모두 채운 시험에서 프리필은 이전 기록보다 **5.7% 낮았습니다**.
+- Hermes에서 출력용 512토큰을 남기고 261,632토큰을 입력해 숨겨진 코드를 찾았습니다. 프리필 3,164.7 tok/s, 생성 129.3 tok/s로 **83.26초**가 걸렸습니다.
+
+[12개 요청과 5개 입력 길이별 결과](docs/NANO_256K.md) · [기존 128K 엔진 비교](docs/NANO_COMPARE.md)
+
+#### 이전 128K 과제별 실측
 
 **NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS** · [`nano/` 네이티브 CUDA 백엔드](nano/README.md) · Wave 4 · `sm_86` · 128K 컨텍스트 + MTP
 
@@ -368,7 +376,7 @@ DeepSeek의 `balanced`와 `fast`는 답변을 생성할 때 전문가 6개 중 �
 
 ## 리눅스와 멀티 GPU
 
-**Mistral Nano 128K**는 [전용 CUDA 백엔드](nano/README.md)를 사용합니다. 아래 설치 명령은 **DeepSeek 1214**용입니다.
+**Mistral Nano 128K / 256K**는 [전용 CUDA 백엔드](nano/README.md)를 사용합니다. 아래 설치 명령은 **DeepSeek 1214**용입니다.
 
 [DeepSeek 설치 및 업데이트 안내](docs/LINUX_MULTIGPU.md)에서 준비물을 확인하세요. 기본 엔진은 Wave 3 `turbo`이며 `speed`와 `split`도 선택할 수 있습니다. CUDA 13.2 경로를 `CUDA_HOME`에 지정하세요. 처음 설치할 때는 가속 파일을 받은 뒤 [GGUF 7개로 외부 폴더를 준비](linux3090/README.md#prepare-the-model)하세요.
 

@@ -1,6 +1,6 @@
 # QALT Nano v1.4.0 · two RTX 3090s
 
-[Interactive results](https://kea9997.github.io/QALT/#results) · [한국어](../README_KO.md) · [Nano setup](../nano/README.md#build-and-run)
+[256K results](NANO_256K.md) · [Interactive 128K results](https://kea9997.github.io/QALT/?suite=legacy#results) · [한국어](../README_KO.md) · [Nano setup](../nano/README.md#build-and-run)
 
 **At 16,384 input tokens**, QALT with MTP generated **144.68 tok/s** on this host. Plain QALT generated **125.26 tok/s** and the local llama.cpp reference generated **76.82 tok/s**. Plain QALT recorded the highest prefill throughput at every tested length.
 
