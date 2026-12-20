@@ -10,21 +10,21 @@
 <meta property="og:url" content="https://kea9997.github.io/QALT/">
 <meta property="og:title" content="QALT · A 95B model on two RTX 3090s">
 <meta property="og:description" content="144.68 tok/s decoding after 16K input tokens. Compare prefill and decode, download the raw data and try Nano 128K locally.">
-<meta property="og:image" content="https://kea9997.github.io/QALT/assets/share.png">
+<meta property="og:image" content="https://kea9997.github.io/QALT/assets/share.png?v=magenta1">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="QALT on two RTX 3090s. Mistral Nano IQ3_XXS with MTP, 144.68 tok/s median decode at 16K input.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:image" content="https://kea9997.github.io/QALT/assets/share.png">
-<meta name="theme-color" content="#f5f7ff">
-<link rel="icon" href="assets/qalt.svg" type="image/svg+xml">
-<link rel="stylesheet" href="site.css?v=14468">
+<meta name="twitter:image" content="https://kea9997.github.io/QALT/assets/share.png?v=magenta1">
+<meta name="theme-color" content="#07050c">
+<link rel="icon" href="assets/qalt.svg?v=magenta1" type="image/svg+xml">
+<link rel="stylesheet" href="site.css?v=magenta1">
 <script src="results.js" defer></script>
 <script src="site.js?v=14468" defer></script>
 </head>
 <body>
 <header><nav class="wrap" aria-label="Main">
-<a class="brand" href="#home"><img src="assets/qalt.svg" width="36" height="36" alt="">QALT</a>
+<a class="brand" href="#home"><img src="assets/qalt.svg?v=magenta1" width="36" height="36" alt=""><span>QALT</span></a>
 <div class="links">
 <a href="#setup" data-ko="설치">Install</a>
 <a href="#results" data-ko="실측 결과">Benchmarks</a>
@@ -42,7 +42,10 @@
 <p data-ko="QALT는 NVIDIA GPU용 로컬 추론 엔진입니다. VRAM 24GB 노트북에서 223GB DeepSeek를 실행하거나 RTX 3090 두 장으로 Nano의 128K 문맥을 활용하세요.">Run a 223 GB DeepSeek model on a 24 GB laptop GPU with RAM and NVMe offload. Or give Mistral Nano a 128K context window on two RTX 3090s.</p>
 <div class="actions"><a class="cta" href="#setup" data-ko="설치 시작하기 →">Get started →</a><a href="#results" data-ko="성능 비교 ↓">Compare speeds ↓</a></div>
 </div>
-<figure><img src="assets/stack.svg" alt="QALT" width="660" height="540"><figcaption>CUDA 13 &nbsp; / &nbsp; RTX 3090 × 2</figcaption></figure>
+<figure aria-hidden="true">
+  <img src="assets/circuit.svg" alt="" width="660" height="430">
+  <figcaption><i></i> CUDA 13 &nbsp; / &nbsp; RTX 3090 × 2</figcaption>
+</figure>
 </section>
 <div class="band"><div class="wrap stats">
 <div><strong>24 GB</strong><span data-ko="DeepSeek 실측 노트북 VRAM">Laptop VRAM · DeepSeek</span></div>
@@ -92,7 +95,7 @@ bash nano/start.sh --no-mtp</code></pre>
 <a class="more" href="https://github.com/kea9997/QALT/blob/main/nano/README.md#streaming-and-tools" data-ko="Hermes와 도구 연결하기 ↗">Connect Hermes and tools ↗</a>
 </div>
 <details><summary data-ko="응답 재생하기">Play the recorded stream</summary>
-<img loading="lazy" src="assets/nano.gif" width="960" height="540" alt="QALT Nano streaming a Python function and two passing assertions">
+<img loading="lazy" src="assets/nano.gif?v=magenta1" width="960" height="540" alt="QALT Nano streaming a Python function and two passing assertions">
 </details>
 </section>
 <div class="band"><section class="wrap join">
@@ -103,7 +106,7 @@ bash nano/start.sh --no-mtp</code></pre>
 <a href="https://github.com/kea9997/QALT/issues/new?template=benchmark.md" data-ko="측정값 공유하기 ↗">Share results ↗</a>
 </div></section></div>
 </main>
-<footer><div class="wrap"><a class="brand" href="#home"><img src="assets/qalt.svg" width="30" height="30" alt="">QALT</a>
+<footer><div class="wrap"><a class="brand" href="#home"><img src="assets/qalt.svg?v=magenta1" width="30" height="30" alt=""><span>QALT</span></a>
 <a href="https://github.com/kea9997/QALT/blob/main/LICENSE">MIT</a>
 <a href="https://github.com/kea9997/QALT/releases">Releases ↗</a>
 <a href="https://github.com/kea9997/QALT/issues">Issues ↗</a>

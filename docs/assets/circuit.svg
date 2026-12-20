@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 660 430" width="660" height="430" role="img" aria-label="QALT dashboard circuit">
+<defs>
+  <pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1.1" fill="#c274b3" opacity=".22"/></pattern>
+  <radialGradient id="pink"><stop stop-color="#ff2a85" stop-opacity=".31"/><stop offset="1" stop-color="#a40e63" stop-opacity="0"/></radialGradient>
+  <linearGradient id="night" x1="0" y1="0" x2="1" y2=".4"><stop stop-color="#220c22"/><stop offset=".47" stop-color="#07050c"/><stop offset="1" stop-color="#140a20"/></linearGradient>
+</defs>
+<ellipse cx="330" cy="215" rx="330" ry="215" fill="url(#pink)"/>
+<path fill="none" stroke="#ff2a85" opacity=".7" d="M14 67V50h17m598 0h17v17M14 363v17h17m598 0h17v-17"/>
+<path stroke="#ff5ca8" opacity=".35" stroke-dasharray="2 5" d="M39 50h174m234 0h174M39 380h174m234 0h174"/>
+<g transform="translate(330 215) scale(1.73)" fill="none">
+<circle r="101" stroke="#ff2a85" opacity=".18" stroke-dasharray="72 8 1 8 7 8"/>
+<circle r="95" stroke="#ff5ca8" opacity=".45" stroke-dasharray=".6 6.86" stroke-width="4"/>
+<path stroke="#ff2a85" stroke-width="2.2" d="M-38-94a101 101 0 0 1 76 0m-76 188a101 101 0 0 0 76 0"/>
+<path stroke="#00e5ff" opacity=".85" d="M-4-106h8m-8 212h8"/>
+</g><!-- Q mark, circuit traces and rings from src/chat.html -->
+<g transform="translate(330 215) scale(1.73) translate(-265 -87)" fill="none" color="#ff2a85" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+<defs>
+<symbol id="qmark" viewBox="0 0 64 64"><path stroke="none" d="M6 18 21 4h36l5 6-6 32-6 6-9-10 4-20H25l-6 6-4 19h15l12 13H7l-6-7zM27 30h16l-2 8 19 22H43L25 39z"/></symbol>
+            <g id="traces" stroke-linejoin="miter">
+              <path opacity=".34" d="M1 86h60l21-21h41l11-11h42M29 113h61l17-17h52l16 16h16M57 42h54l13 13h9"/>
+              <path opacity=".65" d="M36 81h19l24-24h24M78 108h17l18-18h64M123 121h31l11 11h37M144 76h32l15-15"/>
+              <path d="M137 70h28l9-9M118 114h29M71 126h18"/>
+              <path fill="currentColor" stroke="none" d="M26 79h6v4h-6zM100 54h6v6h-6zM115 111h6v6h-6zM77 105h5v5h-5zM141 73h6v6h-6zM53 40h5v5h-5zM151 119h5v5h-5z"/>
+              <path stroke-width="3" d="M170 46l6-10m1 10 6-10m1 10 6-10M94 126h4m4 0h4"/>
+            </g>
+            <linearGradient id="alloy" x2=".25" y2="1">
+              <stop stop-color="#ff72b6"/><stop offset=".55" stop-color="#ff2a85"/><stop offset="1" stop-color="#c61977"/>
+            </linearGradient>
+            <radialGradient id="aura"><stop stop-color="#ff2a85" stop-opacity=".66"/><stop offset="1" stop-color="#ff2a85" stop-opacity="0"/></radialGradient>
+            <path id="wire" d="M1 86h60l21-21h41l11-11h42M29 113h61l17-17h52l16 16h16M78 108h17l18-18h64"/>
+          </defs>
+          <use class="flow" stroke="#ff5ca8" stroke-width="2" stroke-dasharray="15 204" xlink:href="#wire"/><use class="flow return" stroke="#00e5ff" stroke-width="2" stroke-dasharray="15 204" stroke-dashoffset="-95" xlink:href="#wire" transform="translate(530 0) scale(-1 1)"/>
+          <use xlink:href="#traces"/><use xlink:href="#traces" transform="translate(530 0) scale(-1 1)"/>
+          <g transform="translate(265 87)" stroke-linecap="butt">
+            <circle r="81" opacity=".62" stroke-width="5" stroke-dasharray="1 4.09"/>
+            <circle r="74" stroke-opacity=".45" fill="#1b091c"/>
+            <circle r="74" stroke-width="3" stroke-dasharray="37 79.24" class="ring"/>
+            <circle r="66" stroke-dasharray="89 14.67" class="ring inner" stroke="#00e5ff" opacity=".65"/>
+            <circle r="75" class="glow" fill="url(#aura)" stroke="none"/>
+            <circle r="59" stroke-dasharray="2 6" opacity=".45"/>
+            <path d="M-88 0h20m136 0h20M0-86v12M0 74v12"/>
+            <path fill="currentColor" stroke="none" d="M-4-70h8L0-64zM-4 70h8L0 64z"/>
+          </g>
+          <use xlink:href="#qmark" x="222" y="44" width="86" height="86" fill="url(#alloy)"/></g>
+</svg>
