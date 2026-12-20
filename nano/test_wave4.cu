@@ -170,16 +170,19 @@ template<int T>void prefill(){
  for(bool dispersed:{false,true}){
   auto v=assignments(T,dispersed);ids.put(v);
   group_ids<<<1,512>>>(ids.p,perm.p,slots);
-  for(int tile:{8,16}){
-   c.plan=tile==16?12:4;
+  for(int tile:{8,16,32}){
+   c.plan=tile==32?12|Card::LargeTile:(tile==16?12:4);
    auto prep=[&](){batch_jobs<<<1,256>>>(ids.p,perm.p,jobs.p,slots,tile);};
    prep();jobs_check(v,tile,perm,jobs);
    prep();jobs_check(v,tile,perm,jobs);
-   auto ref_prep=[&](){ref::batch_jobs<<<1,256>>>(ids.p,perm.p,old.p,slots,tile);};
+   // Even for 32 assignments compare to the independent 16-wide
+   // kernel. Both layouts keep the sorted row order across jobs.
+   int ref_tile=min(16,tile);
+   auto ref_prep=[&](){ref::batch_jobs<<<1,256>>>(ids.p,perm.p,old.p,slots,ref_tile);};
    ref_prep();
    auto run=[&](auto width){
     constexpr bool wide=decltype(width)::value;
-    int cap=job_cap(slots,tile);
+    int cap=job_cap(slots,ref_tile);
     auto up0=[&](){ref::iqmma<T,wide,true><<<dim3(m/64,cap),dim3(32,4)>>>(
        up.p,hx.p,a.p,k,m,up_pitch,perm.p,old.p,1,true);};
     auto down0=[&](){ref::iqmma<T,wide,false><<<dim3(k/64,cap),dim3(32,4)>>>(
@@ -221,21 +224,21 @@ template<int T>void prefill(){
      }
     };
     variant(T==18?"v2_preload_prod":"iq21_preload_prod",false_type{});
-    if constexpr(T==21)variant("iq21_w3_sorted",true_type{});
+    if constexpr(T==21)if(tile<=16)variant("iq21_w3_sorted",true_type{});
    };
-   if(tile==16)run(true_type{});else run(false_type{});
+   if(tile>=16)run(true_type{});else run(false_type{});
   }
  }
  auto check_jobs=[&](const vector<int>& v){
   int count=int(v.size());
   ids.put(v);group_ids<<<1,512>>>(ids.p,perm.p,count);
-  for(int tile:{8,16}){
+  for(int tile:{8,16,32}){
    batch_jobs<<<1,256>>>(ids.p,perm.p,jobs.p,count,tile);
    jobs_check(v,tile,perm,jobs);
   }
  };
- // Tight for either tile size: 511 singletons and one long run.
- for(int count:{160,512,513,520,528,5120}){
+ // Tight for all three tile sizes: 511 singletons and one long run.
+ for(int count:{160,512,513,520,528,544,5120}){
   vector<int> v(count);
   iota(v.begin(),v.begin()+min(512,count),0);
   check_jobs(v);

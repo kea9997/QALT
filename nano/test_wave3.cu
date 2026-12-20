@@ -137,7 +137,7 @@ void fused_mix(Card &c){
 
 void dense(Card &c){
  int cases=0;float worst=0;
- c.plan=927;
+ c.plan=927|Card::LargeTile;
  for(int k:{768,3072,4096}){
   int pitch=k/256*272;
   Buffer<float> x(512*k);

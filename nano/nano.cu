@@ -508,6 +508,8 @@ constexpr int job_cap(int slots,int tile){
 }
 static_assert(job_cap(5120,16)==800 && job_cap(5120,8)==1088);
 struct Card{
+ // Wide tiles reuse each IQ3 decode across up to four eight-token panels.
+ static constexpr int LargeTile=1024,MaxAct=12288;
  uint4* halfx; Jobs* jobs; int plan=0;
  cublasHandle_t blas;
  B *blas_ws;
@@ -528,7 +530,7 @@ struct Card{
   blas_ws=mem<B>(4<<20);
   CK_BLAS(cublasSetWorkspace(blas,blas_ws,4<<20));
   CK_BLAS(cublasSetMathMode(blas,CUBLAS_PEDANTIC_MATH));
-  halfx=mem<uint4>(CAP*40960/8);jobs=mem<Jobs>(CAP*10+1);
+  halfx=mem<uint4>(CAP*MaxAct/8);jobs=mem<Jobs>(CAP*10+1);
   scratch=mem<float>(CAP*137216);streams=mem<float>(CAP*D*3);hid=mem<float>(CAP*D);emb=mem<float>(CAP*D);
   logits=mem<float>(8*V);
   pred=mem<Predictions>(1);vals=pred->vals;chosen=pred->ids;
@@ -538,9 +540,11 @@ struct Card{
  }
  F p(int i){static constexpr int off[]={0,3072,6144,9216,18432,27648,39936,80896,90112,93184,96256,99328,111616,114688,114688,114688,114688,117760,120832,126976,130048,133120};return scratch+size_t(off[i])*CAP;}
  void convert_act16(F x,int batch,int k){
+  if(k>MaxAct)throw runtime_error("act16 width");
   act16<<<batch*k/2048,256,0,s>>>(x,halfx);
  }
  void convert_bf16(F x,int batch,int k){
+  if(k>MaxAct)throw runtime_error("BF16 width");
   act_bf16<<<batch*k/1024,256,0,s>>>(x,reinterpret_cast<bp>(halfx));
  }
  bool use_dense8(W w,int batch)const{
@@ -552,7 +556,7 @@ struct Card{
   y+=offset*w.m;
   if(w.m<128||w.m%32){
    dense8<NT,8><<<grid,dim3(32,8),0,s>>>(w.p,x,y,w.k,w.m,relu);
-  }else if(NT==4&&w.m%64==0&&(rows>=256||(w.m/64)*grid.y>=64)){
+  }else if(w.m%64==0&&(NT==8||(NT==4&&(rows>=256||(w.m/64)*grid.y>=64)))){
    grid.x=w.m/64;
    dense8_tiled<NT,8><<<grid,dim3(32,8),0,s>>>(w.p,x,y,w.k,w.m,relu);
   }else{
@@ -584,7 +588,8 @@ struct Card{
    int lead=batch/64*64;
    // Use all 16-row tiles when even 32-channel CTAs would leave most SMs idle.
    if(w.m>=128&&w.m%32==0&&batch<256&&(w.m/32)*(lead/64)<48)lead=0;
-   if(lead)dense_tile<4>(w,lead,0,y,relu);
+   if(lead>=256&&lead%128==0&&w.m>=1536&&w.m%64==0&&(plan&LargeTile))dense_tile<8>(w,lead,0,y,relu);
+   else if(lead)dense_tile<4>(w,lead,0,y,relu);
    if(batch>lead)dense_tile<1>(w,batch-lead,lead,y,relu);
    return;
   }
@@ -761,8 +766,13 @@ struct Card{
   auto launch=[&](auto precision,auto tile){
    constexpr int T=decltype(precision)::value;
    constexpr bool wide=decltype(tile)::value;
-   int cap=job_cap(n*10,wide?16:8);
+   int cap=job_cap(n*10,wide?((plan&LargeTile)?32:16):8);
    int pitch=w.k/256*(T==18?98:110);
+   if constexpr(wide)if(plan&LargeTile){
+    iqmma<T,wide,OutHalf,4><<<dim3(w.m/64,cap),dim3(32,4),0,s>>>(
+      w.p,x,y,w.k,w.m,pitch,perm,jobs,OutHalf?1:10,OutHalf);
+    return;
+   }
    iqmma<T,wide,OutHalf><<<dim3(w.m/64,cap),dim3(32,4),0,s>>>(
        w.p,x,y,w.k,w.m,pitch,perm,jobs,OutHalf?1:10,OutHalf);
   };
@@ -781,8 +791,10 @@ struct Card{
   W up=l("ffn_up_exps"),down=l("ffn_down_exps");
   auto iq=[](W w){return (w.t==18||w.t==21)&&w.k%256==0&&w.m%64==0;};
   bool tensor=n>=16&&(plan&4)&&iq(up)&&iq(down);
-  if(tensor||(n>=16&&(plan&2)))
-   batch_jobs<<<1,256,0,s>>>(ids,perm,jobs,n*10,tensor&&(plan&8)?16:8);
+  if(tensor||(n>=16&&(plan&2))){
+   int tile=tensor&&(plan&8)?((plan&LargeTile)?32:16):8;
+   batch_jobs<<<1,256,0,s>>>(ids,perm,jobs,n*10,tile);
+  }
 #ifdef NANO_PROFILE
   if(prof::telemetry_mode){
    if(tensor||(n>=16&&(plan&2)))prof::sample_jobs(jobs,n*10,up.t,down.t,s);
@@ -982,6 +994,7 @@ struct Engine{
   if(total<=0||total>=C||width<8||width>MAXP||width%tile||total%tile||
      next<0||next>total||next%tile||(!mtp&&draft_on))throw runtime_error("prefill range");
   int mode=fast&&width>=16?927:0;
+  if(mode&&width==512&&total-next>=1536)mode|=Card::LargeTile;
   int maxwidth=width;
   for(int offset=next,j=0;offset<total;offset+=width,j++){
    width=min(maxwidth,total-offset);

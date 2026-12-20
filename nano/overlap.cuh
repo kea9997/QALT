@@ -10,7 +10,9 @@
  cudaEvent_t sync_ev[2][2];
  int sync_part[2]={};
  static constexpr size_t relay_bytes=96*6*D*sizeof(float);
- int mirror_window=16384;
+ // A 32K input still needs room for the answer on its KV owner.
+ static constexpr int base_window=36864,max_window=40960;
+ int mirror_window=base_window;
  bool localKV=false;
  // Keep one KV owner throughout requests that may exceed the replica.
  // Unknown limits (direct C callers) keep attention on the original card.
@@ -39,7 +41,7 @@
    const size_t guard=448ull<<20;
    budget[g]=free_bytes>guard?free_bytes-guard:0;
   }
-  // Preserve the 16K selection before spending any memory on a longer KV.
+  // Preserve the base selection before spending any memory on a longer KV.
   size_t extra[2]={};
   bool all_fit=true;
   // Recurrent MoE, then attention MoE, then intervening dense layers.
@@ -47,16 +49,16 @@
    bool routed=blocks[i].w.count("hc_moe_read.weight");
    if((routed?(blocks[i].st?0:1):2)!=stage)continue;
    int g=1-i/20;
-   size_t need=blocks[i].st?2*STATE*sizeof(float):16384*640*sizeof(half);
+   size_t need=blocks[i].st?2*STATE*sizeof(float):base_window*640*sizeof(half);
    for(auto &kv:sizes[i])if(dense_param(kv.first))need+=kv.second;
    if(need<=budget[g]){
     selected[i]=true;budget[g]-=need;
-    if(!blocks[i].st)extra[g]+=16384*640*sizeof(half);
+    if(!blocks[i].st)extra[g]+=(max_window-base_window)*640*sizeof(half);
     if(routed)parallel_ok=true;
    }else all_fit=false;
   }
   if(!parallel_ok){CK(cudaSetDevice(1));return;}
-  if(all_fit&&extra[0]<=budget[0]&&extra[1]<=budget[1])mirror_window=32768;
+  if(all_fit&&extra[0]<=budget[0]&&extra[1]<=budget[1])mirror_window=max_window;
   allocate_relays();
   for(int i=0;i<40;i++)if(eligible(i)){
    auto &d=twin[i];int g=1-i/20;

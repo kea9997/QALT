@@ -58,7 +58,7 @@ template<bool OutHalf> __device__ __forceinline__ IQOutput<OutHalf> iq_result(fl
  if constexpr(OutHalf)return __float2half_rn(z);
  else return z;
 }
-template<int T,bool Wide,bool OutHalf=false>
+template<int T,bool Wide,bool OutHalf=false,int panels=(Wide?2:1)>
 __global__ void iqmma(const B* __restrict__ w,const uint4* __restrict__ x,IQOutput<OutHalf>* y,int k,int m,int pitch,int *perm,Jobs* jobs,int cols,bool relu){
  int g=blockIdx.y;
  if(g>=jobs[0].len)return;
@@ -70,10 +70,11 @@ __global__ void iqmma(const B* __restrict__ w,const uint4* __restrict__ x,IQOutp
   int ix=job.first+min(col,job.len-1);
   return x+(cols==1?perm[ix]/10:ix)*(k/8)+l;
  };
- const uint4 *x2=nullptr;
- if constexpr(Wide)if(job.len>8)x2=input(h+8);
+ const uint4* extra[panels];
+ #pragma unroll
+ for(int p=1;p<panels;p++)if(job.len>8*p)extra[p]=input(h+8*p);
  x=input(h);
- constexpr int panels=Wide?2:1;
+
  float d[panels][4]={};
  for(int j=0;j<k/256;j++,w+=T==18?98:110,x+=32){
   float sa=tc::f16(tc::u16(w)),sb=tc::f16(tc::u16(w+8*pitch));
@@ -97,10 +98,11 @@ __global__ void iqmma(const B* __restrict__ w,const uint4* __restrict__ x,IQOutp
    uint4 v=x[t*4];
    m16(d[0],{a.x,a.y},{b.x,b.y},v.x,v.y);
    m16(d[0],{a.z,a.w},{b.z,b.w},v.z,v.w);
-   if constexpr(Wide)if(job.len>8){
-    uint4 q=x2[32*j+4*t];
-    m16(d[1],{a.x,a.y},{b.x,b.y},q.x,q.y);
-    m16(d[1],{a.z,a.w},{b.z,b.w},q.z,q.w);
+   #pragma unroll
+   for(int p=1;p<panels;p++)if(job.len>8*p){
+    uint4 q=extra[p][32*j+4*t];
+    m16(d[p],{a.x,a.y},{b.x,b.y},q.x,q.y);
+    m16(d[p],{a.z,a.w},{b.z,b.w},q.z,q.w);
    }
   }
  }
