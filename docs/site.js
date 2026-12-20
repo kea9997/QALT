@@ -4,9 +4,9 @@ const repo = "https://github.com/kea9997/QALT";
 const docs = repo + "/blob/main/";
 const starts = {
   nano: {
-    shell:"BASH", commands:"bash nano/start.sh --no-mtp",
-    note:["Linux · CUDA 13.2 · Python 3.11+. For plain decoding, put the 40.6 GB target in models/ before launching. To reproduce MTP speeds, use the pinned downloads and preparation command in the guide.",
-          "리눅스 · CUDA 13.2 · Python 3.11 이상. 마지막 명령 실행 전에 대상 모델(40.6GB)을 models/에 넣으세요. MTP를 켜려면 아래 안내의 두 파일과 변환 명령을 사용하세요."],
+    shell:"BASH", commands:"mkdir -p models\n# Download both GGUF files into models/ first.\npython3 nano/prepare_mtp.py && bash nano/start.sh",
+    note:["Linux · CUDA 13.2 · Python 3.11+. Before running the last line, save both GGUF files from the guide in QALT/models/. For a target-only setup, use bash nano/start.sh --no-mtp instead.",
+          "리눅스 · CUDA 13.2 · Python 3.11 이상. 마지막 줄을 실행하기 전에 설치 안내에 있는 GGUF 두 개를 QALT/models/에 저장하세요. 본 모델만 있다면 마지막 줄 대신 bash nano/start.sh --no-mtp를 실행하세요."],
     url:["nano/README.md#reproduce-the-benchmark-model","nano/README.md#reproduce-the-benchmark-model"]
   },
   windows: {

@@ -2,15 +2,15 @@
 
 # QALT
 
-[![QALT · DeepSeek, Qwen, Mistral Nano](docs/assets/banner.svg)](https://kea9997.github.io/QALT/)
+[![QALT · Beyond VRAM. Beyond Limits. · Mistral Nano 95B](docs/assets/banner.svg)](https://kea9997.github.io/QALT/)
 
 [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
 
 [Website](https://kea9997.github.io/QALT/) · [Engine comparison](docs/NANO_COMPARE.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.4.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
 
-**How fast can two RTX 3090s run a 95B model with 16K tokens of code?**
+**Mistral Nano 95B on two RTX 3090s**
 
-QALT is an open-source inference engine for NVIDIA GPUs. On Linux, Mistral Nano 95B decoded **144.68 tokens/s** after reading 16,384 input tokens. On Windows, QALT ran a **223 GB DeepSeek model** on a 24 GB laptop GPU using RAM and NVMe offload.
+QALT is an open-source CUDA inference engine for running local models on NVIDIA GPUs. On two 24 GB RTX 3090s, its native backend ran **Mistral Nano 95B** with a **128K context window**. Given 16,384 tokens of CUDA source, Nano with MTP read **3,266.96 tokens/s** and generated **144.68 tokens/s**.
 
 | Same 16K code prompt | Prefill (tok/s) | Decode (tok/s) |
 |---|---:|---:|
@@ -24,8 +24,8 @@ Nano IQ3_XXS · 2 × RTX 3090 24 GB · 128K context · identical prompt IDs · 1
 
 | What do you want to run? | Tested setup | Start here |
 |---|---|---|
-| **DeepSeek V4.1 Flash or Qwen3.8 Flash-Next** with a local chat UI and agent APIs | Windows · RTX 5090 Laptop 24 GB · 64 GB RAM · 2 NVMe drives | [Windows setup](#quick-start) |
 | **Mistral Nano 95B** with a 128K context window and MTP | Linux · 2 × RTX 3090 24 GB | [Nano setup](nano/README.md#build-and-run) |
+| **DeepSeek V4.1 Flash or Qwen3.8 Flash-Next** with a local chat UI and agent APIs | Windows · RTX 5090 Laptop 24 GB · 64 GB RAM · 2 NVMe drives | [Windows setup](#quick-start) |
 | **DeepSeek V4.1 Flash 1214** on two GPUs | Linux · 2 × RTX 3090 24 GB · 128 GB RAM | [DeepSeek setup](docs/LINUX_MULTIGPU.md#install-or-update) |
 
 **New to Nano?** Follow the [exact GGUF downloads and MTP preparation steps](nano/README.md#reproduce-the-benchmark-model). To try plain decoding, download just the target and run `bash nano/start.sh --no-mtp`.
@@ -34,14 +34,14 @@ Tried another setup? [Share a reproducible result](https://github.com/kea9997/QA
 
 ## Why QALT
 
-- **Run models larger than VRAM.** QALT keeps frequently used experts in GPU and system memory. It reads the rest from NVMe while the GPU computes. In the [Qwen benchmark](#same-engine-two-more-model-families), all experts fit in memory, so inference needed **zero SSD reads for expert weights**.
-- **Speed up decoding at 128K.** On the code lookup task, Nano generated tokens **36.6% faster** with Wave 4 than with Wave 3. Across 14 [comparison cases](nano/README.md#controlled-ab-results), Wave 3 and Wave 4 produced the same 1,853 tokens with greedy decoding.
-- **Share the GPU with other apps.** The Windows tray frees VRAM when the model goes idle and reloads it on the next API request. On Linux, Nano’s [Python API](nano/README.md#build-and-run) can move some expert weights into RAM between requests and restore them later.
+- **Read long code prompts.** QALT batches MoE experts for prefill and uses multi-token prediction (MTP) for decoding. On the same [16K input](docs/NANO_COMPARE.md), enabling MTP raised decode throughput by 15.5% and reduced prefill throughput by 4.0%.
 - **Use your existing agent client.** The Windows server streams responses and supports parallel tool calls through OpenAI and Anthropic APIs. The Linux Nano server supports [OpenAI-compatible streaming and function calls](nano/README.md#streaming-and-tools), tested with Hermes.
+- **Share the GPU with other apps.** The Windows tray frees VRAM when the model goes idle and reloads it on the next API request. On Linux, Nano’s [Python API](nano/README.md#build-and-run) can move some expert weights into RAM between requests and restore them later.
+- **Run models larger than VRAM.** QALT keeps frequently used experts in GPU and system memory. It reads the rest from NVMe while the GPU computes. In the [Qwen benchmark](#same-engine-two-more-model-families), all experts fit in memory, so inference needed **zero SSD reads for expert weights**.
 
 ### Nano v1.4.0 in action
 
-[Prepare the model and MTP files](nano/README.md#one-command-launcher), then run `bash nano/start.sh`. The launcher detects the GPUs, prepares a Python environment, builds the CUDA library and starts the local server.
+[Prepare the model and MTP files](nano/README.md#reproduce-the-benchmark-model), then run `bash nano/start.sh`. The launcher detects the GPUs, prepares a Python environment, builds the CUDA library and starts the local server.
 
 ![Real Nano response replay showing a Python function and two checks](docs/assets/nano.gif)
 
@@ -73,11 +73,32 @@ flowchart LR
 
 ## Benchmarks
 
-**Windows test system** · **ROG Zephyrus G16** · RTX 5090 Laptop 24 GB (`sm_120`) · Intel Core Ultra 9 285H · 64 GB DDR5 · Dual NVMe · 64K context
+### Mistral Nano · Linux dual RTX 3090
+
+The following task suite uses different prompts and output lengths from the [fixed 128-token comparison](docs/NANO_COMPARE.md) above. For repeats on your own hardware, start with that comparison.
+
+**NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS** · [`nano/` native CUDA backend](nano/README.md) · Wave 4 · `sm_86` · 128K context + MTP
+
+| Case | Prefill PP (tok/s) | Decode TG (tok/s) |
+|---|---:|---:|
+| `short_48` | 712.3 | 124.0 |
+| `ctx_512` | 2,121.9 | 139.2 |
+| `code_16k` | 3,244.6 | 127.5 |
+| `needle_32k` | 3,669.6 | 122.3 |
+| `needle_128k` | 3,299.5 | 132.1 |
+| `code_128k` | 2,798.7 | 150.1 |
+
+The `code_128k` task asks Nano to find a constant in CUDA source. Reading 130,944 input tokens took 46.8 seconds. The model generated 34 tokens. Decode speed measures only the interval after the first output token.
+
+In a separate live server test, Nano retrieved `L42-703` from a 130,944-token prompt at 3,311.4 tok/s prefill and 136.5 tok/s decode. It passed 8/8 Python coding tasks.
+
+### Windows benchmarks
+
+**ROG Zephyrus G16** · RTX 5090 Laptop 24 GB (`sm_120`) · Intel Core Ultra 9 285H · 64 GB DDR5 · Dual NVMe · 64K context
 
 Decode excludes the first token. TTFT measures time to first token. Each row reports selected runs. Prompt content, routing policy and cache state matter.
 
-### DeepSeek-V4.1-Flash-1214
+#### DeepSeek-V4.1-Flash-1214
 
 `IQ2_XXS-Engram-Q3_K` · full prefill · 65,536-token context
 
@@ -114,7 +135,7 @@ These results used earlier configurations. Perplexity and greedy parity apply to
 
 We withdrew the earlier math headline and its pooled result after finding a repeated, incorrect response. [Measurement correction](docs/BENCHMARKS.md#historical-correction)
 
-### Same engine, two more model families
+#### Same engine, two more model families
 
 | Workload | Qwen3.8-Flash-Next | Generic GGUF · DeepSeek-V4.1-Distill-Qwen-9B |
 |---|---:|---:|
@@ -131,23 +152,6 @@ We withdrew the earlier math headline and its pooled result after finding a repe
 | Memory | 100% of experts in VRAM + RAM · 0 B SSD expert reads | 7,210 MiB VRAM · 64K INT8 KV |
 
 The GB labels above use binary units (GiB) for model sizes. Qwen ran with `fast`, `vram-only`, native MTP and lookup. SSD reads here count expert fetches during inference. [Earlier measurements](docs/BENCHMARKS.md) cover other configurations.
-
-### Mistral Nano · Linux dual RTX 3090
-
-**NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS** · [`nano/` native CUDA backend](nano/README.md) · Wave 4 · `sm_86` · 128K context + MTP
-
-| Case | Prefill PP (tok/s) | Decode TG (tok/s) |
-|---|---:|---:|
-| `short_48` | 712.3 | 124.0 |
-| `ctx_512` | 2,121.9 | 139.2 |
-| `code_16k` | 3,244.6 | 127.5 |
-| `needle_32k` | 3,669.6 | 122.3 |
-| `needle_128k` | 3,299.5 | 132.1 |
-| `code_128k` | 2,798.7 | 150.1 |
-
-The `code_128k` task asks Nano to find a constant in CUDA source. Reading 130,944 input tokens took 46.8 seconds. The model generated 34 tokens. Decode speed measures only the interval after the first output token.
-
-In a separate live server test, Nano retrieved `L42-703` from a 130,944-token prompt at 3,311.4 tok/s prefill and 136.5 tok/s decode. It passed 8/8 Python coding tasks.
 
 ## What runs on your hardware?
 

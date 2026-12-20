@@ -32,9 +32,8 @@ main {background:radial-gradient(ellipse 550px 360px at 73% 244px,#9e105422,tran
 .version span {font:600 13px var(--mono); padding:5px 9px; color:var(--cyan); background:#0f2838; border-radius:4px}
 .version b {font-weight:500}
 h1,h2,p,figure {margin:0}
-h1 {font-size:clamp(46px,5.35vw,76px); letter-spacing:-.052em; line-height:1.07; margin:24px 0}
+h1 {font-size:clamp(46px,5.15vw,72px); letter-spacing:-.052em; line-height:1.07; margin:24px 0}
 h1 em {display:inline-block; font-style:normal; color:var(--pink); transform:skew(-6deg); text-shadow:0 0 32px #ff2a8533}
-:lang(ko) h1 {line-height:1.2}
 .hero p,.block>p,.show p,.join p {color:var(--muted); font-size:18px; line-height:1.7}
 .hero p {max-width:505px}
 .actions {gap:26px; margin-top:30px; font-weight:600}
@@ -45,10 +44,11 @@ figure img,.show img {display:block; width:100%; height:auto}
 figcaption {display:inline-flex; align-items:center; gap:10px; color:var(--muted); letter-spacing:.07em; font-size:13px}
 figcaption i,.eyebrow::before {content:""; display:inline-block; width:18px; height:10px; background:repeating-linear-gradient(90deg,var(--pink) 0 4px,transparent 4px 7px); transform:skew(-24deg)}
 .band {background:var(--panel); border-block:1px solid var(--line)}
-.stats {display:grid; grid-template-columns:repeat(3,1fr); padding:32px 0}
+.stats {display:grid; grid-template-columns:.9fr 1.1fr 1fr; padding:30px 0 20px}
+.conditions {padding:0 0 23px; color:var(--muted); font:13px/1.6 var(--mono); overflow-wrap:anywhere}
 .stats div {display:grid; gap:6px}
-.stats div+div {padding-left:13%; border-left:1px solid var(--line)}
-.stats strong {font:700 clamp(30px,3.25vw,44px)/1.15 var(--mono); letter-spacing:-.055em}
+.stats div+div {padding-left:10%; border-left:1px solid var(--line)}
+.stats strong {font:700 clamp(30px,3.15vw,42px)/1.15 var(--mono); letter-spacing:-.055em}
 .stats div:nth-child(2) strong {color:var(--cyan)}
 .stats div:last-child strong {color:var(--hot)}
 .stats small {font-size:.52em; letter-spacing:0}
@@ -72,7 +72,7 @@ h2 {font-size:clamp(32px,4vw,54px); line-height:1.2; letter-spacing:-.04em; marg
 .bar,.controls,.join {justify-content:space-between}
 .bar,#guide,.more,.joinlinks a:not(.cta) {color:var(--cyan)}
 .bar button {padding:6px 14px}
-pre {font:15px/1.75 var(--mono); overflow-wrap:anywhere; white-space:pre-wrap; margin:20px 0}
+pre {font:15px/1.75 var(--mono); overflow-wrap:anywhere; white-space:pre-wrap; word-break:normal; margin:20px 0}
 code {font:inherit}
 #note,#results .fine,#sample {font-size:15px; color:var(--muted); margin-bottom:16px}
 .more,#guide {display:inline-block; font-weight:600}
@@ -109,7 +109,7 @@ footer .brand {color:var(--ink)}
   .links {display:none}
   .hero,.install,.show {grid-template-columns:1fr}
   .hero p {max-width:640px}
-  h1 {font-size:clamp(40px,9vw,74px)}
+  h1 {font-size:clamp(36px,10.7vw,72px)}
   figure {width:min(480px,100%); margin:26px auto 0}
   .stats div+div {padding-left:7%}
   .stats strong {font-size:clamp(20px,3.4vw,32px)}
@@ -129,9 +129,10 @@ footer .brand {color:var(--ink)}
   .actions,.joinlinks {gap:16px; font-size:14px}
   .cta {padding:13px 15px}
   .stats {grid-template-columns:1fr; padding:9px 0}
-  .stats div,.stats div+div {grid-template-columns:1fr 1.4fr; align-items:center; border:0; padding:14px 0}
+  .stats div,.stats div+div {grid-template-columns:1.1fr 1fr; align-items:center; border:0; padding:14px 0}
   .stats div+div {border-top:1px solid var(--line)}
-  .stats strong {font-size:22px}
+  .stats strong {font-size:clamp(17px,5.3vw,23px)}
+  .conditions {font-size:12px; padding-bottom:16px}
   .stats span {text-align:right}
   .terminal,.choices button,#bars,.show details {padding:16px}
   .switch button,select {padding:8px 10px; font-size:14px}

@@ -3,24 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QALT · Local inference on NVIDIA GPUs</title>
-<meta name="description" content="Run DeepSeek, Qwen and Mistral Nano locally. Choose a Windows laptop or a dual RTX 3090 workstation and explore the benchmarks.">
+<title>QALT · Beyond VRAM. Beyond Limits.</title>
+<meta name="description" content="QALT is an open-source CUDA engine for local inference. Explore Mistral Nano 95B on two RTX 3090s, reproduce the 16K benchmark and connect a coding agent.">
 <link rel="canonical" href="https://kea9997.github.io/QALT/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://kea9997.github.io/QALT/">
-<meta property="og:title" content="QALT · A 95B model on two RTX 3090s">
-<meta property="og:description" content="144.68 tok/s decoding after 16K input tokens. Compare prefill and decode, download the raw data and try Nano 128K locally.">
-<meta property="og:image" content="https://kea9997.github.io/QALT/assets/share.png?v=magenta1">
+<meta property="og:title" content="QALT · Mistral Nano 95B on two RTX 3090s">
+<meta property="og:description" content="Beyond VRAM. Beyond Limits. QALT with MTP reached 144.68 tok/s decode on a 16K code prompt. See the raw runs, 128K setup and a Python demo.">
+<meta property="og:image" content="https://kea9997.github.io/QALT/assets/share.png?v=nano95">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="QALT on two RTX 3090s. Mistral Nano IQ3_XXS with MTP, 144.68 tok/s median decode at 16K input.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:image" content="https://kea9997.github.io/QALT/assets/share.png?v=magenta1">
+<meta name="twitter:image" content="https://kea9997.github.io/QALT/assets/share.png?v=nano95">
 <meta name="theme-color" content="#07050c">
 <link rel="icon" href="assets/qalt.svg?v=magenta1" type="image/svg+xml">
-<link rel="stylesheet" href="site.css?v=magenta1">
+<link rel="stylesheet" href="site.css?v=nano95">
 <script src="results.js" defer></script>
-<script src="site.js?v=14468" defer></script>
+<script src="site.js?v=nano95" defer></script>
 </head>
 <body>
 <header><nav class="wrap" aria-label="Main">
@@ -38,8 +38,8 @@
 <section class="wrap hero">
 <div>
 <a class="version" href="https://github.com/kea9997/QALT/releases/tag/v1.4.0"><span>v1.4.0</span> <b data-ko="Nano 스트리밍과 도구 호출 ↗">Nano streaming &amp; tools ↗</b></a>
-<h1><span data-ko="내 GPU로">Bigger models.</span><br><em data-ko="더 큰 모델을.">On your GPUs.</em></h1>
-<p data-ko="QALT는 NVIDIA GPU용 로컬 추론 엔진입니다. VRAM 24GB 노트북에서 223GB DeepSeek를 실행하거나 RTX 3090 두 장으로 Nano의 128K 문맥을 활용하세요.">Run a 223 GB DeepSeek model on a 24 GB laptop GPU with RAM and NVMe offload. Or give Mistral Nano a 128K context window on two RTX 3090s.</p>
+<h1 lang="en"><span>Beyond VRAM.</span><br><em>Beyond Limits.</em></h1>
+<p data-ko="QALT는 NVIDIA GPU용 오픈소스 로컬 추론 엔진입니다. RTX 3090 두 장에서 미스트랄 나노 95B로 긴 코드를 읽고, 사용하던 에이전트에 연결해 도구를 호출하세요.">QALT is an open-source inference engine for NVIDIA GPUs. Run Mistral Nano 95B on two RTX 3090s, read long code files and call tools from your coding agent.</p>
 <div class="actions"><a class="cta" href="#setup" data-ko="설치 시작하기 →">Get started →</a><a href="#results" data-ko="성능 비교 ↓">Compare speeds ↓</a></div>
 </div>
 <figure aria-hidden="true">
@@ -48,32 +48,36 @@
 </figure>
 </section>
 <div class="band"><div class="wrap stats">
-<div><strong>24 GB</strong><span data-ko="DeepSeek 실측 노트북 VRAM">Laptop VRAM · DeepSeek</span></div>
-<div><strong>128K</strong><span data-ko="Nano 입력과 출력의 합">Nano context · input + output</span></div>
-<div><strong>144.68 <small>tok/s</small></strong><span data-ko="Nano 생성 · 16K 입력 3회 중앙값">Nano decode · 16K input, median of 3</span></div>
-</div></div>
+<div><strong>128K</strong><span data-ko="Nano 최대 문맥 · 입력과 출력의 합">Nano context limit · input + output</span></div>
+<div><strong>3,266.96 <small>tok/s</small></strong><span data-ko="Nano 프리필 · 16K 코드 입력">Nano prefill · 16K code prompt</span></div>
+<div><strong>144.68 <small>tok/s</small></strong><span data-ko="Nano 생성 · 16K 코드 입력">Nano decode · 16K code prompt</span></div>
+</div>
+<p class="conditions wrap" data-ko="Mistral Nano 95B · IQ3_XXS + MTP · RTX 3090 24GB 두 장 · 16,384토큰 입력 · 128토큰 강제 생성 · 3회 중앙값">Mistral Nano 95B · IQ3_XXS + MTP · 2 × RTX 3090 24 GB · 16,384 input tokens · 128 forced output tokens · median of 3 runs</p>
+</div>
 <section class="wrap block" id="setup">
 <div class="eyebrow" data-ko="01 / 설치">01 / INSTALL</div>
 <h2 data-ko="어떤 환경에서 실행할까요?">Choose your setup.</h2>
 <div class="install">
 <div class="choices" id="pick">
-<button data-target="nano" aria-pressed="true"><span>Linux · 2 × RTX 3090</span>Mistral Nano 95B</button>
-<button data-target="windows" aria-pressed="false"><span>Windows · NVIDIA RTX</span>DeepSeek &amp; Qwen</button>
+<button data-target="nano" aria-pressed="true"><span>Linux · 2 × RTX 3090</span>Mistral Nano 95B + MTP</button>
+<button data-target="windows" aria-pressed="false"><span>Windows · NVIDIA RTX</span>Qwen &amp; DeepSeek</button>
 <button data-target="deepseek" aria-pressed="false"><span>Linux · 2 × RTX 3090</span>DeepSeek V4.1 Flash</button>
 </div>
 <div class="terminal" aria-live="polite">
 <div class="bar"><span id="shell">BASH</span><button id="copy" type="button" data-ko="복사">Copy</button></div>
 <pre><code id="commands">git clone https://github.com/kea9997/QALT.git
 cd QALT
-bash nano/start.sh --no-mtp</code></pre>
-<p id="note">Linux x86-64 · CUDA 13.2 · Python 3.11+. Place the target IQ3_XXS GGUF in models/ before launch. The guide includes download links for MTP.</p>
+mkdir -p models
+# Download both GGUF files into models/ first.
+python3 nano/prepare_mtp.py &amp;&amp; bash nano/start.sh</code></pre>
+<p id="note">Linux · CUDA 13.2 · Python 3.11+. Before running the last line, save both GGUF files from the guide in QALT/models/. For a target-only setup, use bash nano/start.sh --no-mtp instead.</p>
 <a id="guide" href="https://github.com/kea9997/QALT/blob/main/nano/README.md#reproduce-the-benchmark-model" data-ko="준비물과 설치 안내 ↗">Requirements &amp; full guide ↗</a>
 </div>
 </div>
 </section>
 <section id="results" class="wrap block">
 <div class="eyebrow" data-ko="02 / 실측 결과">02 / BENCHMARKS</div>
-<h2 data-ko="같은 모델과 두 GPU로 비교했습니다.">One model. Same two GPUs.</h2>
+<h2 data-ko="미스트랄 나노에서 MTP의 효과는?">How much does MTP help Nano?</h2>
 <p data-ko="Nano 95B IQ3_XXS · RTX 3090 24GB 두 장 · 입력 토큰 동일 · 128토큰 강제 생성 · 문맥 128K">Nano 95B IQ3_XXS · 2 × RTX 3090 24 GB · identical input tokens · 128 forced output tokens · 128K context</p>
 <div class="controls">
 <div class="switch" id="metric"><button data-m="1" aria-pressed="true" data-ko="생성">Decode</button><button data-m="0" aria-pressed="false" data-ko="프리필">Prefill</button></div>
@@ -91,7 +95,8 @@ bash nano/start.sh --no-mtp</code></pre>
 <div>
 <div class="eyebrow" data-ko="03 / 실제 응답">03 / STREAMING DEMO</div>
 <h2 data-ko="로컬에서 코드 작성하기">Watch Nano write Python.</h2>
-<p data-ko="목록에서 처음으로 중복되는 값을 찾는 함수를 요청했습니다. 실제 응답을 0.25배속으로 재생했으며 생성된 테스트 두 개를 모두 통과했습니다.">We asked for the first repeated item in a list. This replay shows the actual response at quarter speed. Both generated tests passed.</p>
+<p data-ko="미스트랄 나노에 목록에서 처음으로 중복되는 값을 찾는 함수를 요청했습니다. 실제 응답을 0.25배속으로 재생했습니다. 생성된 코드가 두 가지 검사를 모두 통과했습니다.">We asked Mistral Nano to find the first repeated value in a list. This replay shows its response at quarter speed. Both generated assertions passed.</p>
+<p data-ko="Nano 서버는 OpenAI 호환 스트리밍과 도구 호출을 지원합니다. Hermes 연결 방법과 요청 예시를 확인하세요.">The Nano server supports OpenAI-compatible streaming and tool calls. See how to connect Hermes and send a request.</p>
 <a class="more" href="https://github.com/kea9997/QALT/blob/main/nano/README.md#streaming-and-tools" data-ko="Hermes와 도구 연결하기 ↗">Connect Hermes and tools ↗</a>
 </div>
 <details><summary data-ko="응답 재생하기">Play the recorded stream</summary>
@@ -100,7 +105,7 @@ bash nano/start.sh --no-mtp</code></pre>
 </section>
 <div class="band"><section class="wrap join">
 <div><h2 data-ko="같은 입력으로 비교해 보세요.">Try the same prompt.</h2>
-<p data-ko="QALT를 GitHub 스타에 저장해 두고, 다른 장비에서 측정한 결과도 공유해 주세요.">Star QALT on GitHub to find it again, or share a benchmark from your own machine.</p></div>
+<p data-ko="QALT에 관심이 있다면 GitHub에서 스타를 눌러 주세요. 다른 장비에서 측정한 Nano 결과도 환영합니다.">Star QALT on GitHub to find it again, or share a Nano benchmark from your own machine.</p></div>
 <div class="joinlinks">
 <a href="https://github.com/kea9997/QALT" class="cta" data-ko="☆ GitHub에서 보기">☆ Star on GitHub</a>
 <a href="https://github.com/kea9997/QALT/issues/new?template=benchmark.md" data-ko="측정값 공유하기 ↗">Share results ↗</a>
