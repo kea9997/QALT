@@ -114,3 +114,7 @@ CUDA_VISIBLE_DEVICES=0,1 ./build/linux/qalt_cuda_probe
 - The combined run should list two GPUs and report peer-access capability for **both directions**. Missing devices, CUDA errors or failed conversions return a nonzero exit code. Confirm the device count separately. The probe accepts one device.
 - Peer access can be unavailable even when both cards pass. The check does not enable peer access or measure transfer speed. Do not assume that two cards provide one contiguous allocation.
 - If compilation fails, check `nvcc --version`, `cmake --version` and the selected host compiler. If the probe cannot launch a kernel, check the compiled architectures and the driver. Keep a separate build directory for a different toolkit or compiler.
+
+## Mistral Nano on two RTX 3090s
+
+The separate [`nano/` native CUDA backend](../nano/README.md) runs NemoChonk-Nano-95B with 128K context and MTP. It builds directly from the checkout and uses its own server and benchmarks.

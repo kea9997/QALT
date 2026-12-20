@@ -50,6 +50,12 @@
 !/eagle/build.cmd
 !/eagle/README.md
 !/eagle/requirements.txt
+!/nano/
+!/nano/README.md
+!/nano/build.sh
+!/nano/*.cu
+!/nano/*.cuh
+!/nano/*.py
 !/linux3090/
 !/linux3090/README.md
 !/linux3090/base.sha256
@@ -89,6 +95,7 @@ __pycache__/
 *.pdb
 *.obj
 *.dll
+*.so
 *.exe
 *.lib
 *.exp

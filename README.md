@@ -13,7 +13,7 @@ Run a **223 GB MoE model on one 24 GB laptop GPU**. QALT keeps frequently used e
 
 **[v1.2.0](https://github.com/kea9997/QALT/releases/tag/v1.2.0) · DeepSeek 1214** — Exact keeps all six routed experts by default. Opt-in Adaptive uses two to six during generation. Across 14 requests with reasoning enabled, average completion time fell from 19.99 to 14.14 seconds. A separate long coding request returned no answer. [Measurements and limitations](docs/BENCHMARKS.md#deepseek-1214-v120)
 
-[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Hardware](#what-runs-on-your-hardware) · [Connect agents](#connect-agents--tools) · [Linux dual RTX 3090](docs/LINUX_MULTIGPU.md)
+[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Hardware](#what-runs-on-your-hardware) · [Connect agents](#connect-agents--tools) · [Linux dual RTX 3090](docs/LINUX_MULTIGPU.md) · [Mistral Nano (dual 3090)](nano/README.md)
 
 ## Why QALT
 
@@ -95,6 +95,21 @@ We withdrew the earlier math headline and its pooled result after finding a repe
 | Memory | 100% of experts in VRAM + RAM · 0 B SSD expert reads | 7,210 MiB VRAM · 64K INT8 KV |
 
 The GB labels above use binary units (GiB) for model sizes. Qwen ran with `fast`, `vram-only`, native MTP and lookup. SSD reads here count expert fetches during inference. [Earlier measurements](docs/BENCHMARKS.md) cover other configurations.
+
+### Mistral Nano · Linux dual RTX 3090
+
+**NemoChonk-Nano-95B-A7B-IQ3_XXS** · [`nano/` native CUDA backend](nano/README.md) · Wave 4 · `sm_86` · 128K context + MTP
+
+| Case | Prefill PP (tok/s) | Decode TG (tok/s) |
+|---|---:|---:|
+| `short_48` | 712.3 | 124.0 |
+| `ctx_512` | 2,121.9 | 139.2 |
+| `code_16k` | 3,244.6 | 127.5 |
+| `needle_32k` | 3,669.6 | 122.3 |
+| `needle_128k` | 3,299.5 | 132.1 |
+| `code_128k` | 2,798.7 | 150.1 |
+
+In a separate live server test, Nano retrieved `L42-703` from a 130,944-token prompt at 3,311.4 tok/s prefill and 136.5 tok/s decode. It passed 8/8 Python coding tasks.
 
 ## What runs on your hardware?
 
