@@ -4,10 +4,10 @@ const repo = "https://github.com/kea9997/QALT";
 const docs = repo + "/blob/main/";
 const starts = {
   nano: {
-    shell:"BASH", commands:"bash nano/start.sh",
-    note:["Linux x86-64 · CUDA 13.2 · Python 3.11+. Before the last command, put the target IQ3_XXS GGUF and mtp.gguf in models/ or set NANO_MODEL_PATH and NANO_MTP_PATH.",
-          "리눅스 x86-64 · CUDA 13.2 · Python 3.11 이상. 마지막 명령 실행 전에 models/에 IQ3_XXS GGUF와 mtp.gguf를 넣거나 NANO_MODEL_PATH와 NANO_MTP_PATH를 지정하세요."],
-    url:["nano/README.md#build-and-run","nano/README.md#build-and-run"]
+    shell:"BASH", commands:"bash nano/start.sh --no-mtp",
+    note:["Linux · CUDA 13.2 · Python 3.11+. For plain decoding, put the 40.6 GB target in models/ before launching. To reproduce MTP speeds, use the pinned downloads and preparation command in the guide.",
+          "리눅스 · CUDA 13.2 · Python 3.11 이상. 마지막 명령 실행 전에 대상 모델(40.6GB)을 models/에 넣으세요. MTP를 켜려면 아래 안내의 두 파일과 변환 명령을 사용하세요."],
+    url:["nano/README.md#reproduce-the-benchmark-model","nano/README.md#reproduce-the-benchmark-model"]
   },
   windows: {
     shell:"DEVELOPER POWERSHELL",commands:".\\setup.ps1 -Build\n.\\qalt.cmd doctor",
@@ -23,7 +23,9 @@ const starts = {
   }
 };
 let ko = Number(new URL(location.href).searchParams.get("lang")==="ko");
-let target = "nano", metric = 1;
+const query = new URL(location.href).searchParams;
+let target = "nano", metric = query.get("metric")==="prefill"?0:1;
+if (Object.hasOwn(window.results,query.get("tokens"))) get("length").value=query.get("tokens");
 const words = document.querySelectorAll("[data-ko]");
 words.forEach(el=>el.dataset.en=el.textContent);
 function tabs(id,attr,selected){
@@ -52,6 +54,14 @@ function chart(){
     row.querySelector("output").textContent=v.toLocaleString("en-US",{maximumFractionDigits:2,minimumFractionDigits:2})+" tok/s";
     return row;
   }));
+  const delta=100*(values[2]/values[1]-1);
+  const rate=Math.abs(delta).toFixed(1)+"%";
+  const label=metric?(ko?"생성":"decode"):(ko?"프리필":"prefill");
+  get("difference").textContent=ko
+    ? "같은 입력에서 QALT의 MTP를 켜면 "+label+" 속도가 "+rate+(delta>=0?" 올랐습니다.":" 낮아졌습니다.")
+    : "With MTP enabled, QALT’s "+label+" rate "+(delta>=0?"rose":"fell")+" by "+rate+" on this prompt.";
+  get("permalink").hidden=true;
+  get("share").textContent=ko?"이 그래프 링크 복사":"Copy chart link";
   get("sample").textContent=n==="130944"?(ko?"엔진별 1회 측정 · 입력 캐시 미사용":"One run per engine · no prompt reuse"):(ko?"엔진별 3회 측정 중앙값 · 입력 캐시 미사용":"Median of three runs per engine · no prompt reuse");
 }
 function render(){
@@ -66,6 +76,20 @@ get("lang").onclick=()=>{
   const url=new URL(location.href);
   if(ko)url.searchParams.set("lang","ko"); else url.searchParams.delete("lang");
   history.replaceState(null,"",url);render();
+};
+get("share").onclick=async()=>{
+  const url=new URL(location.pathname,location.origin);
+  url.searchParams.set("tokens",get("length").value);
+  url.searchParams.set("metric",metric?"decode":"prefill");
+  if(ko) url.searchParams.set("lang","ko");
+  url.hash="results";
+  try {
+    await navigator.clipboard.writeText(url.href);
+    get("share").textContent=ko?"링크 복사됨":"Link copied";
+  } catch {
+    const field=get("permalink");
+    field.value=url.href;field.hidden=false;field.select();
+  }
 };
 get("length").onchange=chart;
 document.querySelectorAll("[data-m]").forEach(el=>el.onclick=()=>{metric=Number(el.dataset.m);chart()});

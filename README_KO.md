@@ -1,17 +1,26 @@
 <p align="center"><a href="README.md">English</a> | <a href="README_KO.md">한국어</a></p>
-<p align="center">
-  <a href="https://github.com/kea9997/QALT/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-ff2d87"></a>
-  <a href="https://github.com/kea9997/QALT"><img alt="CUDA 13 sm_86 | sm_89 | sm_120" src="https://img.shields.io/badge/CUDA_13-sm__86_%7C_sm__89_%7C_sm__120-38f6d2"></a>
-  <a href="https://github.com/kea9997/QALT"><img alt="Windows x64 + Linux dual RTX 3090" src="https://img.shields.io/badge/Platform-Windows_x64_%2B_Linux_dual_3090-7464c0"></a>
-</p>
 
 # QALT
 
 [![QALT · DeepSeek, Qwen, Mistral Nano](docs/assets/banner.svg)](https://kea9997.github.io/QALT/?lang=ko)
 
-**VRAM 24GB 노트북에서 223GB DeepSeek를 실행하고, RTX 3090 두 장으로 Mistral Nano의 128K 문맥을 활용하세요.**
+[![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-233dff)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=115f70)](https://github.com/kea9997/QALT/releases/latest)
 
-QALT는 NVIDIA GPU용 로컬 추론 엔진입니다. 노트북에서는 VRAM과 시스템 RAM, NVMe를 함께 써서 대형 모델을 구동합니다. 듀얼 RTX 3090에서 Nano는 [130,944토큰 분량의 CUDA 코드](nano/README.md#controlled-ab-results)에서 지정한 상수를 찾아 **150.1 tok/s**로 답을 생성했습니다.
+[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [엔진 비교](docs/NANO_COMPARE.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.4.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
+
+**RTX 3090 두 장으로 95B 모델을 돌리면, 긴 코드를 넣어도 얼마나 빠를까요?**
+
+QALT는 NVIDIA GPU용 오픈소스 로컬 추론 엔진입니다. 리눅스에서 Mistral Nano 95B로 코드 16,384토큰을 읽고 **초당 144.68토큰**을 생성했습니다. Windows에서는 VRAM 24GB 노트북에 RAM과 NVMe를 더해 **223GB DeepSeek**를 실행했습니다.
+
+| 동일한 16K 코드 입력 | 프리필 (tok/s) | 생성 (tok/s) |
+|---|---:|---:|
+| 로컬 llama.cpp 빌드 | 1,557.12 | 76.82 |
+| QALT | **3,402.53** | 125.26 |
+| QALT + MTP | 3,266.96 | **144.68** |
+
+Nano IQ3_XXS · RTX 3090 24GB 두 장 · 문맥 128K · 동일한 입력 토큰 · 128토큰 강제 생성 · 3회 중앙값. 로컬 수정판 llama.cpp의 기본 CUDA 경로와 비교한 엔진 내부 처리량입니다. [원본 데이터와 실험 조건](docs/NANO_COMPARE.md) · [입력 길이별 그래프](https://kea9997.github.io/QALT/?lang=ko#results)
+
+### 내 장비에서 시작하기
 
 | 사용 목적 | 실측 환경 | 설치 안내 |
 |---|---|---|
@@ -19,7 +28,9 @@ QALT는 NVIDIA GPU용 로컬 추론 엔진입니다. 노트북에서는 VRAM과 
 | **Mistral Nano 95B**로 128K 문맥에서 긴 코드 다루기 | 리눅스 · RTX 3090 24GB 2장 | [Nano 설치](nano/README.md#build-and-run) |
 | **DeepSeek V4.1 Flash 1214**를 두 GPU에서 실행하기 | 리눅스 · RTX 3090 24GB 2장 · RAM 128GB | [DeepSeek 설치](docs/LINUX_MULTIGPU.md#install-or-update) |
 
-[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [엔진 비교](docs/NANO_COMPARE.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.4.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
+**Nano를 처음 설치한다면** [실측에 쓴 GGUF 두 개와 MTP 변환 방법](nano/README.md#reproduce-the-benchmark-model)을 확인하세요. MTP 없이 시작할 때는 대상 모델만 준비하고 `bash nano/start.sh --no-mtp`를 실행하세요.
+
+다른 사양에서도 결과를 비교할 수 있도록 [측정값을 공유해 주세요](https://github.com/kea9997/QALT/issues/new?template=benchmark.md).
 
 <a id="qalt의-작동-방식"></a>
 
@@ -37,8 +48,6 @@ QALT는 NVIDIA GPU용 로컬 추론 엔진입니다. 노트북에서는 VRAM과 
 ![Nano가 Python 함수와 테스트를 생성한 실제 응답 재생](docs/assets/nano.gif)
 
 실제 응답 스트림을 0.25배속으로 재생했습니다. 생성된 코드의 두 가지 검사를 모두 통과했습니다. [영상 다운로드](https://github.com/kea9997/QALT/releases/download/v1.4.0/QALT-Nano-demo.mp4)
-
-**16K 입력에서 생성 속도**는 QALT + MTP 144.68 tok/s, QALT 125.26 tok/s, 로컬 llama.cpp 76.82 tok/s였습니다. 같은 입력에서 128토큰을 강제 생성한 3회 중앙값입니다. [프리필 및 128K 비교 결과](docs/NANO_COMPARE.md)
 
 <details>
 <summary>Windows 엔진의 메모리 관리, 토큰 생성, 도구 호출 원리</summary>

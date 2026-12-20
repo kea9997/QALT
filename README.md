@@ -1,17 +1,26 @@
 <p align="center"><a href="README.md">English</a> | <a href="README_KO.md">한국어</a></p>
-<p align="center">
-  <a href="https://github.com/kea9997/QALT/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-ff2d87"></a>
-  <a href="https://github.com/kea9997/QALT"><img alt="CUDA 13 sm_86 | sm_89 | sm_120" src="https://img.shields.io/badge/CUDA_13-sm__86_%7C_sm__89_%7C_sm__120-38f6d2"></a>
-  <a href="https://github.com/kea9997/QALT"><img alt="Windows x64 + Linux dual RTX 3090" src="https://img.shields.io/badge/Platform-Windows_x64_%2B_Linux_dual_3090-7464c0"></a>
-</p>
 
 # QALT
 
 [![QALT · DeepSeek, Qwen, Mistral Nano](docs/assets/banner.svg)](https://kea9997.github.io/QALT/)
 
-**Run a 223 GB DeepSeek model on a 24 GB laptop GPU, or give Mistral Nano a 128K context window on two RTX 3090s.**
+[![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-233dff)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=115f70)](https://github.com/kea9997/QALT/releases/latest)
 
-QALT is a local inference engine for NVIDIA GPUs. On a laptop, it combines VRAM, system RAM and NVMe storage to fit large models. On two RTX 3090s, Nano generated **150.1 tok/s** when asked to [find a constant in 130,944 tokens of CUDA source](nano/README.md#controlled-ab-results).
+[Website](https://kea9997.github.io/QALT/) · [Engine comparison](docs/NANO_COMPARE.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.4.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
+
+**How fast can two RTX 3090s run a 95B model with 16K tokens of code?**
+
+QALT is an open-source inference engine for NVIDIA GPUs. On Linux, Mistral Nano 95B decoded **144.68 tokens/s** after reading 16,384 input tokens. On Windows, QALT ran a **223 GB DeepSeek model** on a 24 GB laptop GPU using RAM and NVMe offload.
+
+| Same 16K code prompt | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|
+| Local llama.cpp build | 1,557.12 | 76.82 |
+| QALT | **3,402.53** | 125.26 |
+| QALT + MTP | 3,266.96 | **144.68** |
+
+Nano IQ3_XXS · 2 × RTX 3090 24 GB · 128K context · identical prompt IDs · 128 forced output tokens · median of three runs. These are engine-reported rates. The reference used the standard CUDA path in a locally modified llama.cpp build. [Raw results and method](docs/NANO_COMPARE.md) · [Explore prompt lengths](https://kea9997.github.io/QALT/#results)
+
+### Start on your hardware
 
 | What do you want to run? | Tested setup | Start here |
 |---|---|---|
@@ -19,7 +28,9 @@ QALT is a local inference engine for NVIDIA GPUs. On a laptop, it combines VRAM,
 | **Mistral Nano 95B** with a 128K context window and MTP | Linux · 2 × RTX 3090 24 GB | [Nano setup](nano/README.md#build-and-run) |
 | **DeepSeek V4.1 Flash 1214** on two GPUs | Linux · 2 × RTX 3090 24 GB · 128 GB RAM | [DeepSeek setup](docs/LINUX_MULTIGPU.md#install-or-update) |
 
-[Website](https://kea9997.github.io/QALT/) · [Engine comparison](docs/NANO_COMPARE.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.4.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
+**New to Nano?** Follow the [exact GGUF downloads and MTP preparation steps](nano/README.md#reproduce-the-benchmark-model). To try plain decoding, download just the target and run `bash nano/start.sh --no-mtp`.
+
+Tried another setup? [Share a reproducible result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) so others can compare their hardware.
 
 ## Why QALT
 
@@ -35,8 +46,6 @@ QALT is a local inference engine for NVIDIA GPUs. On a laptop, it combines VRAM,
 ![Real Nano response replay showing a Python function and two checks](docs/assets/nano.gif)
 
 Recorded stream replayed at 0.25× speed. Both generated assertions passed. [Download MP4](https://github.com/kea9997/QALT/releases/download/v1.4.0/QALT-Nano-demo.mp4)
-
-**At 16K input**, QALT + MTP generated 144.68 tok/s, plain QALT 125.26 tok/s and the local llama.cpp build 76.82 tok/s. Medians of three runs with identical input IDs and 128 forced output tokens. [Prefill and 128K comparison](docs/NANO_COMPARE.md)
 
 <details>
 <summary>How the Windows engine handles memory, decoding and tool calls</summary>

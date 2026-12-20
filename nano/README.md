@@ -15,6 +15,8 @@ With Wave 4, reading the CUDA prompt took **46.8 seconds** and the answer used *
 
 **Test configuration** · `NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS` · MTP · 131,072 tokens shared by input and output · 300 W per GPU · `sm_86`.
 
+[Share a benchmark from your hardware](https://github.com/kea9997/QALT/issues/new?template=benchmark.md).
+
 Use prefix caching for repeated prompts or lend VRAM to another application between requests with `Engine.lend(mib)`. The Nano build lives under `nano/` and uses shared headers from `src/`. You can install it independently of the Windows engine and the Linux DeepSeek build.
 
 ## Build and run
@@ -23,13 +25,33 @@ Use Linux x86-64, two 24 GB RTX 3090s, CUDA 13.2 with cuBLAS, a compatible NVIDI
 
 ### One-command launcher
 
-Supply the target GGUF and matching MTP head separately. Put the two files in `models/` using the names below or set the environment variables to their locations. The launcher downloads the Python package `regex` into `nano/.venv` on first use. It does not install drivers or download model weights.
+**Already have the exact two files?** Set `NANO_MODEL_PATH` to the target and `NANO_MTP_PATH` to the prepared head, then run `bash nano/start.sh`. For a first run without MTP, download just the target into `models/` and run `bash nano/start.sh --no-mtp`.
+
+### Reproduce the benchmark model
+
+The benchmark used a specific IQ3_XXS model and a **repacked** MTP head. Renaming the downloaded draft will fail the layout check. The steps below are available on the main branch after v1.4.0. They require Python 3.11+, curl and about 50 GB of disk space for the weights during preparation. Allow extra space for the build. Review each model publisher's terms before downloading.
+
+| File | Source | Size |
+|---|---|---:|
+| Target · IQ3_XXS | [Xylolabs GGUF](https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF/blob/3c8aad563d0eafdd7f544d0bc256935d990167b9/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS.gguf) | 40.60 GB |
+| Original draft | [mudler MTP](https://huggingface.co/mudler/NemoChonk-Nano-95B-A7B-Uncensored-APEX-GGUF/blob/4d69ec567a57bdddb5a968d0e701b4db5bc5d5c5/mtp-NemoChonk-Nano-95B-A7B-Preview.gguf) | 5.11 GB |
+| Prepared head · `models/mtp.gguf` | Generated locally using the target embedding and output tensors | 3.60 GB |
+
+From the root of a fresh checkout, run each command after the previous one succeeds. The helper checks SHA-256 hashes of both inputs and the final head. It leaves existing output intact. The launcher creates a Python environment in `nano/.venv` and installs `regex` on first use.
 
 ```bash
-export NANO_MODEL_PATH="$PWD/models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS.gguf"
-export NANO_MTP_PATH="$PWD/models/mtp.gguf"
+mkdir -p models
+curl -fL --retry 3 -C - -o models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS.gguf \
+  "https://huggingface.co/Xylolabs/NemoChonk-Nano-95B-A7B-Preview-Uncensored-GGUF/resolve/3c8aad563d0eafdd7f544d0bc256935d990167b9/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS.gguf"
+curl -fL --retry 3 -C - -o models/mtp-NemoChonk-Nano-95B-A7B-Preview.gguf \
+  "https://huggingface.co/mudler/NemoChonk-Nano-95B-A7B-Uncensored-APEX-GGUF/resolve/4d69ec567a57bdddb5a968d0e701b4db5bc5d5c5/mtp-NemoChonk-Nano-95B-A7B-Preview.gguf"
+python3 nano/prepare_mtp.py
 bash nano/start.sh
 ```
+
+The expected SHA-256 of `models/mtp.gguf` is `ef632084830035f28f2549cc998793f54fe0507e84c4acdb3f9cff484b8974f8`. For nonstandard file locations, see `python3 nano/prepare_mtp.py --help`. Keep both the target and prepared head available when launching the model.
+
+### GPU selection
 
 The launcher detects CUDA and picks the two RTX 3090s with the most free VRAM. It assigns the card with more headroom to logical GPU 1. The automatic check requires 23,000 and 23,500 MiB free respectively. Set `CUDA_VISIBLE_DEVICES` to select your own pair and take responsibility for free memory. Set `CUDA_HOME` if your toolkit is outside the detected locations.
 

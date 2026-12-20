@@ -5,11 +5,22 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>QALT · Local inference on NVIDIA GPUs</title>
 <meta name="description" content="Run DeepSeek, Qwen and Mistral Nano locally. Choose a Windows laptop or a dual RTX 3090 workstation and explore the benchmarks.">
+<link rel="canonical" href="https://kea9997.github.io/QALT/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://kea9997.github.io/QALT/">
+<meta property="og:title" content="QALT · A 95B model on two RTX 3090s">
+<meta property="og:description" content="144.68 tok/s decoding after 16K input tokens. Compare prefill and decode, download the raw data and try Nano 128K locally.">
+<meta property="og:image" content="https://kea9997.github.io/QALT/assets/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="QALT on two RTX 3090s. Mistral Nano IQ3_XXS with MTP, 144.68 tok/s median decode at 16K input.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://kea9997.github.io/QALT/assets/share.png">
 <meta name="theme-color" content="#f5f7ff">
 <link rel="icon" href="assets/qalt.svg" type="image/svg+xml">
-<link rel="stylesheet" href="site.css">
+<link rel="stylesheet" href="site.css?v=14468">
 <script src="results.js" defer></script>
-<script src="site.js" defer></script>
+<script src="site.js?v=14468" defer></script>
 </head>
 <body>
 <header><nav class="wrap" aria-label="Main">
@@ -17,10 +28,11 @@
 <div class="links">
 <a href="#setup" data-ko="설치">Install</a>
 <a href="#results" data-ko="실측 결과">Benchmarks</a>
+<a href="#demo" data-ko="데모">Demo</a>
 <a data-doc="README.md" href="https://github.com/kea9997/QALT#readme" data-ko="문서">Docs</a>
 </div>
 <button class="lang" type="button" id="lang">한국어</button>
-<a class="github" href="https://github.com/kea9997/QALT">GitHub ↗</a>
+<a class="github" href="https://github.com/kea9997/QALT">☆ GitHub ↗</a>
 </nav></header>
 <main id="home">
 <section class="wrap hero">
@@ -35,7 +47,7 @@
 <div class="band"><div class="wrap stats">
 <div><strong>24 GB</strong><span data-ko="DeepSeek 실측 노트북 VRAM">Laptop VRAM · DeepSeek</span></div>
 <div><strong>128K</strong><span data-ko="Nano 입력과 출력의 합">Nano context · input + output</span></div>
-<div><strong>150.1 <small>tok/s</small></strong><span data-ko="Nano 생성 · 128K 코드 검색">Nano decode · 128K code lookup</span></div>
+<div><strong>144.68 <small>tok/s</small></strong><span data-ko="Nano 생성 · 16K 입력 3회 중앙값">Nano decode · 16K input, median of 3</span></div>
 </div></div>
 <section class="wrap block" id="setup">
 <div class="eyebrow" data-ko="01 / 설치">01 / INSTALL</div>
@@ -50,9 +62,9 @@
 <div class="bar"><span id="shell">BASH</span><button id="copy" type="button" data-ko="복사">Copy</button></div>
 <pre><code id="commands">git clone https://github.com/kea9997/QALT.git
 cd QALT
-bash nano/start.sh</code></pre>
-<p id="note">Linux x86-64 · CUDA 13.2 · Python 3.11+. Place the IQ3_XXS GGUF and MTP head in models/ before launch.</p>
-<a id="guide" href="https://github.com/kea9997/QALT/blob/main/nano/README.md#build-and-run" data-ko="준비물과 설치 안내 ↗">Requirements &amp; full guide ↗</a>
+bash nano/start.sh --no-mtp</code></pre>
+<p id="note">Linux x86-64 · CUDA 13.2 · Python 3.11+. Place the target IQ3_XXS GGUF in models/ before launch. The guide includes download links for MTP.</p>
+<a id="guide" href="https://github.com/kea9997/QALT/blob/main/nano/README.md#reproduce-the-benchmark-model" data-ko="준비물과 설치 안내 ↗">Requirements &amp; full guide ↗</a>
 </div>
 </div>
 </section>
@@ -65,10 +77,31 @@ bash nano/start.sh</code></pre>
 <label><span data-ko="입력 길이">Prompt</span> <select id="length"><option value="512">512</option><option value="4096">4,096</option><option value="16384" selected>16,384</option><option value="130944">130,944</option></select></label>
 </div>
 <div id="bars" aria-live="polite"></div>
+<p id="difference"></p>
 <p id="sample"></p>
 <p class="fine" data-ko="기본 CUDA 커널을 선택한 로컬 llama.cpp 빌드와 QALT를 비교했습니다. MTP에는 별도 가중치가 필요합니다. 수치는 엔진별 내부 처리량이며 응답 품질을 평가하지 않습니다.">The reference is a local llama.cpp build with standard CUDA kernels selected. MTP uses an additional draft head. These are engine-reported throughput measurements. Output quality was not scored.</p>
 <a class="more" href="https://github.com/kea9997/QALT/blob/main/docs/NANO_COMPARE.md" data-ko="측정 조건과 원본 데이터 ↗">Method &amp; raw results ↗</a>
+<button type="button" class="permalink" id="share" data-ko="이 그래프 링크 복사">Copy chart link</button>
+<input id="permalink" aria-label="Chart URL" readonly hidden>
 </section>
+<section class="wrap block show" id="demo">
+<div>
+<div class="eyebrow" data-ko="03 / 실제 응답">03 / STREAMING DEMO</div>
+<h2 data-ko="로컬에서 코드 작성하기">Watch Nano write Python.</h2>
+<p data-ko="목록에서 처음으로 중복되는 값을 찾는 함수를 요청했습니다. 실제 응답을 0.25배속으로 재생했으며 생성된 테스트 두 개를 모두 통과했습니다.">We asked for the first repeated item in a list. This replay shows the actual response at quarter speed. Both generated tests passed.</p>
+<a class="more" href="https://github.com/kea9997/QALT/blob/main/nano/README.md#streaming-and-tools" data-ko="Hermes와 도구 연결하기 ↗">Connect Hermes and tools ↗</a>
+</div>
+<details><summary data-ko="응답 재생하기">Play the recorded stream</summary>
+<img loading="lazy" src="assets/nano.gif" width="960" height="540" alt="QALT Nano streaming a Python function and two passing assertions">
+</details>
+</section>
+<div class="band"><section class="wrap join">
+<div><h2 data-ko="같은 입력으로 비교해 보세요.">Try the same prompt.</h2>
+<p data-ko="QALT를 GitHub 스타에 저장해 두고, 다른 장비에서 측정한 결과도 공유해 주세요.">Star QALT on GitHub to find it again, or share a benchmark from your own machine.</p></div>
+<div class="joinlinks">
+<a href="https://github.com/kea9997/QALT" class="cta" data-ko="☆ GitHub에서 보기">☆ Star on GitHub</a>
+<a href="https://github.com/kea9997/QALT/issues/new?template=benchmark.md" data-ko="측정값 공유하기 ↗">Share results ↗</a>
+</div></section></div>
 </main>
 <footer><div class="wrap"><a class="brand" href="#home"><img src="assets/qalt.svg" width="30" height="30" alt="">QALT</a>
 <a href="https://github.com/kea9997/QALT/blob/main/LICENSE">MIT</a>
