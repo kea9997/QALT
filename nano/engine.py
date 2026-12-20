@@ -351,7 +351,16 @@ class Engine:
                     check(self.lib.undo_nano())
                     new = [y]
                 if len(out) + len(new) + 1 < limit and (force or new[-1] != 2):
-                    proposal = self.draft(new, True)
+                    # At the forced reasoning boundary the next token is known.
+                    # Advance MTP KV but leave the full verification step intact.
+                    closing = (
+                        budget is not None and out[0] == 34
+                        and len(out) + len(new) == budget + 1
+                        and 35 not in new and 35 not in out
+                    )
+                    proposal = self.draft(new, not closing)
+                    if closing:
+                        proposal = 35
             else:
                 new = [select(self.step([out[-1]], 1)[0])]
             out += new

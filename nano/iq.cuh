@@ -82,21 +82,18 @@ __global__ void iqmma(const B* __restrict__ w,const uint4* __restrict__ x,IQOutp
   float sa=tc::f16(tc::u16(w)),sb=tc::f16(tc::u16(w+8*pitch));
   IQPreload<T> ca,cb;
   ca.load(w,l);cb.load(w+8*pitch,l);
-  // Decode both IQ3_S rows before consuming their fragments. IQ3_XXS
-  // keeps its original per-group decode and quad metadata shuffle.
+  // Expand the pair of 256-element blocks before issuing panel
+  // loads. Reuse the same fragments on every routed input panel.
+  static_assert(T==18||T==21);
   uint4 a_group[8],b_group[8];
-  if constexpr(T==21){
-   #pragma unroll
-   for(int g=0;g<8;g++){
-    a_group[g]=iqhalf<T>(g,l,sa,ca);
-    b_group[g]=iqhalf<T>(g,l,sb,cb);
-   }
+  #pragma unroll
+  for(int g=0;g<8;g++){
+   a_group[g]=iqhalf<T>(g,l,sa,ca);
+   b_group[g]=iqhalf<T>(g,l,sb,cb);
   }
   #pragma unroll 8
   for(int t=0;t<8;t++){
-   uint4 a,b;
-   if constexpr(T==21){a=a_group[t];b=b_group[t];}
-   else{a=iqhalf<T>(t,l,sa,ca);b=iqhalf<T>(t,l,sb,cb);}
+   uint4 a=a_group[t],b=b_group[t];
    uint4 v=x[t*4];
    m16(d[0],{a.x,a.y},{b.x,b.y},v.x,v.y);
    m16(d[0],{a.z,a.w},{b.z,b.w},v.z,v.w);

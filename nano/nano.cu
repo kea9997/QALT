@@ -1288,6 +1288,22 @@ struct Engine{
    if(!full){W v=root[1]("output");v.m=65536;c.predict(v,hidden,1);}
   },logits);
   if(full){
+   // A quick proposal only. The greedy target always verifies the
+   // proposed token over the entire vocabulary before committing it.
+   // Keep this graph separate from both full and 65K draft graphs.
+   W v=root[1]("output");
+   if(v.t==8&&v.k==D&&v.m>=4096&&!getenv("QALT_FULL_DRAFT")){
+    v.m=4096;
+    c.run(2700+n,[&](){c.predict(v,hidden,1);stage_predictions(c);});
+    CK(cudaStreamSynchronize(c.s));
+    const float peak=staging[1].vals[0];
+    // Empirical logit threshold for Nano, not a probability.
+    if(isfinite(peak)&&peak>=27.f){
+     *out=staging[1].ids[0];validate(*out,peak);
+     dp+=n;
+     return;
+    }
+   }
    float score;
    NP_CPU(output_time,dual_output_draft);
    dual_output(hidden,1,out,&score); // validates the winning token and score

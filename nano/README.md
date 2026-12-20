@@ -44,8 +44,18 @@ host memory and reads the expert result directly. The expert GPU captures
 one copy in each direction in its CUDA graph. Both streams wait on CUDA
 events before consuming a slot. This adapts the [mapped-host exchange in
 AmpereXceed v0.6.0](https://github.com/wjsghk7664/AmpereXceed/blob/312f9c3/src/mistral5/mistral5_engine.cu#L4323-L4353)
-to QALT's layer split. The target and MTP head retain the full vocabulary.
-Four query heads share KV loads in causal and indexed prefill.
+to QALT's layer split. Four query heads share KV loads during causal and
+indexed prefill. The IQ3_XXS and IQ3_S expert kernels expand both weight
+blocks into register fragments before multiplying the routed input panels.
+
+In dual-GPU MTP mode, the draft head scores 4,096 vocabulary rows first.
+A peak logit of 27 or more selects a proposal. Lower peaks trigger full
+draft scoring. This empirical threshold is specific to the Nano profile.
+The target still scores the entire vocabulary and verifies every proposal.
+At a forced reasoning boundary the draft advances its KV state directly
+and proposes the closing token. Set `QALT_FULL_DRAFT=1` before launch
+to disable the 4,096-row shortcut. Leave `QALT_DRAFT_65K` unset for the
+full-vocabulary comparison.
 
 ### One-command launcher
 
