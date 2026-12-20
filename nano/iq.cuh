@@ -2,8 +2,10 @@
 // Fold signs into IEEE sign bits before applying the fp16 scale.
 __device__ __forceinline__ uint2 mag4(unsigned q,int signs,half2 s){
  unsigned a=__byte_perm(q,0x64646464,0x4140),b=__byte_perm(q,0x64646464,0x4342);
- unsigned ma=((signs&1)<<15)|((signs&2u)<<30);
- unsigned mb=((signs&4)<<13)|((signs&8u)<<28);
+ // Spread the two low sign bits to bits 15 and 31. IQ3_S passes a
+ // shifted sign word, so higher bytes must not leak into the high lane.
+ unsigned ma=((signs&255u)*0x40008000u)&0x80008000u;
+ unsigned mb=(((signs&255u)>>2)*0x40008000u)&0x80008000u;
  return make_uint2(h2bits(__hmul2(__hsub2(bits2h(a),bits2h(0x64006400)),s))^ma,
                    h2bits(__hmul2(__hsub2(bits2h(b),bits2h(0x64006400)),s))^mb);
 }

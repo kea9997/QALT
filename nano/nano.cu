@@ -245,7 +245,10 @@ __global__ void gemv8_fused(Projections<K_MATS> group,const float* __restrict__ 
 }
 __global__ void combine(F x,F y,F out,int n){int i=blockIdx.x*256+threadIdx.x;if(i<n)out[i]=x[i]+y[i];}
 // Preserve the channel order of norm(), keeping the twelve sums in registers.
-template<bool Read> __global__ void rms3072(F x,F scale,F y,F read){
+// Routed decode reads two independent projections of the same residual.
+template<bool Read,bool Pair=false> __global__ void rms3072(F x,F scale,F y,F read,
+                                                       F s2=nullptr,F y2=nullptr,F r2=nullptr){
+ if constexpr(Pair)if(blockIdx.y){scale=s2;y=y2;read=r2;}
  int t=blockIdx.x,i=threadIdx.x;
  x+=t*D*(Read?3:1);y+=t*D;
  float vals[12],ss=0;
@@ -706,7 +709,7 @@ struct Card{
   int chronological=min(n,max(0,2048-first));
   if(chronological){
    NP_NEXT(span,mqa_attn);
-   if((plan&256)&&!offset)pair_attention<<<dim3(8,chronological),256,0,s>>>(kv,p(3),p(8),pos,nullptr);
+   if((plan&256)&&!offset)grouped_attention<4,16,true><<<dim3(4,chronological),256,0,s>>>(kv,p(3),p(8),nullptr,pos);
    else decode_attention(kv,chronological,nullptr,0,offset);
   }
   if(chronological<n){
@@ -734,7 +737,7 @@ struct Card{
     if(stride==4096)select_rows<256><<<rows,256,0,s>>>(sc,id,first+chronological+1);
     else select_rows<512><<<rows,512,0,s>>>(sc,id,first+chronological+1);
     NP_NEXT(span,mqa_attn);
-    if((plan&256)&&!chronological)pair_attention<<<dim3(8,n),256,0,s>>>(kv,p(3),p(8),pos,id);
+    if((plan&256)&&!chronological)grouped_attention<4,16><<<dim3(4,n),256,0,s>>>(kv,p(3),p(8),id);
     else attention<<<dim3(16,rows),256,0,s>>>(kv,p(3),p(8),pos,id,chronological);
    }else if(n>=16&&(plan&16)&&!serial){
     int stride=(end+255)&~255;

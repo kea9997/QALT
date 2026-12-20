@@ -23,8 +23,6 @@ Use prefix caching for repeated prompts or lend VRAM to another application betw
 
 Use Linux x86-64, two 24 GB RTX 3090s, CUDA 13.2 with cuBLAS, a compatible NVIDIA driver, a C++17 compiler and Python 3.11+ with venv and pip. Run commands from the repository root.
 
-### One-command launcher
-
 ### Optional 256K window on two RTX 3090s
 
 Run `QALT_NANO_CONTEXT=262144 bash nano/start.sh` for the experimental 256K
@@ -40,6 +38,16 @@ before startup to disable this optimization. For manual CUDA tests, pass
 `-DQALT_NANO_CONTEXT=262144` when compiling the wave binaries. With both GPUs idle and the model paths
 exported, run `python3 nano/check_context.py` to check a full-window
 request followed by short uncached and cached continuations.
+
+During routed decode, the dense GPU writes FP32 activations to mapped
+host memory and reads the expert result directly. The expert GPU captures
+one copy in each direction in its CUDA graph. Both streams wait on CUDA
+events before consuming a slot. This adapts the [mapped-host exchange in
+AmpereXceed v0.6.0](https://github.com/wjsghk7664/AmpereXceed/blob/312f9c3/src/mistral5/mistral5_engine.cu#L4323-L4353)
+to QALT's layer split. The target and MTP head retain the full vocabulary.
+Four query heads share KV loads in causal and indexed prefill.
+
+### One-command launcher
 
 **Already have the exact two files?** Set `NANO_MODEL_PATH` to the target and `NANO_MTP_PATH` to the prepared head, then run `bash nano/start.sh`. For a first run without MTP, download just the target into `models/` and run `bash nano/start.sh --no-mtp`.
 

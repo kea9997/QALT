@@ -3,13 +3,18 @@
  // Copy the small, non-routed bridge layers too when there is headroom.
  bool overlap=false,mirrored=false;
  Layer twin[40];
- F relay[2];
+ F relay[2],wire[2];
+ // Once state mirroring has drained, up to 40 layer boundaries use
+ // 3 streams x 2 rows. Routed layers each own two 2-row FP32 slots.
+ static constexpr int boundary_slots=40;
+ static constexpr int route_base=boundary_slots*6*D;
  int slot;
  cudaEvent_t pulse[2];
  // Destination-side completion events for each half of the incoming relay.
  cudaEvent_t sync_ev[2][2];
  int sync_part[2]={};
  static constexpr size_t relay_bytes=96*6*D*sizeof(float);
+ static_assert((route_base+40*4*D)*sizeof(float)<=relay_bytes);
  // A 32K input still needs room for the answer on its KV owner.
  static constexpr int base_window=36864,max_window=40960;
  int mirror_window=base_window;
@@ -106,7 +111,8 @@
  void allocate_relays(){
   for(int g=0;g<2;g++){
    CK(cudaSetDevice(g));
-   CK(cudaHostAlloc(&relay[g],relay_bytes,cudaHostAllocPortable));
+   CK(cudaHostAlloc(&relay[g],relay_bytes,cudaHostAllocPortable|cudaHostAllocMapped));
+   CK(cudaHostGetDevicePointer(&wire[g],relay[g],0));
    CK(cudaEventCreateWithFlags(&pulse[g],cudaEventDisableTiming));
    for(auto &ev:sync_ev[g])CK(cudaEventCreateWithFlags(&ev,cudaEventDisableTiming));
   }
@@ -203,7 +209,7 @@
  void transfer(int from,F src,F dst,int floats){
   int to=1-from;
   CK(cudaSetDevice(from));auto a=dev[from].s,b=dev[to].s;
-  if(slot>=96)throw runtime_error("transfer overflow");
+  if(slot>=boundary_slots)throw runtime_error("transfer overflow");
   F ptr=relay[from]+(slot++)*6*D;
   NP_GPU(send,from,a,pcie_transfer);
   CK(cudaMemcpyAsync(ptr,src,floats*4,cudaMemcpyDeviceToHost,a));
@@ -237,10 +243,15 @@
     c.run_context(key,[&](){c.layer(split?twin[i]:l,can_undo,i);});continue;
    }
    auto &b=dev[1-g];auto &r=twin[i];
-   c.read(r,"moe","ffn_pre_exp_norm",c.p(1));
-   transfer(g,c.p(1),b.p(1),count*D);
+   // Only the dense card dereferences the mapping. The expert graph
+   // uses pinned host addresses and exactly one DMA per direction.
+   // Layer-stable offsets survive graph replay and changes in KV ownership.
+   int off=route_base+i*4*D;
+   rms3072<true,true><<<dim3(count,2),256,0,c.s>>>(
+    c.streams,r.f("ffn_pre_exp_norm"),wire[g]+off,r.f("hc_moe_read"),
+    r.f("attn_norm"),c.p(0),r.f("hc_attn_read"));
+   CK(cudaEventRecord(pulse[g],c.s));
    c.run_context(key,[&](){
-    c.read(r,"attn","attn_norm",c.p(0));
     if(r.st)c.gdp(r,c.p(0),c.p(2),can_undo);else c.mqa(r,c.p(0),c.p(2));
     c.write(r,"attn",c.p(2));
     c.read(r,"ffn","ffn_norm",c.p(0));
@@ -249,11 +260,17 @@
     c.mm(r("ffn_down_shexp"),c.p(11),c.p(12));
    });
    CK(cudaSetDevice(1-g));
-   b.run(2000+i*4+(count-1)*2,[&](){b.experts(l,b.p(1));});
-   transfer(1-g,b.p(10),c.p(10),count*D);
-   CK(cudaSetDevice(g));
+   CK(cudaStreamWaitEvent(b.s,pulse[g],0));
+   b.run(2000+i*4+(count-1)*2,[&](){
+    size_t bytes=count*D*sizeof(float);
+    CK(cudaMemcpyAsync(b.p(1),relay[g]+off,bytes,cudaMemcpyHostToDevice,b.s));
+    b.experts(l,b.p(1));
+    CK(cudaMemcpyAsync(relay[g]+off+2*D,b.p(10),bytes,cudaMemcpyDeviceToHost,b.s));
+   });
+   CK(cudaEventRecord(pulse[1-g],b.s));
+   CK(cudaSetDevice(g));CK(cudaStreamWaitEvent(c.s,pulse[1-g],0));
    NP_GPU(span,c.id,c.s,norms_mix);
-   combine_mix<<<count*12,256,0,c.s>>>(c.streams,c.p(10),c.p(12),
+   combine_mix<<<count*12,256,0,c.s>>>(c.streams,wire[g]+off+2*D,c.p(12),
                                       (half*)r("hc_ffn_mix").p,r.f("hc_ffn_write"));
   }
   CK(cudaSetDevice(1));auto &c=dev[1];

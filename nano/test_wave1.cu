@@ -113,7 +113,7 @@ void test_attention(){
  }
  old.put(interleaved);
  pos.put({0});kvstore<<<cap,256>>>(kv,k.p,v.p,ik.p,pos.p);
- for(int start:{46,2046,2047,2048,4094}){
+ for(int start:{0,46,254,255,256,2046,2047,2048,4094}){
   pos.put({start});
   vector<int> indices(4096);
   for(int t=0;t<2;t++){
@@ -143,6 +143,9 @@ void test_attention(){
   if(start>=2048){
    grouped_attention<4,16><<<dim3(4,2),256>>>(kv,q.p,out.p,ids.p);
    sync();exact("grouped attention",want,out.get(out.size));
+  }else if(start<=2046){
+   grouped_attention<4,16,true><<<dim3(4,2),256>>>(kv,q.p,out.p,nullptr,pos.p);
+   sync();exact("causal grouped attention",want,out.get(out.size));
   }
  }
  CK(cudaFree(l.kv));
