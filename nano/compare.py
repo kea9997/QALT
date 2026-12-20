@@ -66,7 +66,7 @@ def main():
     data = {
         "backend": args.backend,
         "model_bytes": path.stat().st_size,
-        "context": 131072,
+        "context": 131072 if args.backend == "llama" else engine.context_length,
         "generated": 128,
         "units": ["prefill_tok_s", "decode_tok_s"],
         "cases": cases,

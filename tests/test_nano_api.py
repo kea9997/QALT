@@ -21,12 +21,14 @@ class Tokenizer:
 
 
 class Model:
+    context_length = 131072
     tok = Tokenizer()
     width = 1
     fast = mtp = True
     flash = False
 
     def generate(self, ids, limit, mtp, *, budget, emit, prefix_cache):
+        self.last_limit = limit
         self.last = ids
         tokens = self.next[:limit]
         for t in tokens:
@@ -124,6 +126,25 @@ class Tests(unittest.TestCase):
         self.assertNotIn("tool_calls", c["message"])
         self.model.next += [2]
         self.assertIn("error", self.request(tools=self.tools, stream=True)[-1])
+
+    def test_extended_context(self):
+        self.model.context_length = 262144
+        self.addCleanup(setattr, self.model, "context_length", 131072)
+        for route, key in [("/health", "max_context"), ("/v1/models", "context_length")]:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{self.server.server_port}{route}", timeout=3
+            ) as resp:
+                obj = json.load(resp)
+                self.assertEqual((obj["data"][0] if "data" in obj else obj)[key], 262144)
+        self.request(messages=[{"role": "user", "content": "a" * 131073}])
+        overhead = len(self.model.last) - 131073
+        text = "a" * (262144 - overhead)
+        self.request(messages=[{"role": "user", "content": text[:-32]}])
+        self.assertEqual(self.model.last_limit, 32)
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            self.request(messages=[{"role": "user", "content": text}])
+        err.exception.close()
+        self.assertEqual(err.exception.code, 400)
 
     def test_bad_inputs(self):
         for opts in [

@@ -40,7 +40,7 @@ def main():
     if pair[0][0] < 23000 or pair[1][0] < 23500:
         if not opt.inspect:
             raise ValueError(
-                "Insufficient free VRAM for the 128K profile. Close GPU workloads first."
+                "Insufficient free VRAM for the Nano profile. Close GPU workloads first."
             )
         print("Build only. GPU memory is currently in use.", file=sys.stderr)
     print(",".join(str(idx) for _, idx in pair))

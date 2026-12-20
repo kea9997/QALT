@@ -105,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
                     "mtp": model.mtp,
                     "dflash2": model.flash,
                     "draft_width": model.width if model.flash else None,
-                    "max_context": 131072,
+                    "max_context": model.context_length,
                     "streaming": True,
                     "tools": True,
                     "lent": getattr(self.server, "lent", 0),
@@ -116,12 +116,12 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "object": "list",
                     "data": [
-                        {"id": alias, "object": "model", "context_length": 131072}
+                        {"id": alias, "object": "model", "context_length": model.context_length}
                     ],
                 }
             )
         if self.path == "/props":
-            return self.send_json({"default_generation_settings": {"n_ctx": 131072}})
+            return self.send_json({"default_generation_settings": {"n_ctx": model.context_length}})
         self.send_error(404)
 
     def do_POST(self):
@@ -149,11 +149,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("unknown model")
             if data.get("temperature", 0) not in (0, None):
                 raise ValueError("only greedy decoding (temperature 0) is supported")
-            ids, allowed, kind = encode(model.tok, data)
+            ids, allowed, kind = encode(model.tok, data, model.context_length)
             limit = data.get("max_completion_tokens", data.get("max_tokens", 4096))
             if type(limit) is not int or limit < 1:
                 raise ValueError("expected a positive token limit")
-            limit = min(limit, 131072 - len(ids))
+            limit = min(limit, model.context_length - len(ids))
             budget = max(
                 0, min(int(data.get("reasoning_budget_tokens", 1024)), limit // 3)
             )
@@ -300,7 +300,7 @@ def main():
     )
     model.width = args.draft_width or 1
     print(
-        "QALT Native · 131072 · 2 x SM86 · MTP",
+        f"QALT Native · {model.context_length} · 2 x SM86 · MTP",
         model.mtp,
         "DFlash-2",
         model.flash,

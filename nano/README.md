@@ -25,6 +25,22 @@ Use Linux x86-64, two 24 GB RTX 3090s, CUDA 13.2 with cuBLAS, a compatible NVIDI
 
 ### One-command launcher
 
+### Optional 256K window on two RTX 3090s
+
+Run `QALT_NANO_CONTEXT=262144 bash nano/start.sh` for the experimental 256K
+MTP profile. The launcher keeps a separate `libnano-256k.so` and defaults to
+128K. An explicit `NANO_LIB` takes priority. Check `/health` for the actual
+window. Input, tools, reasoning and output share the 262,144-token limit.
+
+The extra KV planes cost 640 MiB on GPU 0 and 800 MiB on GPU 1 with MTP.
+For requests reserving at most 131,072 positions the engine borrows unused
+space in those planes for extra dense replicas. The first short decode after
+a long run may need to reload those replicas. Set `QALT_NO_KV_REUSE=1`
+before startup to disable this optimization. For manual CUDA tests, pass
+`-DQALT_NANO_CONTEXT=262144` when compiling the wave binaries. With both GPUs idle and the model paths
+exported, run `python3 nano/check_context.py` to check a full-window
+request followed by short uncached and cached continuations.
+
 **Already have the exact two files?** Set `NANO_MODEL_PATH` to the target and `NANO_MTP_PATH` to the prepared head, then run `bash nano/start.sh`. For a first run without MTP, download just the target into `models/` and run `bash nano/start.sh --no-mtp`.
 
 ### Reproduce the benchmark model

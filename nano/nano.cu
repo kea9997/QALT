@@ -23,7 +23,12 @@ namespace nano {
 using namespace std;
 using B=unsigned char;
 using F=float*;
-constexpr int D=3072, C=131072, H=24, R=16896, S=24*64*128, V=262144;
+#ifndef QALT_NANO_CONTEXT
+#define QALT_NANO_CONTEXT 131072
+#endif
+static_assert(QALT_NANO_CONTEXT==131072 || QALT_NANO_CONTEXT==262144);
+extern "C" int context_nano(){return QALT_NANO_CONTEXT;}
+constexpr int D=3072, C=QALT_NANO_CONTEXT, H=24, R=16896, S=24*64*128, V=262144;
 constexpr int STATE=S+R*3;
 #define CK(x) do {auto err_=(x); if(err_!=cudaSuccess)throw runtime_error(string(#x)+": "+cudaGetErrorString(err_));}while(0)
 #define CK_BLAS(x) do {auto rc_=(x); if(rc_!=CUBLAS_STATUS_SUCCESS)throw runtime_error(string(#x)+": "+cublasGetStatusString(rc_));}while(0)
@@ -520,6 +525,7 @@ struct Card{
  F scratch,streams,hid,emb,logits,vals,score,sorted;
  int *perm,*tokens,*pos,*ids,*chosen,*order,*ranks; void *aux;size_t bytes=0;
  int n=1,start=0;static constexpr int CAP=512;
+ static_assert(2*C<=(80896-39936)*CAP);
  static_assert(2*sizeof(DecodeSelection)<=(90112-80896)*CAP*sizeof(float));
  bool fast_decode=true;
  map<int,cudaGraphExec_t> graphs;
@@ -710,7 +716,7 @@ struct Card{
    bool serial=getenv("QALT_SERIAL_INDEX")!=nullptr;
    if(n<=2&&!serial){
     int rows=n-chronological,base=offset+chronological,stride=4096<<bucket_id(end);
-    // p(6) and p(7) are available after kvstore, including at 128K.
+    // p(6) and p(7) are available after kvstore, including at 256K.
     F sc=p(6),q=p(10)+chronological*512,w=p(11)+chronological*4;
     dim3 block(32,4);
     if(rows==1)index_decode<1><<<stride/(4*KeysPerWarp),block,0,s>>>(kv.ik,q,w,sc,pos,base,stride);
@@ -993,6 +999,7 @@ struct Engine{
   int tile=width==8?8:16;
   if(total<=0||total>=C||width<8||width>MAXP||width%tile||total%tile||
      next<0||next>total||next%tile||(!mtp&&draft_on))throw runtime_error("prefill range");
+  note_kv_write(total);
   int mode=fast&&width>=16?927:0;
   if(mode&&width==512&&total-next>=1536)mode|=Card::LargeTile;
   int maxwidth=width;
@@ -1180,6 +1187,7 @@ struct Engine{
   if((count>2&&outputs>=2&&!flash)||count>C-next||
      !(count==1||count==2||count==4||count==8)||
      outputs>min(flash?8:2,count)||outputs<0)throw runtime_error("invalid target batch");
+  note_kv_write(next+count);
   can_undo=outputs>=2;last=count;
   bool parallel=parallel_ok&&count<=2&&outputs;
   NP_CPU(body_time,target_body);

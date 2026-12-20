@@ -29,7 +29,7 @@ def arguments(value):
     return dump(obj)
 
 
-def encode(tok, request):
+def encode(tok, request, context_length=131072):
     messages = request["messages"]
     if not isinstance(messages, list) or not messages:
         raise ValueError("expected a list of messages")
@@ -126,7 +126,7 @@ def encode(tok, request):
             wrap(7, s)
         else:
             raise ValueError("unsupported message role")
-        if len(ids) >= 131072:
+        if len(ids) >= context_length:
             raise ValueError("context length exceeded")
     if first or pending or role not in ("user", "tool"):
         raise ValueError("expected a user message or complete tool results")

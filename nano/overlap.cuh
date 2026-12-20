@@ -17,13 +17,92 @@
  // Keep one KV owner throughout requests that may exceed the replica.
  // Unknown limits (direct C callers) keep attention on the original card.
  int high_water=C;
+ // A short request cannot address the second half of the trunk or MTP
+ // KV planes. Reuse those tails for additional read-only dense replicas
+ // and their private state. The original tensors always remain resident.
+ static constexpr int short_limit=131072;
+ bool borrowed[40]={},short_run=false,replicas_ready=false;
+ struct Slice {B *p;size_t left;};
+ struct Pool {
+  vector<Slice> slices;
+  B* take(size_t bytes){
+   size_t n=(bytes+255)&~size_t(255);
+   Slice *best=nullptr;
+   for(auto &r:slices)if(r.left>=n&&(!best||r.left<best->left))best=&r;
+   if(!best)return nullptr;
+   B *out=best->p;best->p+=n;best->left-=n;return out;
+  }
+ };
+ void plan_short_replicas(){
+  if constexpr(C<=short_limit)return;
+  if(getenv("QALT_NO_KV_REUSE"))return;
+  Pool pool[2];
+  for(int i=0;i<40+int(mtp);++i){
+   auto &l=blocks[i];if(!l.kv)continue;
+   auto &parts=pool[i<20?0:1].slices;
+   auto add=[&](void* ptr,size_t bytes){
+    parts.push_back({static_cast<B*>(ptr)+short_limit*bytes,(C-short_limit)*bytes});
+   };
+   KV kv=l.planes();add(kv.k,512);add(kv.v,512);add(kv.ik,256);
+  }
+  // Trial allocation per layer. Never enable a partially backed replica.
+  for(int pass=0;pass<2;pass++)for(int i=3;i<38;i++){
+   if(selected[i]||int(!blocks[i].w.count("hc_moe_read.weight"))!=pass)continue;
+   int g=1-i/20;Pool trial=pool[g];Layer d;
+   if(blocks[i].st){
+    d.st=reinterpret_cast<F>(trial.take(STATE*sizeof(float)));
+    d.back=reinterpret_cast<F>(trial.take(STATE*sizeof(float)));
+    if(!d.st||!d.back)continue;
+   }else{
+    d.kv=reinterpret_cast<half*>(trial.take(mirror_window*640*sizeof(half)));
+    if(!d.kv)continue;
+    d.kv_cap=mirror_window;
+   }
+   bool ok=true;
+   for(auto &kv:blocks[i].w)if(dense_param(kv.first)){
+    W w=kv.second;w.p=trial.take(sizes[i].at(kv.first));
+    if(!w.p){ok=false;break;}
+    d.w[kv.first]=w;
+   }
+   if(ok){pool[g]=std::move(trial);twin[i]=std::move(d);borrowed[i]=true;}
+  }
+ }
+ void restore_short_replicas(){
+  // Populate only on the first short decode after a long request. CUDA
+  // graphs retain the same pointers. refresh() separately syncs KV/state.
+  if(replicas_ready)return;
+  // Crossing profiles changes tensor ownership. Drain both streams before
+  // reusing a KV tail and never replay a graph from a different layout.
+  invalidate_graphs();
+  for(int i=0;i<40;i++)if(borrowed[i]){
+   int g=1-i/20;CK(cudaSetDevice(g));
+   auto &t=twin[i];
+   if(t.st){
+    CK(cudaMemsetAsync(t.st,0,STATE*sizeof(float),dev[g].s));
+    CK(cudaMemsetAsync(t.back,0,STATE*sizeof(float),dev[g].s));
+   }else CK(cudaMemsetAsync(t.kv,0,size_t(t.kv_cap)*640*sizeof(half),dev[g].s));
+   for(auto &kv:t.w){
+    auto src=blocks[i].w.at(kv.first).p;
+    CK(cudaMemcpyPeerAsync(kv.second.p,g,src,1-g,sizes[i].at(kv.first),dev[g].s));
+   }
+  }
+  for(int g=0;g<2;g++){CK(cudaSetDevice(g));CK(cudaStreamSynchronize(dev[g].s));}
+  replicas_ready=true;
+ }
+ void note_kv_write(int end){
+  if constexpr(C>short_limit)if(end>short_limit){
+   if(mirrored&&short_run)throw runtime_error("decode exceeds reserved context");
+   if(replicas_ready)invalidate_graphs();
+   replicas_ready=false;
+  }
+ }
  bool selected[40]={},parallel_ok=false;
  bool eligible(int i){return i>=0&&i<40&&selected[i];}
  static bool dense_param(const string& k){
   return k.find("_exps.")==string::npos&&k.find("latent_")==string::npos&&
     k.find("ffn_gate_inp")==string::npos&&k.find("ffn_routed_norm")==string::npos&&k.find("exp_probs")==string::npos;
  }
- bool remote(int i){return eligible(i)&&(blocks[i].st||localKV);}
+ bool remote(int i){return (eligible(i)||(short_run&&borrowed[i]))&&(blocks[i].st||localKV);}
  void allocate_relays(){
   for(int g=0;g<2;g++){
    CK(cudaSetDevice(g));
@@ -72,6 +151,7 @@
     CK(cudaMemcpyPeer(p,g,w.p,1-g,len));w.p=p;d.w[k]=w;
    }
   }
+  plan_short_replicas();
   CK(cudaSetDevice(1));
  }
  map<string,size_t> sizes[41];
@@ -102,6 +182,8 @@
    return;
   }
   NP_CPU(refresh_time,refresh);
+  short_run=C>short_limit&&high_water<=short_limit&&next+count<=short_limit;
+  if(short_run)restore_short_replicas();
   localKV=high_water<=mirror_window&&next+count<=mirror_window;
   for(int i=0;i<40;i++)if(remote(i)){
    int g=1-i/20;

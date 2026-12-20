@@ -36,7 +36,11 @@ fi
 venv="$here/.venv"
 if [[ ! -x "$venv/bin/python" ]]; then "$py" -m venv "$venv"; fi
 "$venv/bin/python" -c 'import regex' 2>/dev/null || "$venv/bin/python" -m pip install regex
-lib="$here/libnano.so"
+case "${QALT_NANO_CONTEXT:-131072}" in
+    131072) lib="$here/libnano.so" ;;
+    262144) lib="$here/libnano-256k.so" ;;
+    *) echo "QALT_NANO_CONTEXT must be 131072 or 262144" >&2; exit 2 ;;
+esac
 if [[ ! -s "$lib" ]] || "$build_only" || [[ -n $(find "$here" "$here/../src" -maxdepth 1 \( -name '*.cu' -o -name '*.cuh' -o -name '*.hpp' -o -name 'build.sh' \) -newer "$lib" -print -quit) ]]; then
     (cd "$here/.." && "$venv/bin/python" -m unittest discover -s tests -p 'test_nano*.py')
     tmp=$(mktemp "$here/libnano.XXXXXX.so")
@@ -46,4 +50,5 @@ if [[ ! -s "$lib" ]] || "$build_only" || [[ -n $(find "$here" "$here/../src" -ma
 fi
 "$venv/bin/python" -c 'import ctypes,sys; ctypes.CDLL(sys.argv[1])' "$lib"
 if "$build_only"; then echo "Nano library ready"; exit 0; fi
+export NANO_LIB="${NANO_LIB:-$lib}"
 exec "$venv/bin/python" "$here/endpoint.py" "$@"

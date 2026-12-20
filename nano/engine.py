@@ -146,6 +146,7 @@ class Engine:
         self._in2 = (ct.c_int * 2)()
         self._draft_out = (ct.c_int * 1)()
         self.lib = lib = loadlib(so)
+        self.context_length = lib.context_nano() if hasattr(lib, "context_nano") else 131072
         self.flash = flash
         self.fast = bool(fast)
         check(lib.fast_nano(int(self.fast)))
@@ -249,7 +250,7 @@ class Engine:
     def generate(
         self, ids, limit=100, mtp=False, emit=None, force=False, budget=None, prefix_cache=False
     ):
-        if not ids or len(ids) + limit > 131072 or limit < 1 or min(ids) < 0 or max(ids) >= 262144:
+        if not ids or len(ids) + limit > self.context_length or limit < 1 or min(ids) < 0 or max(ids) >= 262144:
             raise ValueError("context or token range")
         self.lib.reserve_nano(len(ids) + limit)
         use_df = mtp and getattr(self, "flash", False)

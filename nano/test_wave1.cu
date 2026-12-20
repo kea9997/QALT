@@ -187,7 +187,8 @@ void test_index(){
  CK(cudaStreamCreateWithFlags(&graph.s,cudaStreamNonBlocking));
  // End lengths just below bucket boundaries exercise graph replay and
  // stale score tails. N=2 at 2049 includes the 2048-key first row.
- for(int len:{2049,2050,4095,4096,4097,8192,8193,16384,16385,32768,32769,65536,65537,131072}){
+ for(int len:{2049,2050,4095,4096,4097,8192,8193,16384,16385,32768,32769,65536,65537,131072,131073,196608,262143,262144}){
+  if(len>C)continue;
   int stride=4096<<bucket_id(len);
   for(int n:{1,2}){
    pos.put({len-n});sync();
