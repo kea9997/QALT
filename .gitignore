@@ -111,3 +111,17 @@ __pycache__/
 *.pt
 *.ico
 /eagle/*.json
+
+!/nano/start.sh
+!/nano/compare/
+!/nano/compare/*.json
+!/docs/assets/
+!/docs/assets/*.svg
+!/docs/assets/*.gif
+!/docs/index.html
+!/docs/site.css
+!/docs/site.js
+!/docs/.nojekyll
+!/.github/workflows/
+!/.github/workflows/nano.yml
+!/docs/results.js

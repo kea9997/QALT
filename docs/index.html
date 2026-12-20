@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QALT · Local inference on NVIDIA GPUs</title>
+<meta name="description" content="Run DeepSeek, Qwen and Mistral Nano locally. Choose a Windows laptop or a dual RTX 3090 workstation and explore the benchmarks.">
+<meta name="theme-color" content="#f5f7ff">
+<link rel="icon" href="assets/qalt.svg" type="image/svg+xml">
+<link rel="stylesheet" href="site.css">
+<script src="results.js" defer></script>
+<script src="site.js" defer></script>
+</head>
+<body>
+<header><nav class="wrap" aria-label="Main">
+<a class="brand" href="#home"><img src="assets/qalt.svg" width="36" height="36" alt="">QALT</a>
+<div class="links">
+<a href="#setup" data-ko="설치">Install</a>
+<a href="#results" data-ko="실측 결과">Benchmarks</a>
+<a data-doc="README.md" href="https://github.com/kea9997/QALT#readme" data-ko="문서">Docs</a>
+</div>
+<button class="lang" type="button" id="lang">한국어</button>
+<a class="github" href="https://github.com/kea9997/QALT">GitHub ↗</a>
+</nav></header>
+<main id="home">
+<section class="wrap hero">
+<div>
+<a class="version" href="https://github.com/kea9997/QALT/releases/tag/v1.4.0"><span>v1.4.0</span> <b data-ko="Nano 스트리밍과 도구 호출 ↗">Nano streaming &amp; tools ↗</b></a>
+<h1><span data-ko="내 GPU로">Bigger models.</span><br><em data-ko="더 큰 모델을.">On your GPUs.</em></h1>
+<p data-ko="QALT는 NVIDIA GPU용 로컬 추론 엔진입니다. VRAM 24GB 노트북에서 223GB DeepSeek를 실행하거나 RTX 3090 두 장으로 Nano의 128K 문맥을 활용하세요.">Run a 223 GB DeepSeek model on a 24 GB laptop GPU with RAM and NVMe offload. Or give Mistral Nano a 128K context window on two RTX 3090s.</p>
+<div class="actions"><a class="cta" href="#setup" data-ko="설치 시작하기 →">Get started →</a><a href="#results" data-ko="성능 비교 ↓">Compare speeds ↓</a></div>
+</div>
+<figure><img src="assets/stack.svg" alt="QALT" width="660" height="540"><figcaption>CUDA 13 &nbsp; / &nbsp; RTX 3090 × 2</figcaption></figure>
+</section>
+<div class="band"><div class="wrap stats">
+<div><strong>24 GB</strong><span data-ko="DeepSeek 실측 노트북 VRAM">Laptop VRAM · DeepSeek</span></div>
+<div><strong>128K</strong><span data-ko="Nano 입력과 출력의 합">Nano context · input + output</span></div>
+<div><strong>150.1 <small>tok/s</small></strong><span data-ko="Nano 생성 · 128K 코드 검색">Nano decode · 128K code lookup</span></div>
+</div></div>
+<section class="wrap block" id="setup">
+<div class="eyebrow" data-ko="01 / 설치">01 / INSTALL</div>
+<h2 data-ko="어떤 환경에서 실행할까요?">Choose your setup.</h2>
+<div class="install">
+<div class="choices" id="pick">
+<button data-target="nano" aria-pressed="true"><span>Linux · 2 × RTX 3090</span>Mistral Nano 95B</button>
+<button data-target="windows" aria-pressed="false"><span>Windows · NVIDIA RTX</span>DeepSeek &amp; Qwen</button>
+<button data-target="deepseek" aria-pressed="false"><span>Linux · 2 × RTX 3090</span>DeepSeek V4.1 Flash</button>
+</div>
+<div class="terminal" aria-live="polite">
+<div class="bar"><span id="shell">BASH</span><button id="copy" type="button" data-ko="복사">Copy</button></div>
+<pre><code id="commands">git clone https://github.com/kea9997/QALT.git
+cd QALT
+bash nano/start.sh</code></pre>
+<p id="note">Linux x86-64 · CUDA 13.2 · Python 3.11+. Place the IQ3_XXS GGUF and MTP head in models/ before launch.</p>
+<a id="guide" href="https://github.com/kea9997/QALT/blob/main/nano/README.md#build-and-run" data-ko="준비물과 설치 안내 ↗">Requirements &amp; full guide ↗</a>
+</div>
+</div>
+</section>
+<section id="results" class="wrap block">
+<div class="eyebrow" data-ko="02 / 실측 결과">02 / BENCHMARKS</div>
+<h2 data-ko="같은 모델과 두 GPU로 비교했습니다.">One model. Same two GPUs.</h2>
+<p data-ko="Nano 95B IQ3_XXS · RTX 3090 24GB 두 장 · 입력 토큰 동일 · 128토큰 강제 생성 · 문맥 128K">Nano 95B IQ3_XXS · 2 × RTX 3090 24 GB · identical input tokens · 128 forced output tokens · 128K context</p>
+<div class="controls">
+<div class="switch" id="metric"><button data-m="1" aria-pressed="true" data-ko="생성">Decode</button><button data-m="0" aria-pressed="false" data-ko="프리필">Prefill</button></div>
+<label><span data-ko="입력 길이">Prompt</span> <select id="length"><option value="512">512</option><option value="4096">4,096</option><option value="16384" selected>16,384</option><option value="130944">130,944</option></select></label>
+</div>
+<div id="bars" aria-live="polite"></div>
+<p id="sample"></p>
+<p class="fine" data-ko="기본 CUDA 커널을 선택한 로컬 llama.cpp 빌드와 QALT를 비교했습니다. MTP에는 별도 가중치가 필요합니다. 수치는 엔진별 내부 처리량이며 응답 품질을 평가하지 않습니다.">The reference is a local llama.cpp build with standard CUDA kernels selected. MTP uses an additional draft head. These are engine-reported throughput measurements. Output quality was not scored.</p>
+<a class="more" href="https://github.com/kea9997/QALT/blob/main/docs/NANO_COMPARE.md" data-ko="측정 조건과 원본 데이터 ↗">Method &amp; raw results ↗</a>
+</section>
+</main>
+<footer><div class="wrap"><a class="brand" href="#home"><img src="assets/qalt.svg" width="30" height="30" alt="">QALT</a>
+<a href="https://github.com/kea9997/QALT/blob/main/LICENSE">MIT</a>
+<a href="https://github.com/kea9997/QALT/releases">Releases ↗</a>
+<a href="https://github.com/kea9997/QALT/issues">Issues ↗</a>
+</div></footer>
+</body>
+</html>

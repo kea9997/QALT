@@ -1,19 +1,83 @@
-"""Loopback, one request at a time, text-only greedy QALT server."""
+"""Loopback, one request at a time, streaming greedy QALT server."""
 
 import argparse
 import json
+import os
+import secrets
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 if __package__:
+    from .chat import Result, dump, encode
     from .engine import Engine
 else:
+    from chat import Result, dump, encode
     from engine import Engine
 
 alias = "mistral-5-nano-uncensored"
 
 
 class Handler(BaseHTTPRequestHandler):
+    streaming = False
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(120)
+
+    def event(self, record):
+        self.wfile.write(("data: " + dump(record) + "\n\n").encode())
+
+    def fail(self, reason, code):
+        data = {"error": {"message": str(reason), "code": code}}
+        if self.streaming:
+            self.event(data)
+            self.wfile.write(b"data: [DONE]\n\n")
+        else:
+            self.send_json(data, code)
+
+    def loan(self, data):
+        # Opt-in, loopback only. Never interpret a public chat API key as admin access.
+        key = getattr(self.server, "vram_key", "")
+        if (
+            not key
+            or self.client_address[0] != "127.0.0.1"
+            or not secrets.compare_digest(
+                self.headers.get("Authorization", "").encode(),
+                ("Bearer " + key).encode(),
+            )
+        ):
+            return self.fail("VRAM control unavailable", 403)
+        target = data["reserve_mib"]
+        if target is None:
+            target = 0
+        if type(target) is not int or not 0 <= target <= 18000:
+            raise ValueError("reserve_mib must be 0..18000")
+        if target:
+            with open("/proc/meminfo") as f:
+                free = next(
+                    int(line.split()[1])
+                    for line in f
+                    if line.startswith("MemAvailable:")
+                )
+            if free < (target + 8192) * 1024:
+                return self.fail("insufficient system RAM", 409)
+        try:
+            free, lent = self.model.lend(target)
+        except RuntimeError:
+            if target:
+                self.model.lend(0)
+            return self.fail("could not change VRAM allocation", 409)
+        self.server.lent = lent >> 20
+        self.send_json(
+            {
+                "status": "ok",
+                "peer": True,
+                "vram_free_mib": free,
+                "lent": self.server.lent,
+            }
+        )
+
     @property
     def model(self):
         return self.server.model
@@ -42,40 +106,59 @@ class Handler(BaseHTTPRequestHandler):
                     "dflash2": model.flash,
                     "draft_width": model.width if model.flash else None,
                     "max_context": 131072,
+                    "streaming": True,
+                    "tools": True,
+                    "lent": getattr(self.server, "lent", 0),
                 }
             )
         if self.path == "/v1/models":
-            return self.send_json({"object": "list", "data": [{"id": alias, "object": "model"}]})
+            return self.send_json(
+                {
+                    "object": "list",
+                    "data": [
+                        {"id": alias, "object": "model", "context_length": 131072}
+                    ],
+                }
+            )
         if self.path == "/props":
             return self.send_json({"default_generation_settings": {"n_ctx": 131072}})
         self.send_error(404)
 
     def do_POST(self):
         model = self.model
-        if self.path != "/v1/chat/completions":
+        if self.path not in ("/v1/chat/completions", "/v1/vram"):
             return self.send_error(404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 2097152:
+            if self.headers.get("Transfer-Encoding") or not 0 < length <= 2097152:
                 raise ValueError("invalid body length")
             data = json.loads(self.rfile.read(length))
+            if not isinstance(data, dict):
+                raise TypeError("expected a JSON object")
+            if self.path == "/v1/vram":
+                return self.loan(data)
+            stream = data.get("stream", False)
+            opts = data.get("stream_options") or {}
             if (
-                not isinstance(data, dict)
-                or data.get("stream")
-                or data.get("tools")
-                or data.get("temperature", 0) != 0
+                not isinstance(stream, bool)
+                or not isinstance(opts, dict)
+                or data.get("n", 1) != 1
             ):
-                raise ValueError("only nonstreaming text at temperature 0 is supported")
+                raise ValueError("expected one completion and boolean stream")
             if data.get("model", alias) != alias:
                 raise ValueError("unknown model")
-            messages = data["messages"]
-            if not isinstance(messages, list) or any(
-                not isinstance(m, dict) or not isinstance(m.get("content"), str) for m in messages
-            ):
-                raise ValueError("expected a list of text messages")
-            ids = model.tok.chat(messages)
-            limit = int(data.get("max_tokens", 4096))
-            budget = max(0, min(int(data.get("reasoning_budget_tokens", 1024)), limit // 3))
+            if data.get("temperature", 0) not in (0, None):
+                raise ValueError("only greedy decoding (temperature 0) is supported")
+            ids, allowed, kind = encode(model.tok, data)
+            limit = data.get("max_completion_tokens", data.get("max_tokens", 4096))
+            if type(limit) is not int or limit < 1:
+                raise ValueError("expected a positive token limit")
+            limit = min(limit, 131072 - len(ids))
+            budget = max(
+                0, min(int(data.get("reasoning_budget_tokens", 1024)), limit // 3)
+            )
+            if data.get("reasoning_effort") in ("none", "off", "minimal"):
+                budget = 0
             mtp = data.get("mtp", model.mtp)
             if not isinstance(mtp, bool):
                 raise TypeError("mtp must be boolean")
@@ -93,55 +176,104 @@ class Handler(BaseHTTPRequestHandler):
             cache = data.get("prefix_cache", not model.flash)
             if not isinstance(cache, bool) or (cache and model.flash):
                 raise ValueError("prefix_cache requires MTP or plain mode")
+            base = {
+                "id": "chatcmpl-" + uuid.uuid4().hex,
+                "created": int(time.time()),
+                "model": alias,
+            }
+
+            def chunk(delta, finish=None):
+                if stream:
+                    self.event(
+                        dict(
+                            base,
+                            object="chat.completion.chunk",
+                            choices=[
+                                {"index": 0, "delta": delta, "finish_reason": finish}
+                            ],
+                        )
+                    )
+
+            result = Result(model.tok, allowed, chunk)
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.streaming = True
+                chunk({"role": "assistant", "content": ""})
             original = model.width
             try:
                 model.width = width
                 output, s = model.generate(
-                    ids, limit, mtp or flash, budget=budget, prefix_cache=cache
+                    ids,
+                    limit,
+                    mtp or flash,
+                    budget=budget,
+                    prefix_cache=cache,
+                    emit=result.add,
                 )
             finally:
                 model.width = original
-            answer = model.tok.decode(output).removesuffix("</s>").split("[/THINK]")[-1].strip()
-            if answer.startswith("[THINK]"):
-                answer = ""
-            if not answer:
-                raise ValueError("no visible answer within token budget")
-            record = {
-                "id": "native-" + str(time.time_ns()),
-                "object": "chat.completion",
-                "created": int(time.time()),
-                "model": alias,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": answer},
-                        "finish_reason": "stop" if output[-1] == 2 else "length",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": len(ids),
-                    "prompt_tokens_details": {"cached_tokens": s["cached_tokens"]},
-                    "completion_tokens": len(output),
-                    "total_tokens": len(ids) + len(output),
-                },
-                "timings": dict(
-                    s,
-                    prompt_per_second=s["pp"],
-                    predicted_per_second=s["tg"],
-                    backend="qalt-native",
-                    tensor_prefill=model.fast,
-                    mtp=mtp,
-                    dflash2=flash,
-                    draft_width=width if flash else None,
-                ),
+            msg, finish = result.finish(output[-1] == 2, kind)
+            usage = {
+                "prompt_tokens": len(ids),
+                "prompt_tokens_details": {"cached_tokens": s["cached_tokens"]},
+                "completion_tokens": len(output),
+                "completion_tokens_details": {"reasoning_tokens": result.reasoning},
+                "total_tokens": len(ids) + len(output),
             }
-            self.send_json(record)
-        except (KeyError, IndexError, ValueError, TypeError, AttributeError) as e:
-            self.send_json({"error": str(e)}, 400)
-        except (BrokenPipeError, ConnectionResetError):
+            timing = dict(
+                s,
+                prompt_per_second=s["pp"],
+                predicted_per_second=s["tg"],
+                backend="qalt-native",
+                tensor_prefill=model.fast,
+                mtp=mtp,
+                dflash2=flash,
+                draft_width=width if flash else None,
+            )
+            print(
+                f"Nano {len(ids)} in {len(output)} out · {s['pp']:.1f} PP {s['tg']:.1f} TG · {finish}",
+                flush=True,
+            )
+            if stream:
+                chunk({}, finish)
+                if opts.get("include_usage"):
+                    self.event(
+                        dict(
+                            base,
+                            object="chat.completion.chunk",
+                            choices=[],
+                            usage=usage,
+                            timings=timing,
+                        )
+                    )
+                self.wfile.write(b"data: [DONE]\n\n")
+            else:
+                self.send_json(
+                    dict(
+                        base,
+                        object="chat.completion",
+                        choices=[{"index": 0, "message": msg, "finish_reason": finish}],
+                        usage=usage,
+                        timings=timing,
+                    )
+                )
+        except (
+            KeyError,
+            IndexError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            RecursionError,
+        ) as e:
+            self.fail(e, 400)
+        except (ConnectionError, TimeoutError):
             pass
         except RuntimeError as e:
-            self.send_json({"error": str(e)}, 500)
+            self.fail(e, 500)
             raise SystemExit(1)
 
 
@@ -178,6 +310,10 @@ def main():
     )
     with HTTPServer((args.host, args.port), Handler) as server:
         server.model = model
+        server.vram_key = (
+            os.environ.get("QALT_VRAM_KEY", "") if args.host == "127.0.0.1" else ""
+        )
+        print(f"Listening on http://{args.host}:{args.port}/v1", flush=True)
         server.serve_forever()
 
 

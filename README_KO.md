@@ -7,6 +7,8 @@
 
 # QALT
 
+[![QALT · DeepSeek, Qwen, Mistral Nano](docs/assets/banner.svg)](https://kea9997.github.io/QALT/?lang=ko)
+
 **VRAM 24GB 노트북에서 223GB DeepSeek를 실행하고, RTX 3090 두 장으로 Mistral Nano의 128K 문맥을 활용하세요.**
 
 QALT는 NVIDIA GPU용 로컬 추론 엔진입니다. 노트북에서는 VRAM과 시스템 RAM, NVMe를 함께 써서 대형 모델을 구동합니다. 듀얼 RTX 3090에서 Nano는 [130,944토큰 분량의 CUDA 코드](nano/README.md#controlled-ab-results)에서 지정한 상수를 찾아 **150.1 tok/s**로 답을 생성했습니다.
@@ -17,7 +19,7 @@ QALT는 NVIDIA GPU용 로컬 추론 엔진입니다. 노트북에서는 VRAM과 
 | **Mistral Nano 95B**로 128K 문맥에서 긴 코드 다루기 | 리눅스 · RTX 3090 24GB 2장 | [Nano 설치](nano/README.md#build-and-run) |
 | **DeepSeek V4.1 Flash 1214**를 두 GPU에서 실행하기 | 리눅스 · RTX 3090 24GB 2장 · RAM 128GB | [DeepSeek 설치](docs/LINUX_MULTIGPU.md#install-or-update) |
 
-[하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [Nano v1.3.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.3.0-nano)
+[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [엔진 비교](docs/NANO_COMPARE.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.4.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
 
 <a id="qalt의-작동-방식"></a>
 
@@ -26,7 +28,17 @@ QALT는 NVIDIA GPU용 로컬 추론 엔진입니다. 노트북에서는 VRAM과 
 - **SSD 접근을 줄입니다.** 자주 쓰는 전문가 가중치를 VRAM과 RAM에 남겨 두고, 필요한 나머지 가중치는 GPU가 연산하는 동안 읽습니다. [Qwen3.8 실측](#같은-엔진에서-실행한-다른-두-모델)에서는 모든 전문가가 메모리에 들어가 추론 중 SSD에서 읽은 전문가 가중치가 **0바이트**였습니다.
 - **128K 코드 검색 과제에서 생성 속도가 36.6% 올랐습니다.** Nano의 생성 속도는 Wave 3에서 109.9 tok/s, Wave 4에서 150.1 tok/s였습니다. [비교 시험 14건](nano/README.md#controlled-ab-results)에서 두 버전이 그리디 디코딩으로 생성한 1,853개 토큰이 모두 일치했습니다.
 - **다른 앱과 GPU 메모리를 나눠 씁니다.** Windows에서는 유휴 상태가 되면 모델을 내리고 다음 API 요청이 들어올 때 다시 올립니다. 리눅스에서는 [Nano의 Python API](nano/README.md#build-and-run)로 요청 사이에 가중치 일부를 RAM으로 옮겼다가 복구할 수 있습니다.
-- **기존 에이전트를 연결할 수 있습니다.** Windows 서버는 OpenAI·Anthropic 호환 API로 스트리밍과 병렬 도구 호출을 지원합니다. Nano 독립 서버는 OpenAI 형식의 [텍스트 응답](nano/README.md#build-and-run)을 한 번에 반환합니다.
+- **기존 에이전트를 연결할 수 있습니다.** Windows 서버는 OpenAI·Anthropic 호환 API로 스트리밍과 병렬 도구 호출을 지원합니다. 리눅스 Nano 서버도 [OpenAI 호환 스트리밍과 도구 호출](nano/README.md#streaming-and-tools)을 지원하며 Hermes에서 파일 읽기를 검증했습니다.
+
+### Nano v1.4.0 실행 예시
+
+[모델과 MTP 파일을 준비](nano/README.md#one-command-launcher)한 뒤 `bash nano/start.sh`를 실행하면 GPU를 감지하고 필요한 패키지와 CUDA 라이브러리를 준비한 다음 로컬 서버를 시작합니다.
+
+![Nano가 Python 함수와 테스트를 생성한 실제 응답 재생](docs/assets/nano.gif)
+
+실제 응답 스트림을 0.25배속으로 재생했습니다. 생성된 코드의 두 가지 검사를 모두 통과했습니다. [영상 다운로드](https://github.com/kea9997/QALT/releases/download/v1.4.0/QALT-Nano-demo.mp4)
+
+**16K 입력에서 생성 속도**는 QALT + MTP 144.68 tok/s, QALT 125.26 tok/s, 로컬 llama.cpp 76.82 tok/s였습니다. 같은 입력에서 128토큰을 강제 생성한 3회 중앙값입니다. [프리필 및 128K 비교 결과](docs/NANO_COMPARE.md)
 
 <details>
 <summary>Windows 엔진의 메모리 관리, 토큰 생성, 도구 호출 원리</summary>

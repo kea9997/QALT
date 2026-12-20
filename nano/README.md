@@ -19,32 +19,75 @@ Use prefix caching for repeated prompts or lend VRAM to another application betw
 
 ## Build and run
 
-Use Linux x86-64, two 24 GB RTX 3090s, CUDA 13.2 with cuBLAS, a compatible NVIDIA driver, a C++17 host compiler, Python 3.11+ and `regex`. Run from the repository root. Supply the target GGUF and matching MTP head separately. The loader checks both tensor layouts.
+Use Linux x86-64, two 24 GB RTX 3090s, CUDA 13.2 with cuBLAS, a compatible NVIDIA driver, a C++17 compiler and Python 3.11+ with venv and pip. Run commands from the repository root.
+
+### One-command launcher
+
+Supply the target GGUF and matching MTP head separately. Put the two files in `models/` using the names below or set the environment variables to their locations. The launcher downloads the Python package `regex` into `nano/.venv` on first use. It does not install drivers or download model weights.
 
 ```bash
-export CUDA_HOME=/usr/local/cuda-13.2
-export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$CUDA_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-python3 -m pip install regex
-bash nano/build.sh
-
 export NANO_MODEL_PATH="$PWD/models/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS.gguf"
 export NANO_MTP_PATH="$PWD/models/mtp.gguf"
-python3 nano/endpoint.py --model-path "$NANO_MODEL_PATH" --mtp-path "$NANO_MTP_PATH"
+bash nano/start.sh
 ```
 
-`build.sh` defaults to `/usr/local/cuda` and writes `nano/libnano.so`. Pass an output path as its first argument. Set `NVCC_PREPEND_FLAGS=-DNANO_PROFILE` for a build with three extra profiling functions.
+The launcher detects CUDA and picks the two RTX 3090s with the most free VRAM. It assigns the card with more headroom to logical GPU 1. The automatic check requires 23,000 and 23,500 MiB free respectively. Set `CUDA_VISIBLE_DEVICES` to select your own pair and take responsibility for free memory. Set `CUDA_HOME` if your toolkit is outside the detected locations.
 
-The single-request server listens on `127.0.0.1:18196` by default. It exposes `/health`, `/v1/models` and OpenAI-compatible `/v1/chat/completions` for non-streaming text at temperature 0. Keep the unauthenticated server on a trusted interface when setting `--host` and `--port`. Prompt and output together must fit the context.
+- `bash nano/start.sh --build-only` runs the CPU tests and rebuilds the shared library without loading weights. Subsequent launches reuse the library until its sources change.
+- `bash nano/start.sh --no-mtp` runs the target alone. The model loader checks tensor names, shapes and layout.
+- For a manual build, run `python3 -m pip install regex`, `bash nano/build.sh` and `python3 nano/endpoint.py` with the same model variables. Add the CUDA `lib64` or `lib` directory to `LD_LIBRARY_PATH` if needed. Use `NVCC_PREPEND_FLAGS=-DNANO_PROFILE` for profiling builds.
+
+### Streaming and tools
+
+The single-request server listens on `127.0.0.1:18196` by default. Keep it on loopback. Chat has no built-in authentication. Check readiness at `/health` and the model ID at `/v1/models`. A request and its response share the 131,072-token window.
 
 ```bash
-curl -s http://127.0.0.1:18196/v1/chat/completions \
+curl -N http://127.0.0.1:18196/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"mistral-5-nano-uncensored","messages":[{"role":"user","content":"What is 6 times 7?"}],"temperature":0,"max_tokens":128}'
+  -d '{"model":"mistral-5-nano-uncensored","messages":[{"role":"user","content":"What is 6 times 7?"}],"temperature":0,"max_tokens":128,"stream":true,"stream_options":{"include_usage":true}}'
 ```
+
+Omit `stream` for a single JSON reply with timings. The streaming endpoint sends UTF-8 text as server-sent events, a finish reason, optional usage and timing data, then `[DONE]`. An error after streaming begins appears in an `error` event payload. The server uses greedy decoding. Set temperature to zero. JSON object and JSON schema requests guide the model. Validate returned data in your client.
+
+For **Hermes**, use the custom OpenAI-compatible provider with base URL `http://127.0.0.1:18196/v1` and model `mistral-5-nano-uncensored`. A one-off check from a directory containing a harmless `ticket.txt` is enough to test a real read-only tool.
+
+```bash
+hermes chat --oneshot -Q -t file --provider custom \
+  --base-url http://127.0.0.1:18196/v1 --api-key local \
+  --model mistral-5-nano-uncensored -q 'Read ticket.txt with read_file and return only its contents.'
+```
+
+For a custom agent, send OpenAI function definitions in `tools` with `tool_choice` set to `auto` or `none`. Only act on complete calls with `finish_reason` equal to `tool_calls`. Validate the arguments and authorize each action in the client. Append the assistant message, then one `role: tool` message per call, in order, with the matching `tool_call_id` and text result. Submit that history to continue. The client runs tools. The public Nano server accepts text only and exposes Chat Completions. The Windows Anthropic API and host-specific worker scheduler are separate.
+
+### Sharing GPU memory
+
+Between requests, Python callers can move expert weights from GPU 1 into host RAM with `Engine.lend(mib)`. The argument is a **free memory target** in MiB. Restore with `lend(0)`. The HTTP control is disabled by default. To enable it, set a private `QALT_VRAM_KEY` before starting on the default loopback host. Keep the key separate from the chat client.
+
+```python
+import json, os, urllib.request
+
+def reserve(mib):
+    req = urllib.request.Request(
+        "http://127.0.0.1:18196/v1/vram",
+        data=json.dumps({"reserve_mib": mib}).encode(),
+        headers={"Authorization": "Bearer " + os.environ["QALT_VRAM_KEY"],
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=120) as response:
+        return json.load(response)
+
+try:
+    print(reserve(18000))
+    # Run the other GPU workload here and wait for it to release memory.
+finally:
+    print(reserve(0))
+```
+
+The endpoint accepts 0–18,000 MiB. Keep system RAM available and expect slower responses while weights are on the host. Check that `lent` returns to zero after restoring. A separate image generator must manage its own work and release the GPU first.
+
+### Inference options
 
 - MTP is on by default. Use `--no-mtp` for the target alone or `--dflash2 --draft-width 3` for DFlash-2. Allowed widths are 1 (default), 3 and 7. DFlash-2 disables prefix caching.
 - Use `--exact-prefill` to disable fast tensor prefill. In MTP and plain modes, send `"prefix_cache": false` to disable prefix reuse for a request.
-- Python callers can use `Engine.lend(mib)` between requests to target free MiB on GPU 1 by moving expert weights to host memory. Call `lend(0)` to restore them. The return values are free MiB and bytes on loan.
 
 Explicit paths take precedence over environment variables. Defaults below are relative to the working directory for GGUF files and the module directory for the library and drafter.
 
@@ -56,6 +99,8 @@ Explicit paths take precedence over environment variables. Defaults below are re
 | `dflash_path` | `NANO_DFLASH_PATH` | `nano/tensor/model.safetensors` |
 
 ## Unit tests and benchmarks
+
+See the [matched llama.cpp comparison](../docs/NANO_COMPARE.md) for raw measurements and the optional throughput regression check.
 
 Stop the server before running GPU tests. The four standalone tests use synthetic inputs. The benchmark requires the model and MTP paths above.
 

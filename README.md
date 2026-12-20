@@ -7,6 +7,8 @@
 
 # QALT
 
+[![QALT · DeepSeek, Qwen, Mistral Nano](docs/assets/banner.svg)](https://kea9997.github.io/QALT/)
+
 **Run a 223 GB DeepSeek model on a 24 GB laptop GPU, or give Mistral Nano a 128K context window on two RTX 3090s.**
 
 QALT is a local inference engine for NVIDIA GPUs. On a laptop, it combines VRAM, system RAM and NVMe storage to fit large models. On two RTX 3090s, Nano generated **150.1 tok/s** when asked to [find a constant in 130,944 tokens of CUDA source](nano/README.md#controlled-ab-results).
@@ -17,14 +19,24 @@ QALT is a local inference engine for NVIDIA GPUs. On a laptop, it combines VRAM,
 | **Mistral Nano 95B** with a 128K context window and MTP | Linux · 2 × RTX 3090 24 GB | [Nano setup](nano/README.md#build-and-run) |
 | **DeepSeek V4.1 Flash 1214** on two GPUs | Linux · 2 × RTX 3090 24 GB · 128 GB RAM | [DeepSeek setup](docs/LINUX_MULTIGPU.md#install-or-update) |
 
-[Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [Nano v1.3.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.3.0-nano)
+[Website](https://kea9997.github.io/QALT/) · [Engine comparison](docs/NANO_COMPARE.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.4.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
 
 ## Why QALT
 
 - **Run models larger than VRAM.** QALT keeps frequently used experts in GPU and system memory. It reads the rest from NVMe while the GPU computes. In the [Qwen benchmark](#same-engine-two-more-model-families), all experts fit in memory, so inference needed **zero SSD reads for expert weights**.
 - **Speed up decoding at 128K.** On the code lookup task, Nano generated tokens **36.6% faster** with Wave 4 than with Wave 3. Across 14 [comparison cases](nano/README.md#controlled-ab-results), Wave 3 and Wave 4 produced the same 1,853 tokens with greedy decoding.
 - **Share the GPU with other apps.** The Windows tray frees VRAM when the model goes idle and reloads it on the next API request. On Linux, Nano’s [Python API](nano/README.md#build-and-run) can move some expert weights into RAM between requests and restore them later.
-- **Use your existing agent client.** The Windows server streams responses and supports parallel tool calls through OpenAI and Anthropic APIs. The standalone Nano server provides a [non-streaming text endpoint](nano/README.md#build-and-run) for OpenAI clients.
+- **Use your existing agent client.** The Windows server streams responses and supports parallel tool calls through OpenAI and Anthropic APIs. The Linux Nano server supports [OpenAI-compatible streaming and function calls](nano/README.md#streaming-and-tools), tested with Hermes.
+
+### Nano v1.4.0 in action
+
+[Prepare the model and MTP files](nano/README.md#one-command-launcher), then run `bash nano/start.sh`. The launcher detects the GPUs, prepares a Python environment, builds the CUDA library and starts the local server.
+
+![Real Nano response replay showing a Python function and two checks](docs/assets/nano.gif)
+
+Recorded stream replayed at 0.25× speed. Both generated assertions passed. [Download MP4](https://github.com/kea9997/QALT/releases/download/v1.4.0/QALT-Nano-demo.mp4)
+
+**At 16K input**, QALT + MTP generated 144.68 tok/s, plain QALT 125.26 tok/s and the local llama.cpp build 76.82 tok/s. Medians of three runs with identical input IDs and 128 forced output tokens. [Prefill and 128K comparison](docs/NANO_COMPARE.md)
 
 <details>
 <summary>How the Windows engine handles memory, decoding and tool calls</summary>
