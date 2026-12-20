@@ -2,22 +2,34 @@
 <p align="center">
   <a href="https://github.com/kea9997/QALT/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-ff2d87"></a>
   <a href="https://github.com/kea9997/QALT"><img alt="CUDA 13 sm_86 | sm_89 | sm_120" src="https://img.shields.io/badge/CUDA_13-sm__86_%7C_sm__89_%7C_sm__120-38f6d2"></a>
-  <a href="https://github.com/kea9997/QALT"><img alt="OpenAI and Anthropic API" src="https://img.shields.io/badge/API-OpenAI_%26_Anthropic-ff2d87"></a>
-  <a href="https://github.com/kea9997/QALT/blob/main/requirements.txt"><img alt="3 Runtime Deps" src="https://img.shields.io/badge/Runtime-3_deps-38f6d2"></a>
   <a href="https://github.com/kea9997/QALT"><img alt="Windows x64 + Linux dual RTX 3090" src="https://img.shields.io/badge/Platform-Windows_x64_%2B_Linux_dual_3090-7464c0"></a>
 </p>
 
 # QALT
 
-Run a **223 GB MoE model on one 24 GB laptop GPU**. QALT keeps frequently used expert weights in VRAM and RAM and reads the rest from NVMe. The Windows tray unloads the model when idle and keeps the local API listening.
+**Run a 223 GB DeepSeek model on a 24 GB laptop GPU, or give Mistral Nano a 128K context window on two RTX 3090s.**
 
-**[v1.2.0](https://github.com/kea9997/QALT/releases/tag/v1.2.0) · DeepSeek 1214** — Exact keeps all six routed experts by default. Opt-in Adaptive uses two to six during generation. Across 14 requests with reasoning enabled, average completion time fell from 19.99 to 14.14 seconds. A separate long coding request returned no answer. [Measurements and limitations](docs/BENCHMARKS.md#deepseek-1214-v120)
+QALT is a local inference engine for NVIDIA GPUs. On a laptop, it combines VRAM, system RAM and NVMe storage to fit large models. On two RTX 3090s, Nano generated **150.1 tok/s** when asked to [find a constant in 130,944 tokens of CUDA source](nano/README.md#controlled-ab-results).
 
-[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Hardware](#what-runs-on-your-hardware) · [Connect agents](#connect-agents--tools) · [Linux dual RTX 3090](docs/LINUX_MULTIGPU.md) · [Mistral Nano (dual 3090)](nano/README.md)
+| What do you want to run? | Tested setup | Start here |
+|---|---|---|
+| **DeepSeek V4.1 Flash or Qwen3.8 Flash-Next** with a local chat UI and agent APIs | Windows · RTX 5090 Laptop 24 GB · 64 GB RAM · 2 NVMe drives | [Windows setup](#quick-start) |
+| **Mistral Nano 95B** with a 128K context window and MTP | Linux · 2 × RTX 3090 24 GB | [Nano setup](nano/README.md#build-and-run) |
+| **DeepSeek V4.1 Flash 1214** on two GPUs | Linux · 2 × RTX 3090 24 GB · 128 GB RAM | [DeepSeek setup](docs/LINUX_MULTIGPU.md#install-or-update) |
+
+[Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [Nano v1.3.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.3.0-nano)
 
 ## Why QALT
 
-In an earlier Fast benchmark, only **44.5%** of DeepSeek’s experts fit in VRAM and pinned RAM. On the Korean workload, **97.4%** of expert requests hit VRAM. The difference comes from which experts the router uses repeatedly.
+- **Run models larger than VRAM.** QALT keeps frequently used experts in GPU and system memory. It reads the rest from NVMe while the GPU computes. In the [Qwen benchmark](#same-engine-two-more-model-families), all experts fit in memory, so inference needed **zero SSD reads for expert weights**.
+- **Speed up decoding at 128K.** On the code lookup task, Nano generated tokens **36.6% faster** with Wave 4 than with Wave 3. Across 14 [comparison cases](nano/README.md#controlled-ab-results), Wave 3 and Wave 4 produced the same 1,853 tokens with greedy decoding.
+- **Share the GPU with other apps.** The Windows tray frees VRAM when the model goes idle and reloads it on the next API request. On Linux, Nano’s [Python API](nano/README.md#build-and-run) can move some expert weights into RAM between requests and restore them later.
+- **Use your existing agent client.** The Windows server streams responses and supports parallel tool calls through OpenAI and Anthropic APIs. The standalone Nano server provides a [non-streaming text endpoint](nano/README.md#build-and-run) for OpenAI clients.
+
+<details>
+<summary>How the Windows engine handles memory, decoding and tool calls</summary>
+
+In an earlier Fast benchmark, **44.5%** of DeepSeek’s experts fit in VRAM and pinned RAM. On the Korean workload, **97.4%** of expert requests hit VRAM because the router repeatedly selected the same experts.
 
 ```mermaid
 flowchart LR
@@ -36,16 +48,19 @@ flowchart LR
 - **Two native APIs.** OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` support streaming and parallel tool calls. The client executes the tools.
 - **Windows tray and [EN/KO dashboard](http://127.0.0.1:8089/).** Watch live VRAM, RAM and NVMe activity. The animated HUD shows the last completed turn’s MTP acceptance and expert hit rate. A new request wakes the sleeping model.
 
+</details>
+
 ## Benchmarks
 
-**ROG Zephyrus G16** · RTX 5090 Laptop 24 GB (`sm_120`) · Intel Core Ultra 9 285H · 64 GB DDR5 · Dual NVMe · 64K context
-
+**Windows test system** · **ROG Zephyrus G16** · RTX 5090 Laptop 24 GB (`sm_120`) · Intel Core Ultra 9 285H · 64 GB DDR5 · Dual NVMe · 64K context
 
 Decode excludes the first token. TTFT measures time to first token. Each row reports selected runs. Prompt content, routing policy and cache state matter.
 
 ### DeepSeek-V4.1-Flash-1214
 
 `IQ2_XXS-Engram-Q3_K` · full prefill · 65,536-token context
+
+In [QALT v1.2.0 for Windows](https://github.com/kea9997/QALT/releases/tag/v1.2.0), Exact keeps all six selected experts. Adaptive uses two to six during generation. Across 14 requests with reasoning enabled, Adaptive reduced mean completion time from 19.99 to **14.14 seconds**.
 
 | Workload | Exact (default) | Adaptive (opt-in) |
 |---|---:|---:|
@@ -98,7 +113,7 @@ The GB labels above use binary units (GiB) for model sizes. Qwen ran with `fast`
 
 ### Mistral Nano · Linux dual RTX 3090
 
-**NemoChonk-Nano-95B-A7B-IQ3_XXS** · [`nano/` native CUDA backend](nano/README.md) · Wave 4 · `sm_86` · 128K context + MTP
+**NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS** · [`nano/` native CUDA backend](nano/README.md) · Wave 4 · `sm_86` · 128K context + MTP
 
 | Case | Prefill PP (tok/s) | Decode TG (tok/s) |
 |---|---:|---:|
@@ -108,6 +123,8 @@ The GB labels above use binary units (GiB) for model sizes. Qwen ran with `fast`
 | `needle_32k` | 3,669.6 | 122.3 |
 | `needle_128k` | 3,299.5 | 132.1 |
 | `code_128k` | 2,798.7 | 150.1 |
+
+The `code_128k` task asks Nano to find a constant in CUDA source. Reading 130,944 input tokens took 46.8 seconds. The model generated 34 tokens. Decode speed measures only the interval after the first output token.
 
 In a separate live server test, Nano retrieved `L42-703` from a 130,944-token prompt at 3,311.4 tok/s prefill and 136.5 tok/s decode. It passed 8/8 Python coding tasks.
 
@@ -123,6 +140,8 @@ Sizing guidance for Windows x64. Only the last row describes the benchmark lapto
 | 24 GB | 64 GB | Dual | DeepSeek 1214 with striped experts or Qwen3.8 with resident experts. |
 
 ## Quick start
+
+These steps cover Windows. On Linux with two RTX 3090s, follow the [Mistral Nano](nano/README.md#build-and-run) or [DeepSeek 1214](docs/LINUX_MULTIGPU.md#install-or-update) guide. Download model weights separately.
 
 ### 1. Clone and build
 
@@ -321,6 +340,8 @@ For a paired test, start a dedicated server with `.\qalt-server.cmd --port 8096 
 </details>
 
 ## Linux and multi-GPU
+
+**Mistral Nano 128K** has its own [CUDA backend and build instructions](nano/README.md). The commands below install **DeepSeek 1214**.
 
 For two 24 GB RTX 3090s, see [Linux installation and upgrades](docs/LINUX_MULTIGPU.md). Wave 3 `turbo` is the default, with `speed` and `split` available separately. Set `CUDA_HOME` to CUDA 13.2. On first install, [prepare the external model directory](linux3090/README.md#prepare-the-model) from seven GGUF shards after installing the acceleration assets.
 

@@ -2,7 +2,14 @@
 
 [English](../README.md) · [한국어](../README_KO.md) · [Engine options](../linux3090/README.md)
 
-The optional Linux command line runs DeepSeek V4.1 Flash 1214 on **two 24 GB RTX 3090s**. Wave 3 `turbo` is the default. `speed` distributes experts and `split` assigns 20 layers to each card. These engines build outside the checkout. **Zero Windows or RTX 5090 runtime or build files changed.** The Windows launcher, API and settings stay independent.
+Choose the model first. Each backend has its own build, model files and launch command. Both run on two 24 GB RTX 3090s and leave the Windows installation unchanged.
+
+| Model | What you can do | Setup |
+|---|---|---|
+| **Mistral Nano 95B** | Run 128K prompts with MTP, reuse prompt prefixes and lend VRAM between requests. | [Build the Nano server](../nano/README.md#build-and-run) |
+| **DeepSeek V4.1 Flash 1214** | Run the seven-shard model from the command line and choose how to divide the work between GPUs. | [Install DeepSeek](#install-or-update) |
+
+The rest of this guide covers **DeepSeek 1214**. Wave 3 `turbo` is the default. Choose `speed` to distribute experts or `split` to assign 20 layers to each card. These engines build outside the checkout.
 
 ## Install or update
 

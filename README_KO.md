@@ -2,22 +2,36 @@
 <p align="center">
   <a href="https://github.com/kea9997/QALT/blob/main/LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-ff2d87"></a>
   <a href="https://github.com/kea9997/QALT"><img alt="CUDA 13 sm_86 | sm_89 | sm_120" src="https://img.shields.io/badge/CUDA_13-sm__86_%7C_sm__89_%7C_sm__120-38f6d2"></a>
-  <a href="https://github.com/kea9997/QALT"><img alt="OpenAI and Anthropic API" src="https://img.shields.io/badge/API-OpenAI_%26_Anthropic-ff2d87"></a>
-  <a href="https://github.com/kea9997/QALT/blob/main/requirements.txt"><img alt="3 Runtime Deps" src="https://img.shields.io/badge/Runtime-3_deps-38f6d2"></a>
   <a href="https://github.com/kea9997/QALT"><img alt="Windows x64 + Linux dual RTX 3090" src="https://img.shields.io/badge/Platform-Windows_x64_%2B_Linux_dual_3090-7464c0"></a>
 </p>
 
 # QALT
 
-**24 GB 노트북 GPU 한 장으로 223 GB MoE 모델을 실행합니다.** 자주 쓰는 전문가 가중치는 VRAM과 RAM에 두고 나머지는 NVMe에서 읽습니다. Windows 트레이는 유휴 시 모델을 내려 VRAM을 반환하고 다음 API 요청을 기다립니다.
+**VRAM 24GB 노트북에서 223GB DeepSeek를 실행하고, RTX 3090 두 장으로 Mistral Nano의 128K 문맥을 활용하세요.**
 
-**[v1.2.0](https://github.com/kea9997/QALT/releases/tag/v1.2.0) · DeepSeek 1214** — 기본 정밀 모드(Exact)는 전문가 6개를 유지합니다. 선택형 동적 모드(Adaptive)는 생성 중 2~6개를 사용합니다. 추론을 켠 14건의 평균 완료 시간은 19.99초에서 14.14초로 줄었습니다. 별도 장문 코드 요청은 답변을 내지 못했습니다. [측정 조건과 한계](docs/BENCHMARKS.md#deepseek-1214-v120)
+QALT는 NVIDIA GPU용 로컬 추론 엔진입니다. 노트북에서는 VRAM과 시스템 RAM, NVMe를 함께 써서 대형 모델을 구동합니다. 듀얼 RTX 3090에서 Nano는 [130,944토큰 분량의 CUDA 코드](nano/README.md#controlled-ab-results)에서 지정한 상수를 찾아 **150.1 tok/s**로 답을 생성했습니다.
 
-[빠른 시작](#빠른-시작) · [벤치마크](#벤치마크) · [하드웨어 선택](#하드웨어-선택) · [에이전트 연결](#에이전트와-도구-연결) · [리눅스 RTX 3090 두 장](docs/LINUX_MULTIGPU.md) · [Mistral Nano (RTX 3090 두 장)](nano/README.md)
+| 사용 목적 | 실측 환경 | 설치 안내 |
+|---|---|---|
+| **DeepSeek V4.1 Flash 또는 Qwen3.8 Flash-Next**로 채팅하고 에이전트 연결하기 | Windows · RTX 5090 Laptop 24GB · RAM 64GB · NVMe 2개 | [Windows 설치](#빠른-시작) |
+| **Mistral Nano 95B**로 128K 문맥에서 긴 코드 다루기 | 리눅스 · RTX 3090 24GB 2장 | [Nano 설치](nano/README.md#build-and-run) |
+| **DeepSeek V4.1 Flash 1214**를 두 GPU에서 실행하기 | 리눅스 · RTX 3090 24GB 2장 · RAM 128GB | [DeepSeek 설치](docs/LINUX_MULTIGPU.md#install-or-update) |
 
-## QALT의 작동 방식
+[하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [Nano v1.3.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.3.0-nano)
 
-이전 Fast 측정에서는 DeepSeek 전문가 전체의 **44.5%**만 VRAM과 고정 RAM에 상주시킬 수 있었습니다. 그런데 한국어 생성 중에는 전문가 요청의 **97.4%**를 VRAM에서 처리했습니다. 라우터가 자주 선택하는 전문가를 GPU에 남겨 둔 덕분입니다.
+<a id="qalt의-작동-방식"></a>
+
+## QALT의 장점
+
+- **SSD 접근을 줄입니다.** 자주 쓰는 전문가 가중치를 VRAM과 RAM에 남겨 두고, 필요한 나머지 가중치는 GPU가 연산하는 동안 읽습니다. [Qwen3.8 실측](#같은-엔진에서-실행한-다른-두-모델)에서는 모든 전문가가 메모리에 들어가 추론 중 SSD에서 읽은 전문가 가중치가 **0바이트**였습니다.
+- **128K 코드 검색 과제에서 생성 속도가 36.6% 올랐습니다.** Nano의 생성 속도는 Wave 3에서 109.9 tok/s, Wave 4에서 150.1 tok/s였습니다. [비교 시험 14건](nano/README.md#controlled-ab-results)에서 두 버전이 그리디 디코딩으로 생성한 1,853개 토큰이 모두 일치했습니다.
+- **다른 앱과 GPU 메모리를 나눠 씁니다.** Windows에서는 유휴 상태가 되면 모델을 내리고 다음 API 요청이 들어올 때 다시 올립니다. 리눅스에서는 [Nano의 Python API](nano/README.md#build-and-run)로 요청 사이에 가중치 일부를 RAM으로 옮겼다가 복구할 수 있습니다.
+- **기존 에이전트를 연결할 수 있습니다.** Windows 서버는 OpenAI·Anthropic 호환 API로 스트리밍과 병렬 도구 호출을 지원합니다. Nano 독립 서버는 OpenAI 형식의 [텍스트 응답](nano/README.md#build-and-run)을 한 번에 반환합니다.
+
+<details>
+<summary>Windows 엔진의 메모리 관리, 토큰 생성, 도구 호출 원리</summary>
+
+이전 Fast 측정에서는 DeepSeek 전문가의 **44.5%**가 VRAM과 고정 RAM에 들어갔습니다. 한국어 생성 중에는 같은 전문가가 반복해서 선택돼 전문가 요청의 **97.4%**를 VRAM에서 처리했습니다.
 
 ```mermaid
 flowchart LR
@@ -36,15 +50,19 @@ flowchart LR
 - **두 가지 네이티브 API.** OpenAI `/v1/chat/completions`와 Anthropic `/v1/messages`에서 스트리밍과 병렬 도구 호출을 지원합니다. 도구 실행은 클라이언트가 담당합니다.
 - **윈도우 트레이와 [한영 대시보드](http://127.0.0.1:8089/).** VRAM·RAM·NVMe 상태를 실시간으로 확인할 수 있습니다. HUD는 애니메이션으로 직전 턴의 MTP 수락률과 전문가 캐시 적중률을 표시합니다. 대기 중 요청이 들어오면 모델이 자동으로 올라옵니다.
 
+</details>
+
 ## 벤치마크
 
-**ROG Zephyrus G16** · RTX 5090 Laptop 24 GB (`sm_120`) · Intel Core Ultra 9 285H · 64 GB DDR5 · NVMe 2개 · 64K 컨텍스트
+**Windows 실측 환경** · **ROG Zephyrus G16** · RTX 5090 Laptop 24 GB (`sm_120`) · Intel Core Ultra 9 285H · 64 GB DDR5 · NVMe 2개 · 64K 컨텍스트
 
 디코딩 속도에서는 첫 토큰을 제외했습니다. TTFT는 첫 토큰이 나올 때까지 걸린 시간입니다. 각 행은 개별 실행에서 뽑은 결과로, 입력과 라우팅 설정, 캐시 상태에 따라 달라집니다.
 
 ### DeepSeek-V4.1-Flash-1214
 
 `IQ2_XXS-Engram-Q3_K` · 전체 프리필 · 문맥 65,536토큰
+
+Windows용 QALT [v1.2.0](https://github.com/kea9997/QALT/releases/tag/v1.2.0)의 기본 정밀 모드(Exact)는 전문가 6개를 모두 사용합니다. 동적 모드(Adaptive)는 생성 중 2~6개를 선택합니다. 추론을 켠 14건에서 동적 모드를 사용했을 때 평균 완료 시간이 19.99초에서 **14.14초**로 줄었습니다.
 
 | 과제 | 정밀 (기본) | 동적 (선택) |
 |---|---:|---:|
@@ -97,7 +115,7 @@ flowchart LR
 
 ### Mistral Nano · 리눅스 RTX 3090 두 장
 
-**NemoChonk-Nano-95B-A7B-IQ3_XXS** · [`nano/` 네이티브 CUDA 백엔드](nano/README.md) · Wave 4 · `sm_86` · 128K 컨텍스트 + MTP
+**NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS** · [`nano/` 네이티브 CUDA 백엔드](nano/README.md) · Wave 4 · `sm_86` · 128K 컨텍스트 + MTP
 
 | 입력 | 프리필 PP (tok/s) | 생성 TG (tok/s) |
 |---|---:|---:|
@@ -107,6 +125,8 @@ flowchart LR
 | `needle_32k` | 3,669.6 | 122.3 |
 | `needle_128k` | 3,299.5 | 132.1 |
 | `code_128k` | 2,798.7 | 150.1 |
+
+`code_128k`는 CUDA 코드에서 상수를 찾는 과제입니다. 입력 130,944토큰을 읽는 데 46.8초가 걸렸고, 34토큰을 생성했습니다. 표의 생성 속도는 첫 토큰 이후 구간만 측정한 값입니다.
 
 별도 서버 테스트에서 130,944토큰 입력에 숨긴 `L42-703`을 정확히 찾았습니다. 프리필은 3,311.4 tok/s, 생성은 136.5 tok/s였으며 Python 코딩 과제 8개를 모두 통과했습니다.
 
@@ -122,6 +142,8 @@ Windows x64 기준 권장 구성입니다. 벤치마크에 사용한 노트북�
 | 24 GB | 64 GB | 2개 | DeepSeek 1214 전문가를 두 드라이브에 분산하거나 Qwen3.8 전문가를 메모리에 상주시킬 수 있습니다. |
 
 ## 빠른 시작
+
+아래 명령은 Windows용입니다. 리눅스에서 RTX 3090 두 장을 사용한다면 [Mistral Nano](nano/README.md#build-and-run) 또는 [DeepSeek 1214](docs/LINUX_MULTIGPU.md#install-or-update) 설치 안내로 이동하세요. 모델 파일은 별도로 준비해야 합니다.
 
 ### 1. 저장소 복제와 빌드
 
@@ -321,7 +343,9 @@ DeepSeek의 `balanced`와 `fast`는 답변을 생성할 때 전문가 6개 중 �
 
 ## 리눅스와 멀티 GPU
 
-RTX 3090 24 GB 두 장에서는 [리눅스 설치 및 업데이트 안내](docs/LINUX_MULTIGPU.md)를 따르세요. 기본 엔진은 Wave 3 `turbo`이며 `speed`와 `split`도 선택할 수 있습니다. CUDA 13.2 경로를 `CUDA_HOME`에 지정하세요. 처음 설치할 때는 가속 파일을 받은 뒤 [GGUF 7개로 외부 폴더를 준비](linux3090/README.md#prepare-the-model)하세요.
+**Mistral Nano 128K**는 [전용 CUDA 백엔드](nano/README.md)를 사용합니다. 아래 설치 명령은 **DeepSeek 1214**용입니다.
+
+[DeepSeek 설치 및 업데이트 안내](docs/LINUX_MULTIGPU.md)에서 준비물을 확인하세요. 기본 엔진은 Wave 3 `turbo`이며 `speed`와 `split`도 선택할 수 있습니다. CUDA 13.2 경로를 `CUDA_HOME`에 지정하세요. 처음 설치할 때는 가속 파일을 받은 뒤 [GGUF 7개로 외부 폴더를 준비](linux3090/README.md#prepare-the-model)하세요.
 
 ```bash
 export DEPLOY="$HOME/qalt-3090"

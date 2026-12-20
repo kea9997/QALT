@@ -2,9 +2,20 @@
 
 [English](../README.md) · [한국어](../README_KO.md) · [Linux multi-GPU](../docs/LINUX_MULTIGPU.md)
 
-**NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS** runs with a 131,072-token context, greedy decoding and an MTP head. The backend supports an optional DFlash-2 drafter, prefix caching and dynamic VRAM lending. The measured system used two RTX 3090s (`sm_86`), PCIe 4.0 x8 per card, no P2P and 300 W per GPU.
+**Read large codebases locally with a 128K context window on two 24 GB RTX 3090s.** QALT Native runs Mistral Nano 95B on Linux. The two cards in the test system used PCIe 4.0 ×8 each and ran without GPU peer access.
 
-All Nano code lives under `nano/`. It includes shared headers from `src/` unchanged. There are zero changes to the Windows/RTX 5090 build or runtime and the `linux3090/` DeepSeek 1214 files.
+[Build and run](#build-and-run) · [Reproduce the benchmarks](#unit-tests-and-benchmarks) · [Compare benchmark results](#controlled-ab-results)
+
+| Task · 130,944 input tokens | Input processing | Generation after the first token |
+|---|---:|---:|
+| Locate a constant in CUDA source · `code_128k` | 2,798.7 tok/s | **150.1 tok/s** |
+| Retrieve a hidden value · `needle_128k` | 3,299.5 tok/s | **132.1 tok/s** |
+
+With Wave 4, reading the CUDA prompt took **46.8 seconds** and the answer used **34 tokens**. Across all 14 [controlled comparisons](#controlled-ab-results), Wave 4 reproduced every greedy output token from Wave 3.
+
+**Test configuration** · `NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS` · MTP · 131,072 tokens shared by input and output · 300 W per GPU · `sm_86`.
+
+Use prefix caching for repeated prompts or lend VRAM to another application between requests with `Engine.lend(mib)`. The Nano build lives under `nano/` and uses shared headers from `src/`. You can install it independently of the Windows engine and the Linux DeepSeek build.
 
 ## Build and run
 
