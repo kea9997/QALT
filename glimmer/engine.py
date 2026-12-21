@@ -72,6 +72,7 @@ def rotary(ctx, dev):
 
 class Layer:
     def __init__(self, f, dev, i, ctx):
+        self.parallel = None
         self.i = i
         self.window = 2048 if i % 4 != 3 else 0
         self.k = torch.empty(ctx, 2, 128, device=dev, dtype=torch.half)
@@ -135,12 +136,17 @@ class Layer:
             )
             a = flash(q, self.k, self.v, cq, ck, self.window)
         x = norm(self.out(gate(z, a)), r, self.post, self.middle)
-        return norm(self.down(self.gu.swiglu(x)), r, self.end, self.next)
+        if info is not None and self.parallel is not None:
+            y = self.parallel(self, x)
+        else:
+            y = self.down(self.gu.swiglu(x))
+        return norm(y, r, self.end, self.next)
 
 
 class Stage:
     def __init__(self, f, dev, start, stop, ctx, taps):
         self.dev = dev
+        self.vocab = None
         self.first = start == 0
         self.last = stop == 52
         self.taps = taps
@@ -174,11 +180,19 @@ class Stage:
         x = (rms(r) * self.layers[0].pre).half()
         taps = []
         for block in self.layers:
+            x = block(x, r, pos, cq, ck, self.trig, info, capacity)
+            # DFlash target_layer_ids refer to outputs of zero-based layers.
             if self.taps and block.i in TAPS:
                 taps.append(r.half())
-            x = block(x, r, pos, cq, ck, self.trig, info, capacity)
         if self.last and not skip_head:
             # Positive output multiplier and tanh preserve the greedy argmax.
+            if (
+                info is not None
+                and all_logits
+                and self.vocab is not None
+                and self.head is self.vocab.owner
+            ):
+                return self.vocab(x), taps
             scores = self.head(x if all_logits else x[-1:])
             result = scores.argmax(1)
         else:
@@ -228,7 +242,7 @@ class Glimmer:
         path,
         ctx=131072,
         devices=(0, 1),
-        split=26,
+        split=24,
         chunk=2048,
         graphs=True,
         assistant=None,
@@ -236,6 +250,7 @@ class Glimmer:
         bits=16,
         draft_bits=16,
         prefill_cache=True,
+        parallel=True,
     ):
         path = Path(path)
         config = json.loads((path / "config.json").read_text())["text_config"]
@@ -277,6 +292,7 @@ class Glimmer:
         ]
         self.pipeline = pipeline
         self.buffers = None
+        self.copy_streams = [torch.cuda.Stream(device=d) for d in self.devices]
         self.draft = None
         if assistant is not None:
             from .draft import Proposer
@@ -286,6 +302,20 @@ class Glimmer:
                 with torch.cuda.device(devices[0]):
                     f.bits = draft_bits
                     self.draft.head = f.linear(devices[0], "lm_head")
+        if len(devices) == 2 and parallel and bits == 16 and assistant is not None:
+            from .share import Bridge, Work
+
+            for i, stage in enumerate(self.stages):
+                b = Bridge(stage.dev, devices[1 - i])
+                for layer in stage.layers:
+                    layer.parallel = Work(layer, b)
+            if draft_bits == 16:
+                from .vocabulary import Vocab
+
+                target = self.stages[1]
+                target.vocab = Vocab(target.head, self.draft.head, 1, 16)
+                self.draft.vocab = Vocab(self.draft.head, target.head, 16, 15)
+            sync(devices)
         torch.cuda.empty_cache()
         self.prefill_bytes = []
         for stage in self.stages:
@@ -356,14 +386,21 @@ class Glimmer:
             with torch.cuda.device(a.dev):
                 pos = torch.full((1,), offset, dtype=torch.int32, device=a.dev)
                 state, left = a.forward(part, pos, False)
+                tx, rx = self.copy_streams
+                tx.wait_stream(streams[0])
                 if consumed[slot] is not None:
-                    streams[0].wait_event(consumed[slot])
-                buf.copy_(state, non_blocking=True)
-                ready = streams[0].record_event()
+                    tx.wait_event(consumed[slot])
+                with torch.cuda.stream(tx):
+                    buf.copy_(state, non_blocking=True)
+                    state.record_stream(tx)
+                    ready = tx.record_event()
             with torch.cuda.device(b.dev):
-                streams[1].wait_event(ready)
-                state = buf.to(b.dev, non_blocking=True)
-                consumed[slot] = streams[1].record_event()
+                with torch.cuda.stream(rx):
+                    rx.wait_event(ready)
+                    state = buf.to(b.dev, non_blocking=True)
+                    consumed[slot] = rx.record_event()
+                streams[1].wait_event(consumed[slot])
+                state.record_stream(streams[1])
                 pos = torch.full((1,), offset, dtype=torch.int32, device=b.dev)
                 out, right = b.forward(state, pos, False, skip_head=not last)
             if spec and offset + len(part) > len(ids) - 2048:

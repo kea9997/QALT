@@ -108,6 +108,7 @@ class Proposer:
                 ),
             )
             self.head = stage.head if stage.last else None
+            self.vocab = None
             self.rank = f.read("candidate_selector.hidden_projection.weight", d).half()
             self.pred = f.read("candidate_selector.predecessor_codebook", d).float()
             self.succ = f.read("candidate_selector.successor_codebook", d).float()
@@ -135,8 +136,10 @@ class Proposer:
         for layer in self.layers:
             r = layer(r, idx, trig, self.cq, ck)
         h = rms(r[1:], self.norm).half()
-        logits = self.head(h)
-        scores, choices = logits.topk(16, dim=-1)
+        if self.vocab is not None:
+            scores, choices = self.vocab(h)
+        else:
+            scores, choices = self.head(h).topk(16, dim=-1)
         hproj = (h @ self.rank.T).float()
         # Construct conditional scores for all predecessor/candidate pairs.
         prev = torch.cat((self.ids[:1].expand(1, 16), choices[:-1]))

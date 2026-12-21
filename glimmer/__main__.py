@@ -32,11 +32,16 @@ def main():
     ap.add_argument("--model", required=True, type=Path)
     ap.add_argument("--assistant", type=Path, help="matching DFlash-2 directory")
     ap.add_argument("--ctx", type=int, default=131072)
-    ap.add_argument("--split", type=int, default=26)
+    ap.add_argument("--split", type=int, default=24)
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--limit", type=int, default=2048)
     ap.add_argument(
         "--effort", default="low", choices=["low", "medium", "high", "xhigh"]
+    )
+    ap.add_argument(
+        "--stage-only",
+        action="store_true",
+        help="Disable parallel verification and vocabulary sharding",
     )
     ap.add_argument("--serial", action="store_true", help="Disable overlapped prefill")
     ap.add_argument("--prompt", help="User message (defaults to stdin)")
@@ -63,6 +68,7 @@ def main():
         chunk=args.chunk,
         assistant=args.assistant,
         pipeline=not args.serial,
+        parallel=not args.stage_only,
     )
     tokens, d = model.generate(ids, args.limit)
     visible = answer(tokenizer, tokens)

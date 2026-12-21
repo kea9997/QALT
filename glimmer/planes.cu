@@ -174,9 +174,13 @@ extern "C" int plane_layout(const unsigned char *w, const half2 *m, void *dst,
                                        k / 256);
   return cudaGetLastError();
 }
-template <int P>
+template <int P, bool skip_first = false>
 __global__ void planes(const half *x, u4_act<P> *tiles, int nu, int ncol) {
   int lane = threadIdx.x, c = 8 * blockIdx.y + threadIdx.y, u = blockIdx.x;
+  if constexpr (skip_first) {
+    if (u % 4 == 0)
+      return;
+  }
   float v[8] = {};
   if (c < ncol) {
     const half *row = x + (c * nu + u) * 256 + u4_offset(lane);
@@ -189,7 +193,7 @@ __global__ void planes(const half *x, u4_act<P> *tiles, int nu, int ncol) {
   u4_quant<P>(v, 1.f, tiles[u * 2 + blockIdx.y], threadIdx.y);
 }
 
-template <int P, int nt, int nw, bool swiglu>
+template <int P, int nt, int nw, bool swiglu, int shard = 0>
 __global__ void __launch_bounds__(nw * 32)
     plane_mm(const int4 *weights, const half2 *meta, const u4_act<P> *act,
              half *dst, int nu, int tiles, int ncol) {
@@ -199,6 +203,10 @@ __global__ void __launch_bounds__(nw * 32)
   constexpr int nr = swiglu ? nt / 2 : nt, ns = nt * ncg * 4;
   int lane = threadIdx.x, g = lane / 4, t = lane % 4, iw = threadIdx.y, iv = 0;
   int tile0 = blockIdx.x * nr;
+  if constexpr (shard == 1) {
+    // Skip every fourth 256-wide group (warp zero of the down projection).
+    tile0 += 16 * (1 + tile0 / 48);
+  }
   const int4 *xq[nt];
   const half2 *xd[nt];
 #pragma unroll
@@ -214,7 +222,7 @@ __global__ void __launch_bounds__(nw * 32)
     fsum[i] = 0.0f;
   }
 
-  for (int iu = iw; iu < nu; iu += nw) {
+  for (int iu = iw + (shard == 2); iu < nu; iu += (shard == 2 ? 4 : nw)) {
     const int u = iu;
     int4 x[nt][4];
 #pragma unroll
@@ -281,6 +289,18 @@ __global__ void __launch_bounds__(nw * 32)
     }
   }
 
+  if constexpr (shard >= 2) {
+#pragma unroll
+    for (int k = 0; k < nr; k++)
+      for (int c = 0; c < 2; c++)
+        for (int i = 0; i < 4; i++) {
+          int col = 8 * c + 2 * t + i % 2;
+          if (tile0 + k < tiles)
+            ((float *)dst)[(iw * 16 + col) * tiles * 16 + (tile0 + k) * 16 + g +
+                           8 * (i / 2)] = sum[k][c][i];
+        }
+    return;
+  }
   if (iw > 0) {
 #pragma unroll
     for (int i = 0; i < ns; i++) {
@@ -339,5 +359,40 @@ extern "C" int plane4(const int4 *w, const half2 *mt, const half *x, half *out,
     OP(3, 2, 3, false);
   else
     OP(4, 4, 4, false);
+  return cudaGetLastError();
+}
+
+// sharded FFN verification. Reconstruct the original warp sum in exactly
+// the same order, including the original final conversion to half.
+__global__ void restore_sum(const float *first, const float *others,
+                            half *dst) {
+  constexpr int n = 16 * 6656;
+  int i = blockIdx.x * 256 + threadIdx.x;
+  dst[i] = __float2half_rn(((first[i] + others[i]) + others[n + i]) +
+                           others[2 * n + i]);
+}
+extern "C" int combine(const float *first, const float *others, half *dst,
+                       cudaStream_t stream) {
+  restore_sum<<<416, 256, 0, stream>>>(first, others, dst);
+  return cudaGetLastError();
+}
+extern "C" int partition(int code, const int4 *w, const half2 *mt,
+                         const half *x, half *out, void *scratch,
+                         cudaStream_t stream) {
+  auto act = static_cast<u4_act<4> *>(scratch);
+  if (code == 1) {
+    planes<<<dim3(26, 2), dim3(32, 8), 0, stream>>>(x, act, 26, 16);
+    plane_mm<4, 4, 2, true, 1>
+        <<<464, dim3(32, 2), 4096, stream>>>(w, mt, act, out, 26, 1248, 16);
+  } else if (code == 2) {
+    planes<4, true><<<dim3(78, 2), dim3(32, 8), 0, stream>>>(x, act, 78, 16);
+    plane_mm<4, 2, 3, false, 2>
+        <<<208, dim3(32, 3), 0, stream>>>(w, mt, act, out, 78, 416, 16);
+  } else if (code == 3) {
+    planes<<<dim3(20, 2), dim3(32, 8), 0, stream>>>(x, act, 20, 16);
+    plane_mm<4, 1, 1, false, 3>
+        <<<416, dim3(32, 1), 0, stream>>>(w, mt, act, out, 20, 416, 16);
+  } else
+    return cudaErrorInvalidValue;
   return cudaGetLastError();
 }
