@@ -22,8 +22,12 @@ def invoke(fn, *args):
         raise RuntimeError(f"{fn.__name__}: CUDA error {status}")
 
 
+lib.plane_layout.argtypes = [P] * 3 + [I] * 3 + [P]
+lib.plane4.argtypes = [P] * 5 + [I] * 5 + [P]
+
+
 class Q4:
-    def __init__(self, w, offset, scale):
+    def __init__(self, w, offset, scale, precision=0):
         self.n, self.k = w.shape[0], w.shape[1] * 2
         if (
             w.dtype != torch.uint8
@@ -39,7 +43,19 @@ class Q4:
         ):
             raise ValueError("Expected fractional INT4 groups of 256")
         self.meta = torch.stack([offset, scale], -1)
+        self.cached = None
         self.w = torch.empty_like(w, memory_format=torch.contiguous_format)
+        self.bits = precision if self.n % 16 == 0 else 0
+        if self.bits:
+            invoke(
+                lib.plane_layout, w.contiguous(), self.meta, self.w, self.n, self.k, 1
+            )
+            self.mt = (
+                self.meta.reshape(self.n // 16, 16, self.k // 256, 2)
+                .transpose(1, 2)
+                .contiguous()
+            )
+            return
         invoke(lib.pack4, w.contiguous(), self.w, self.n, self.k)
         self.warps = 4
         self.fast = True
@@ -50,11 +66,21 @@ class Q4:
         )
 
     def dense(self):
+        if self.cached is not None:
+            return self.cached
         w = torch.empty((self.n, self.k), device=self.w.device, dtype=torch.half)
+        if self.bits:
+            invoke(lib.plane_layout, self.w, self.meta, w, self.n, self.k, 0)
+            return w
         invoke(lib.unpack4, self.w, self.meta, w, self.n, self.k)
         return w
 
-    def __call__(self, x):
+    def swiglu(self, x):
+        if self.bits and len(x) <= 16:
+            return self(x, True)
+        return gate(self(x))
+
+    def __call__(self, x, fused=False):
         if (
             x.ndim != 2
             or x.shape[1] != self.k
@@ -63,7 +89,26 @@ class Q4:
             or len(x) == 0
         ):
             raise ValueError("invalid Q4 input")
-        if len(x) > 32:
+        if self.bits and len(x) <= 16:
+            y = x.new_empty((len(x), self.n // 2 if fused else self.n))
+            tmp = x.new_empty(self.k // 256 * 4224)
+            invoke(
+                lib.plane4,
+                self.w,
+                self.mt,
+                x.contiguous(),
+                y,
+                tmp,
+                self.n,
+                self.k,
+                len(x),
+                int(fused),
+                self.bits,
+            )
+            return y
+        if fused:
+            raise ValueError("Invalid fused projection")
+        if self.bits or len(x) > 32:
             return x @ self.dense().T
         y = x.new_empty((len(x), self.n))
         if self.fast and 2 <= len(x) <= 16:

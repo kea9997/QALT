@@ -316,3 +316,242 @@ extern "C" int verify4(const U *q, const H *m, const U *x, H *y, uint4 *tmp,
   else return cudaErrorInvalidValue;
   return cudaGetLastError();
 }
+__global__ void node_rotate(const half *a, half *query, half *keys, half *vals,
+                            const int *pos, const float2 *trig, const int *tree,
+                            bool local) {
+  int h = blockIdx.x % 34, r = blockIdx.x / 34, l = threadIdx.x;
+  int p = *pos + r;
+  const half *v = a + r * 8704 + h * 128;
+  float x = v[l], y = v[l + 64];
+  __shared__ float z[2];
+  float w = warp_sum(x * x + y * y);
+  if (l % 32 == 0)
+    z[l / 32] = w;
+  __syncthreads();
+  float s =
+      rsqrtf((z[0] + z[1]) * (1.f / 128) + 1.e-5f) * (h < 32 ? 3.87f : 1.f);
+  if (local) {
+    float2 cs = trig[(*pos + tree[r]) * 64 + l];
+    float b = x;
+    x = cs.x * x - cs.y * y;
+    y = cs.x * y + cs.y * b;
+  }
+  int off = p * 256 + (h - 32) * 128;
+  half *out = h < 32 ? query + r * 4096 + h * 128 : keys + off;
+  out[l] = __float2half(x * s);
+  out[l + 64] = __float2half(y * s);
+  if (h >= 32) {
+    vals[off + l] = v[l + 256];
+    vals[off + l + 64] = v[l + 320];
+  }
+}
+
+extern "C" int treekv(const half *x, half *q, half *k, half *v, const int *p,
+                      const float2 *rot, const int *info, int local, Stream s) {
+  node_rotate<<<34 * 16, 64, 0, s>>>(x, q, k, v, p, rot, info, local);
+  return cudaGetLastError();
+}
+// Merge the shared flash prefix with the valid branch, never siblings.
+// Each lane owns four dimensions. A variable-length local window on
+// row r omits r-depth entries at its left edge. Restore those here.
+__global__ void join_tree(const half *q, const half *k, const half *v, half *a,
+                          const float *lse, const int *pos, const int *info,
+                          bool local, int stride) {
+  int row = blockIdx.x / 32, h = blockIdx.x % 32, lane = threadIdx.x;
+  int p = *pos, depth = info[row], mask = info[row + 16];
+  int first = local ? max(0, p + depth - 2047) : 0;
+  int end = local ? max(0, p + row - 2047) : 0;
+  int index = 4 * lane + 128 * blockIdx.x;
+  float high = lse[h * stride + row];
+  float val[4], query[4], sum = 1;
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    query[j] = q[index + j];
+    val[j] = a[index + j];
+  }
+  // <=16 additional keys in total for a valid tree.
+  for (int i = 0; i < 16; i++) {
+    if (i >= end - first && !mask)
+      break;
+    int t;
+    if (i < end - first)
+      t = first + i;
+    else {
+      t = p + __ffs(mask) - 1;
+      mask &= mask - 1;
+    }
+    int off = 256 * t + 128 * (h / 16) + lane * 4;
+    float dot = 0;
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+      dot += query[j] * float(k[off + j]);
+#pragma unroll
+    for (int j = 16; j; j >>= 1)
+      dot += __shfl_xor_sync(0xffffffff, dot, j);
+    float s = dot * 0.08838834764831845f, m = fmaxf(high, s);
+    float old = __expf(high - m), w = __expf(s - m);
+    sum = sum * old + w;
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+      val[j] = val[j] * old + w * float(v[off + j]);
+    high = m;
+  }
+#pragma unroll
+  for (int j = 0; j < 4; j++)
+    a[index + j] = __float2half(val[j] / sum);
+}
+extern "C" int tree_join(const half *q, const half *k, const half *v, half *a,
+                         const float *lse, const int *pos, const int *info,
+                         int local, int stride, Stream s) {
+  join_tree<<<512, 32, 0, s>>>(q, k, v, a, lse, pos, info, local, stride);
+  return cudaGetLastError();
+}
+// One block owns one full K or V cache, so all path reads precede writes.
+__global__ void move_path(half **base, const int *path, int n, int start) {
+  uint4 *kv = reinterpret_cast<uint4 *>(base[blockIdx.x] + start * 256);
+  int r = threadIdx.x / 32, l = threadIdx.x % 32;
+  uint4 v;
+  if (r < n)
+    v = kv[path[r] * 32 + l];
+  __syncthreads();
+  if (r < n)
+    kv[r * 32 + l] = v;
+}
+extern "C" int tree_move(half **base, const int *path, int n, int start,
+                         int count, Stream s) {
+  if (n <= 0 || n > 16 || start < 0)
+    return cudaErrorInvalidValue;
+  move_path<<<count, 512, 0, s>>>(base, path, n, start);
+  return cudaGetLastError();
+}
+// Each warp consumes sixteen grouped query heads. Four warps share a
+// 64-position KV tile. Keep the target's FP16 keys/values and FP32 sums.
+constexpr int TILE = 64;
+__global__ void gqa_part(const H *q, const H *k, const H *v, float *parts,
+                         const int *pos, const int *tree, int win, int splits) {
+  int p = *pos, base = win ? max(0, p - 2047) : 0;
+  int start = base + TILE * blockIdx.x;
+  if (start >= p + 16)
+    return;
+  int g = threadIdx.x / 4, b = threadIdx.x % 4,
+      r = blockIdx.y * 4 + threadIdx.y;
+  int kv = blockIdx.z;
+  int depth = tree[r], allowed = tree[16 + r];
+  int first = win ? max(0, p + depth - 2047) : 0;
+  __shared__ __align__(16) half keys[64][144], vals[64][136];
+  for (int i = threadIdx.x + threadIdx.y * 32; i < 1024; i += 128) {
+    int token = start + i / 16;
+    int at = token * 32 + kv * 16 + i % 16;
+    reinterpret_cast<uint4 *>(keys[i / 16])[i % 16] =
+        token < p + 16 ? reinterpret_cast<const uint4 *>(k)[at]
+                       : make_uint4(0, 0, 0, 0);
+    reinterpret_cast<uint4 *>(vals[i / 16])[i % 16] =
+        token < p + 16 ? reinterpret_cast<const uint4 *>(v)[at]
+                       : make_uint4(0, 0, 0, 0);
+  }
+  __syncthreads();
+  float s[8][4] = {};
+  const H *x = q + ((r * 32 + kv * 16 + g) * 64 + b);
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    H a = x[8 * j], c = x[8 * j + 4], d = x[8 * j + 512], e = x[8 * j + 516];
+#pragma unroll
+    for (int t = 0; t < 8; t++) {
+      H *key = reinterpret_cast<H *>(keys[8 * t + g]) + j * 8 + b;
+      mma(a, d, c, e, key[0], key[4], s[t]);
+    }
+  }
+  float hi[2] = {-1.e30f, -1.e30f}, sum[2] = {};
+#pragma unroll
+  for (int t = 0; t < 8; t++) {
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      int at = start + 8 * t + 2 * b + i % 2;
+      bool ok =
+          at < p ? at >= first : (at < p + 16 && ((allowed >> (at - p)) & 1));
+      s[t][i] = ok ? s[t][i] * 0.1275174308f : -1.e38f;
+      hi[i / 2] = fmaxf(hi[i / 2], s[t][i]);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 2; i++) {
+    hi[i] = fmaxf(hi[i], __shfl_xor_sync(0xffffffff, hi[i], 2));
+    hi[i] = fmaxf(hi[i], __shfl_xor_sync(0xffffffff, hi[i], 1));
+  }
+#pragma unroll
+  for (int t = 0; t < 8; t++) {
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      float w = exp2f(s[t][i] - hi[i / 2]);
+      s[t][i] = w;
+      sum[i / 2] += w;
+    }
+  }
+  int off = (r * 32 + kv * 16 + g) * splits + blockIdx.x;
+#pragma unroll
+  for (int i = 0; i < 2; i++) {
+    sum[i] += __shfl_xor_sync(0xffffffff, sum[i], 2);
+    sum[i] += __shfl_xor_sync(0xffffffff, sum[i], 1);
+    float *ptr = parts + (off + i * 8 * splits) * 132;
+    if (b == 0) {
+      ptr[128] = hi[i];
+      ptr[129] = sum[i];
+    }
+  }
+  H weights[8][2];
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    weights[j][0] = __floats2half2_rn(s[j][0], s[j][1]);
+    weights[j][1] = __floats2half2_rn(s[j][2], s[j][3]);
+  }
+#pragma unroll
+  for (int t = 0; t < 16; t++) {
+    float z[4] = {};
+#pragma unroll
+    for (int j = 0; j < 8; j += 2) {
+      int h = 8 * t + g, u = 8 * j + 2 * b;
+      H v0 = __halves2half2(vals[u][h], vals[u + 1][h]);
+      H v1 = __halves2half2(vals[u + 8][h], vals[u + 9][h]);
+      mma(weights[j][0], weights[j][1], weights[j + 1][0], weights[j + 1][1],
+          v0, v1, z);
+    }
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      float *row = parts + (off + i * 8 * splits) * 132;
+      reinterpret_cast<float2 *>(row)[4 * t + b] =
+          make_float2(z[2 * i], z[2 * i + 1]);
+    }
+  }
+}
+__global__ void gqa_sum(const float *parts, H *out, const int *pos, int win,
+                        int splits) {
+  int n = (min(*pos, win ? 2047 : 131072) + 16 + 63) / 64;
+  int l = threadIdx.x, h = blockIdx.x;
+  float v[4] = {}, total = 0, hi = -1.e30f;
+  int at = h * splits * 132;
+  for (int i = l; i < n; i += 32)
+    hi = fmaxf(hi, parts[at + i * 132 + 128]);
+#pragma unroll
+  for (int j = 16; j; j /= 2)
+    hi = fmaxf(hi, __shfl_xor_sync(0xffffffff, hi, j));
+  for (int i = 0; i < n; i++) {
+    const float *x = parts + at + i * 132;
+    float w = exp2f(x[128] - hi);
+    total += w * x[129];
+    float4 a = reinterpret_cast<const float4 *>(x)[l];
+    v[0] += w * a.x;
+    v[1] += w * a.y;
+    v[2] += w * a.z;
+    v[3] += w * a.w;
+  }
+  out[h * 64 + 2 * l] = __floats2half2_rn(v[0] / total, v[1] / total);
+  out[h * 64 + 2 * l + 1] = __floats2half2_rn(v[2] / total, v[3] / total);
+}
+extern "C" int branch_attn(const H *q, const H *k, const H *v, H *y, float *tmp,
+                           const int *p, const int *tree, int win, int splits,
+                           Stream stream) {
+  gqa_part<<<dim3(splits, 4, 2), dim3(32, 4), 0, stream>>>(q, k, v, tmp, p,
+                                                           tree, win, splits);
+  gqa_sum<<<512, 32, 0, stream>>>(tmp, y, p, win, splits);
+  return cudaGetLastError();
+}

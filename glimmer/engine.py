@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
+from . import tree
 from .ops import Q4, flash, gate, invoke, lib, norm, rms
 
 PREFIX = "model.language_model."
@@ -15,7 +16,8 @@ TAPS = (1, 13, 25, 37, 49)
 
 
 class Shards:
-    def __init__(self, path):
+    def __init__(self, path, bits=16):
+        self.bits = bits
         self.path = Path(path)
         self.files = {}
         for p in sorted(self.path.glob("*.safetensors")):
@@ -33,7 +35,7 @@ class Shards:
             a = [self.read(n + ".weight_" + kind, dev) for n in names]
             return torch.cat(a) if len(a) > 1 else a[0]
 
-        return Q4(get("packed"), get("offset"), get("scale"))
+        return Q4(get("packed"), get("offset"), get("scale"), self.bits)
 
 
 class Embedding:
@@ -107,13 +109,33 @@ class Layer:
         ):
             raise ValueError("Unexpected norm size")
 
-    def __call__(self, x, r, pos, cq, ck, trig):
+    def __call__(self, x, r, pos, cq, ck, trig, info=None, capacity=None):
         z = self.qkvg(x)
         q = z.new_empty((len(x), 32, 128))
-        invoke(lib.kv, z, q, self.k, self.v, pos, trig, len(x), int(bool(self.window)))
-        a = flash(q, self.k, self.v, cq, ck, self.window)
+        if info is not None:
+            invoke(
+                lib.treekv,
+                z,
+                q,
+                self.k,
+                self.v,
+                pos,
+                trig,
+                info,
+                int(bool(self.window)),
+            )
+            a = (
+                tree.packed(q, self.k, self.v, pos, info, self.window, capacity)
+                if capacity
+                else tree.attend(q, self.k, self.v, cq, ck, pos, info, self.window)
+            )
+        else:
+            invoke(
+                lib.kv, z, q, self.k, self.v, pos, trig, len(x), int(bool(self.window))
+            )
+            a = flash(q, self.k, self.v, cq, ck, self.window)
         x = norm(self.out(gate(z, a)), r, self.post, self.middle)
-        return norm(self.down(gate(self.gu(x))), r, self.end, self.next)
+        return norm(self.down(self.gu.swiglu(x)), r, self.end, self.next)
 
 
 class Stage:
@@ -122,6 +144,7 @@ class Stage:
         self.first = start == 0
         self.last = stop == 52
         self.taps = taps
+        self.fast_attn = True
         self.graphs = {}
         self.stream = torch.cuda.Stream(device=dev)
         self.ctx = ctx
@@ -134,21 +157,26 @@ class Stage:
                 self.head = f.linear(dev, "lm_head")
                 if (self.head.n, self.head.k) != (202048, 6656):
                     raise ValueError("Invalid language head")
+            self.kv_ptrs = torch.tensor(
+                [x.data_ptr() for l in self.layers for x in (l.k, l.v)],
+                device=dev,
+                dtype=torch.long,
+            )
             torch.cuda.synchronize(dev)
 
-    def forward(self, data, pos, all_logits, skip_head=False):
+    def forward(self, data, pos, all_logits, skip_head=False, info=None, capacity=None):
         n = len(data)
         cq = pos.new_zeros(2)
         cq[1].fill_(n)
         ck = pos.new_zeros(2)
-        ck[1:] = pos + n
+        ck[1:] = pos + n if info is None else pos
         r = self.embed(data) if self.first else data.clone()
         x = (rms(r) * self.layers[0].pre).half()
         taps = []
         for block in self.layers:
             if self.taps and block.i in TAPS:
                 taps.append(r.half())
-            x = block(x, r, pos, cq, ck, self.trig)
+            x = block(x, r, pos, cq, ck, self.trig, info, capacity)
         if self.last and not skip_head:
             # Positive output multiplier and tanh preserve the greedy argmax.
             scores = self.head(x if all_logits else x[-1:])
@@ -157,24 +185,32 @@ class Stage:
             result = r
         return result, taps
 
-    def run(self, data, offset, graph, all_logits):
+    def run(self, data, offset, graph, all_logits, info=None):
         with torch.cuda.device(self.dev):
             if not graph:
                 pos = torch.tensor([offset], device=self.dev, dtype=torch.int32)
-                return self.forward(data, pos, all_logits)
-            key = (len(data), all_logits)
+                return self.forward(data, pos, all_logits, info=info)
+            capacity = None
+            if self.fast_attn and info is not None:
+                capacity = next((n for n in (512, 2048, 8192) if offset <= n), None)
+            key = (len(data), all_logits, info is not None, capacity)
             if key not in self.graphs:
                 buf = data.clone()
+                nodes = info.clone() if info is not None else None
                 pos = torch.tensor([offset], device=self.dev, dtype=torch.int32)
                 graph = torch.cuda.CUDAGraph()
                 self.stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(self.stream):
-                    self.forward(buf, pos, all_logits)
+                    self.forward(buf, pos, all_logits, info=nodes, capacity=capacity)
                 torch.cuda.current_stream().wait_stream(self.stream)
                 with torch.cuda.graph(graph, stream=self.stream):
-                    result = self.forward(buf, pos, all_logits)
-                self.graphs[key] = (graph, buf, pos, result)
-            graph, buf, pos, result = self.graphs[key]
+                    result = self.forward(
+                        buf, pos, all_logits, info=nodes, capacity=capacity
+                    )
+                self.graphs[key] = (graph, buf, pos, result, nodes)
+            graph, buf, pos, result, nodes = self.graphs[key]
+            if info is not None:
+                nodes.copy_(info)
             buf.copy_(data)
             pos.fill_(offset)
             graph.replay()
@@ -197,6 +233,9 @@ class Glimmer:
         graphs=True,
         assistant=None,
         pipeline=True,
+        bits=16,
+        draft_bits=16,
+        prefill_cache=True,
     ):
         path = Path(path)
         config = json.loads((path / "config.json").read_text())["text_config"]
@@ -228,7 +267,9 @@ class Glimmer:
         if len(set(devices)) != len(devices) or len(devices) not in (1, 2):
             raise ValueError("Expected one or two distinct CUDA GPUs")
         self.ctx, self.devices, self.chunk, self.graphs = ctx, devices, chunk, graphs
-        f = Shards(path)
+        if bits not in (0, 12, 16) or draft_bits not in (0, 12, 16):
+            raise ValueError("Invalid activation precision")
+        f = Shards(path, bits)
         bounds = [0, 52] if len(devices) == 1 else [0, split, 52]
         self.stages = [
             Stage(f, d, bounds[i], bounds[i + 1], ctx, assistant is not None)
@@ -240,20 +281,58 @@ class Glimmer:
         if assistant is not None:
             from .draft import Proposer
 
-            self.draft = Proposer(assistant, self.stages[0])
+            self.draft = Proposer(assistant, self.stages[0], draft_bits)
             if self.draft.head is None:
                 with torch.cuda.device(devices[0]):
+                    f.bits = draft_bits
                     self.draft.head = f.linear(devices[0], "lm_head")
         torch.cuda.empty_cache()
+        self.prefill_bytes = []
+        for stage in self.stages:
+            used = 0
+            if prefill_cache:
+                with torch.cuda.device(stage.dev):
+                    # Keep workspace for graph capture, attention and cuBLAS.
+                    free, _ = torch.cuda.mem_get_info(stage.dev)
+                    budget = min(6 << 30, max(0, free - (5 << 30)))
+                    for attr in ("gu", "down", "qkvg", "out"):
+                        for layer in stage.layers:
+                            proj = getattr(layer, attr)
+                            size = 2 * proj.n * proj.k
+                            if used + size <= budget:
+                                try:
+                                    proj.cached = proj.dense()
+                                except torch.cuda.OutOfMemoryError:
+                                    budget = 0
+                                    break
+                                used += size
+                    torch.cuda.synchronize(stage.dev)
+            self.prefill_bytes.append(used)
 
-    def run(self, ids, offset, decode=False, all_logits=False):
+    def run(self, ids, offset, decode=False, all_logits=False, tree_info=None):
         if not 0 <= offset or offset + len(ids) > self.ctx or not len(ids):
             raise ValueError("Context exceeded")
+        if tree_info is not None and (
+            len(ids) != 16
+            or offset < 16
+            or len(tree_info) != 32
+            or not all(
+                0 <= d <= i and m > 0 and (m >> i) == 1 and m.bit_count() == d + 1
+                for i, (d, m) in enumerate(zip(tree_info[:16], tree_info[16:]))
+            )
+        ):
+            raise ValueError("Invalid tree or position")
         x = torch.tensor(ids, device=self.devices[0], dtype=torch.long)
         taps = []
         for stage in self.stages:
             x, feats = stage.run(
-                x.to(stage.dev), offset, self.graphs and decode, all_logits
+                x.to(stage.dev),
+                offset,
+                self.graphs and decode,
+                all_logits,
+                torch.tensor(tree_info, dtype=torch.int32, device=stage.dev)
+                if tree_info is not None
+                else None,
             )
             taps.extend(feats)
         return x.tolist(), taps
@@ -292,7 +371,18 @@ class Glimmer:
         return out.tolist(), saved
 
     @torch.inference_mode()
-    def generate(self, ids, limit, force=False, width=16):
+    def generate(
+        self,
+        ids,
+        limit,
+        force=False,
+        width=16,
+        branching=True,
+        temperature=1.0,
+        fitted=True,
+    ):
+        if not 0.01 <= temperature <= 10:
+            raise ValueError("Invalid selector temperature")
         if not 1 <= width <= 16:
             raise ValueError("Expected width 1..16")
         if (
@@ -318,17 +408,40 @@ class Glimmer:
         if spec:
             taps = [torch.cat(items)[-2048:] for items in zip(*saved)]
             begin = pos - len(taps[0])
+        if spec and branching and fitted:
+            history = torch.empty(len(ids) + limit, dtype=torch.int32, device="cpu")
+            history[:pos] = torch.tensor(ids, dtype=torch.int32)
+            filled = pos
         cycles = accepted = tries = 0
         while len(output) < limit and (force or output[-1] not in STOP):
             if spec and pos + 16 <= self.ctx:
-                guess = self.draft.propose(taps, begin, pos, output[-1])[: width - 1]
-                verified, taps = self.run([output[-1]] + guess, pos, True, True)
-                n = 1
-                tries += len(guess)
-                for a, b in zip(guess, verified):
-                    if a != b:
-                        break
-                    n += 1
+                lattice = self.draft.propose(taps, begin, pos, output[-1])
+                if branching and width == 16 and pos >= 16:
+                    if fitted:
+                        for t in output[filled - len(ids) :]:
+                            history[filled] = t
+                            filled += 1
+                        tokens, info, edges = tree.fitted(
+                            lattice, history, filled, temp=temperature
+                        )
+                    else:
+                        tokens, info, edges = tree.branch(
+                            *tree.unpack(lattice), output[-1], temp=temperature
+                        )
+                    verified, taps = self.run(tokens, pos, True, True, info)
+                    path = tree.walk(verified, edges)
+                    n = len(path)
+                    verified = [verified[i] for i in path]
+                    taps = tree.commit(self.stages, taps, path, pos)
+                else:
+                    guess = tree.chain(*tree.unpack(lattice))[: width - 1]
+                    verified, taps = self.run([output[-1]] + guess, pos, True, True)
+                    n = 1
+                    for a, b in zip(guess, verified):
+                        if a != b:
+                            break
+                        n += 1
+                tries += width - 1
                 # Count only tokens actually emitted before a stop or the limit.
                 # A full proposal consumes 16 feature slots. Its rejected
                 # suffix is overwritten by the next draft block before attention.

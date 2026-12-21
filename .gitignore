@@ -132,5 +132,8 @@ __pycache__/
 !/glimmer/
 !/glimmer/*.py
 !/glimmer/kernels.cu
+!/glimmer/planes.cu
+!/glimmer/selector.cpp
+!/glimmer/selector.inc
 !/glimmer/build.sh
 !/glimmer/README.md

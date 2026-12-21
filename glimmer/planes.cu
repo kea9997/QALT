@@ -1,0 +1,343 @@
+/* Adapted from Glimmer Turbo u4-kernels.cuh for QALT fractional INT4.
+MIT License
+
+Copyright (c) 2026 The glimmer-turbo authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+#include <cstdint>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+// 256 values of 8 columns as P nibble planes
+template <int P> struct u4_act {
+  int4 q[P][2][32]; // B fragments: plane, values 0-127 or 128-255, lane
+  float4 s[4]; // lane % 4, for the columns 2t and 2t + 1: both scales, both
+               // sums of the values
+};
+
+// v[0..3] are the values 64j + 16word + 4t + {0..3} and v[4..7] the 4 values 32
+// further. The column becomes v*scale.
+static __device__ __forceinline__ int u4_offset(const int lane) {
+  return (lane / 8) * 64 + ((lane / 4) % 2) * 16 + (lane % 4) * 4;
+}
+
+template <int P>
+static __device__ __forceinline__ void
+u4_quant(const float (&v)[8], const float scale, u4_act<P> &y, const int n) {
+  const int lane = threadIdx.x, j = lane / 8, word = (lane / 4) % 2,
+            t = lane % 4;
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    amax = fmaxf(amax, fabsf(v[i]));
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, o));
+  }
+  constexpr float qmax = (1 << (4 * P - 1)) - 1;
+  const float s = amax / qmax, is = amax > 0.0f ? qmax / amax : 0.0f;
+  int q[8], sum = 0;
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    q[i] = (int)rintf(v[i] * is);
+    sum += q[i];
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    sum += __shfl_xor_sync(0xFFFFFFFF, sum, o);
+  }
+  // byte i of word p: plane p of q[i] (low) and q[i + 4] (high)
+  uint32_t even[4], odd[4];
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    const uint32_t lo = q[i], hi = q[i + 4];
+    even[i] = (lo & 0x0F0F) | ((hi & 0x0F0F) << 4); // planes 0 and 2
+    odd[i] = ((lo >> 4) & 0x0F0F) | (hi & 0xF0F0);  // planes 1 and 3
+  }
+#pragma unroll
+  for (int p = 0; p < P; p++) {
+    const uint32_t *w = p % 2 ? odd : even;
+    ((uint32_t *)&y.q[p][j / 2][n * 4 + t])[2 * (j % 2) + word] = __byte_perm(
+        w[0] | w[1] << 16, w[2] | w[3] << 16, p / 2 ? 0x7531 : 0x6420);
+  }
+  if (lane == 0) {
+    float *s01 = (float *)&y.s[n / 2] + n % 2;
+    s01[0] = scale * s;
+    s01[2] = scale * s * (float)sum;
+  }
+}
+
+static __device__ __forceinline__ int4
+u4_load(const int4 *p) { // bypasses L1: the weights are read once
+  int4 v;
+  asm volatile("ld.global.cg.v4.b32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p));
+  return v;
+}
+
+// c += a*b, only the plane with the sign bits is signed
+template <bool b_signed>
+static __device__ __forceinline__ void u4_mma(int (&c)[4], const int4 &a,
+                                              const int b0, const int b1) {
+  if constexpr (b_signed) {
+    asm("mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+  } else {
+    asm("mma.sync.aligned.m16n8k64.row.col.s32.s4.u4.s32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+  }
+}
+
+// QALT-native layout: two adjacent 32-wide nibbles per byte, signed by XOR.
+__device__ int addr(int row, int index) {
+  int i = index % 32;
+  return 512 * (index / 64) + 64 * (row % 8) + 16 * ((i / 4) % 4) +
+         8 * (i / 16) + 4 * (row / 8) + i % 4;
+}
+__global__ void transform(const unsigned char *src, unsigned char *packed,
+                          int groups) {
+  int row = threadIdx.x / 16;
+  int base = (blockIdx.x / groups) * 16 + row, u = blockIdx.x % groups;
+  int off = 128 * (base * groups + u);
+  int i = threadIdx.x % 16;
+
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    int at = off + j * 32 + i;
+    int t = blockIdx.x * 2048 + addr(row, j * 64 + 2 * i);
+    {
+      unsigned a = src[at], b = src[at + 16];
+      packed[t] = ((a & 15) | (b << 4)) ^ 0x88;
+      packed[t + 1] = ((a >> 4) | (b & 240)) ^ 0x88;
+    }
+  }
+}
+// Undo the signed nibble layout with aligned 32-bit reads and vector stores.
+__global__ void to_half(const unsigned *src, const half2 *meta, uint4 *out,
+                        int groups) {
+  int row = threadIdx.x / 16, lane = threadIdx.x % 16;
+  int u =
+      (blockIdx.x / groups) * 16 * groups + row * groups + blockIdx.x % groups;
+  half2 dm = meta[u], z = __half2half2(dm.x), s = __half2half2(dm.y);
+  int first = (lane / 4) * 64 + 8 * (lane % 4);
+  unsigned p = src[blockIdx.x * 512 + addr(row, first) / 4] ^ 0x88888888;
+  unsigned q = src[blockIdx.x * 512 + addr(row, first + 4) / 4] ^ 0x88888888;
+#pragma unroll
+  for (int j = 0; j < 2; j++) {
+    half2 a[4];
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+      unsigned v = (t < 2 ? p : q) >> ((t % 2) * 16 + 4 * j);
+      unsigned x = (v & 15) | ((v & 0xf00) << 8) | 0x64006400u;
+      half2 h = __halves2half2(__ushort_as_half(x & 65535),
+                               __ushort_as_half(x >> 16));
+      a[t] = __hmul2(__hadd2(__hsub2(h, __float2half2_rn(1024.f)), z), s);
+    }
+    uint4 vec;
+    memcpy(&vec, a, 16);
+    out[32 * u + first / 8 + 4 * j] = vec;
+  }
+}
+
+extern "C" int plane_layout(const unsigned char *w, const half2 *m, void *dst,
+                            int n, int k, int pack, cudaStream_t stream) {
+  if (n % 16 || k % 256)
+    return cudaErrorInvalidValue;
+  int tiles = n / 16 * (k / 256);
+  if (pack)
+    transform<<<tiles, 256, 0, stream>>>(w, (unsigned char *)dst, k / 256);
+  else
+    to_half<<<tiles, 256, 0, stream>>>((const unsigned *)w, m, (uint4 *)dst,
+                                       k / 256);
+  return cudaGetLastError();
+}
+template <int P>
+__global__ void planes(const half *x, u4_act<P> *tiles, int nu, int ncol) {
+  int lane = threadIdx.x, c = 8 * blockIdx.y + threadIdx.y, u = blockIdx.x;
+  float v[8] = {};
+  if (c < ncol) {
+    const half *row = x + (c * nu + u) * 256 + u4_offset(lane);
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      v[j] = row[j];
+      v[j + 4] = row[j + 32];
+    }
+  }
+  u4_quant<P>(v, 1.f, tiles[u * 2 + blockIdx.y], threadIdx.y);
+}
+
+template <int P, int nt, int nw, bool swiglu>
+__global__ void __launch_bounds__(nw * 32)
+    plane_mm(const int4 *weights, const half2 *meta, const u4_act<P> *act,
+             half *dst, int nu, int tiles, int ncol) {
+  constexpr int ncg = 2;
+  constexpr bool clamp = false;
+  extern __shared__ float shmem[];
+  constexpr int nr = swiglu ? nt / 2 : nt, ns = nt * ncg * 4;
+  int lane = threadIdx.x, g = lane / 4, t = lane % 4, iw = threadIdx.y, iv = 0;
+  int tile0 = blockIdx.x * nr;
+  const int4 *xq[nt];
+  const half2 *xd[nt];
+#pragma unroll
+  for (int i = 0; i < nt; i++) {
+    int tile = min(tile0 + i % nr, tiles - 1) + (i / nr) * tiles;
+    xq[i] = weights + tile * nu * 128 + lane;
+    xd[i] = meta + tile * nu * 16 + g;
+  }
+  float sum[nt][ncg][4];
+  float *fsum = &sum[0][0][0];
+#pragma unroll
+  for (int i = 0; i < ns; i++) {
+    fsum[i] = 0.0f;
+  }
+
+  for (int iu = iw; iu < nu; iu += nw) {
+    const int u = iu;
+    int4 x[nt][4];
+#pragma unroll
+    for (int k = 0; k < nt; k++) {
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        x[k][j] = u4_load(xq[k] + (int64_t)(clamp ? min(u, nu - 1) : u) * 128 +
+                          j * 32);
+      }
+    }
+
+    // Signed nibbles are original values minus eight; retain both FP16 metadata
+    // fields.
+    float d[nt][2], m[nt][2];
+#pragma unroll
+    for (int k = 0; k < nt; k++) {
+#pragma unroll
+      for (int r = 0; r < 2; r++) {
+        const half2 dm = *(const half2 *)(xd[k] + u * 16 + 8 * r);
+        d[k][r] = __high2float(dm);
+        m[k][r] = (8.f + __low2float(dm)) * d[k][r];
+      }
+    }
+
+#pragma unroll
+    for (int c = 0; c < ncg; c++) {
+      const u4_act<P> &y = act[(int64_t)u * ncg + c];
+      int4 b[P][2];
+#pragma unroll
+      for (int p = 0; p < P; p++) {
+        b[p][0] = y.q[p][0][lane];
+        b[p][1] = y.q[p][1][lane];
+      }
+      const float4 s = y.s[t];
+
+#pragma unroll
+      for (int k = 0; k < nt; k++) {
+        int q[4] = {0, 0, 0, 0};
+#pragma unroll
+        for (int p = P - 1; p >= 0; p--) {
+#pragma unroll
+          for (int i = 0; i < 4; i++) {
+            q[i] <<= 4;
+          }
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            const int4 &bj = b[p][j / 2];
+            if (p == P - 1) {
+              u4_mma<true>(q, x[k][j], j % 2 ? bj.z : bj.x,
+                           j % 2 ? bj.w : bj.y);
+            } else {
+              u4_mma<false>(q, x[k][j], j % 2 ? bj.z : bj.x,
+                            j % 2 ? bj.w : bj.y);
+            }
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          float &f = sum[k][c][i];
+          f += d[k][i / 2] * ((i % 2 ? s.y : s.x) * (float)q[i]) +
+               m[k][i / 2] * (i % 2 ? s.w : s.z);
+        }
+      }
+    }
+  }
+
+  if (iw > 0) {
+#pragma unroll
+    for (int i = 0; i < ns; i++) {
+      shmem[((iv * (nw - 1) + iw - 1) * ns + i) * 32 + lane] = fsum[i];
+    }
+  }
+  if (nw > 1) {
+    __syncthreads();
+  }
+  if (iw > 0) {
+    return;
+  }
+#pragma unroll
+  for (int i = 0; i < ns * (nw - 1); i++) {
+    fsum[i % ns] += shmem[(iv * (nw - 1) * ns + i) * 32 + lane];
+  }
+
+#pragma unroll
+  for (int k = 0; k < nr; k++)
+    for (int c = 0; c < 2; c++)
+      for (int i = 0; i < 4; i++) {
+        int col = 8 * c + 2 * t + i % 2;
+        if (col < ncol && tile0 + k < tiles) {
+          float v = sum[k][c][i];
+          if constexpr (swiglu)
+            v = v * sum[nr + k][c][i] / (1.f + __expf(-v));
+          dst[col * tiles * 16 + (tile0 + k) * 16 + g + 8 * (i / 2)] =
+              __float2half(v);
+        }
+      }
+}
+template <int P, int nt, int nw, bool gate>
+void launch_mm(const int4 *w, const half2 *mt, const half *x, half *out,
+               void *scratch, int n, int k, int a, cudaStream_t stream) {
+  const int nu = k / 256, tiles = n / (gate ? 32 : 16), nr = gate ? nt / 2 : nt;
+  auto act = static_cast<u4_act<P> *>(scratch);
+  static_assert(sizeof(u4_act<P>) <= 4224);
+  planes<<<dim3(nu, 2), dim3(32, 8), 0, stream>>>(x, act, nu, a);
+  plane_mm<P, nt, nw, gate><<<(tiles + nr - 1) / nr, dim3(32, nw),
+                              nt * 8 * 32 * (nw - 1) * sizeof(float), stream>>>(
+      w, mt, act, out, nu, tiles, a);
+}
+extern "C" int plane4(const int4 *w, const half2 *mt, const half *x, half *out,
+                      void *scratch, int n, int k, int a, int gate, int bits,
+                      cudaStream_t stream) {
+  if (a < 1 || a > 16 || n % (gate ? 32 : 16) || k % 256)
+    return cudaErrorInvalidValue;
+#define OP(P, N, W, G)                                                         \
+  launch_mm<P, N, W, G>(w, mt, x, out, scratch, n, k, a, stream)
+  if (gate) {
+    if (bits == 12)
+      OP(3, 4, 2, true);
+    else
+      OP(4, 4, 2, true);
+  } else if (bits == 12)
+    OP(3, 2, 3, false);
+  else
+    OP(4, 4, 4, false);
+  return cudaGetLastError();
+}

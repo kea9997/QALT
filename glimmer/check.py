@@ -1,6 +1,7 @@
 import torch
 
 from .ops import Q4, flash
+from .tree import branch, packed
 
 
 def test():
@@ -50,6 +51,91 @@ def test():
                         out[i].float(), ref, atol=0.002, rtol=0.003
                     )
             print("Attention", dev, "PASS")
+
+    check_planes()
+    check_tree()
+
+
+def check_planes():
+    torch.manual_seed(13)
+    for d in (0, 1):
+        with torch.cuda.device(d):
+            for n, k in ((256, 6656), (96, 19968), (256, 4096), (256, 33280)):
+                w = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device=d)
+                z = torch.randn(n, k // 256, device=d, dtype=torch.half) - 8
+                s = torch.rand_like(z) * 0.005
+                q = Q4(w, z, s, 16)
+                ref = torch.stack([w & 15, w >> 4], -1).reshape(n, -1, 256)
+                fp = ((ref + z.float()[:, :, None]) * s.float()[:, :, None]).reshape(
+                    n, k
+                )
+                assert torch.equal(
+                    q.dense(), ((ref + z[:, :, None]) * s[:, :, None]).reshape(n, k)
+                )
+                for m in [1, 7, 15, 16]:
+                    x = torch.randn(m, k, device=d, dtype=torch.half)
+                    r = x.float() @ fp.T
+                    out = q(x)
+                    torch.testing.assert_close(out.float(), r, atol=0.001, rtol=0.001)
+                    gu, up = r.chunk(2, dim=-1)
+                    torch.testing.assert_close(
+                        q.swiglu(x).float(),
+                        torch.nn.functional.silu(gu) * up,
+                        rtol=0.002,
+                        atol=0.002,
+                    )
+                print("U4 PASS", d, n, k)
+
+
+def check_tree():
+    import random
+
+    r = random.Random(352)
+    torch.manual_seed(23)
+    for d in [0, 1]:
+        with torch.cuda.device(d):
+            for n in [16, 164, 2043, 2050, 4096, 11003]:
+                q = torch.randn(16, 32, 128, device=d, dtype=torch.half)
+                k = torch.randn(131072, 2, 128, device=d, dtype=torch.half)
+                v = torch.randn_like(k)
+                ck = torch.tensor([0, n], device=d, dtype=torch.int32)
+                _, info, _ = branch(
+                    [list(range(16))] * 15,
+                    [
+                        [[r.gauss(0, 2) for _ in range(16)] for _ in range(16)]
+                        for _ in range(15)
+                    ],
+                    19,
+                )
+                for window in (0, 2048):
+                    a = packed(
+                        q,
+                        k,
+                        v,
+                        ck[1:],
+                        torch.tensor(info, device=d, dtype=torch.int32),
+                        window,
+                        n + 128,
+                    )
+                    for i in [0, 3, 9, 15]:
+                        rows = list(
+                            range(max(0, n + info[i] + 1 - window) if window else 0, n)
+                        ) + [n + j for j in range(16) if info[i + 16] >> j & 1]
+                        idx = torch.tensor(rows, device=d)
+                        scores = torch.einsum(
+                            "hd,nhd->hn",
+                            q[i].float(),
+                            k[idx].repeat_interleave(16, 1).float(),
+                        )
+                        ref = torch.einsum(
+                            "hn,nhd->hd",
+                            (scores / 128**0.5).softmax(-1),
+                            v[idx].repeat_interleave(16, 1).float(),
+                        )
+                        torch.testing.assert_close(
+                            a[i].float(), ref, atol=0.0015, rtol=0.003
+                        )
+                print("tree attention pass", d, n)
 
 
 if __name__ == "__main__":

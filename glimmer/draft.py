@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 from .engine import TAPS, Shards
-from .ops import flash, gate, rms
+from .ops import flash, rms
 
 
 def rotate(h, weight, table):
@@ -78,12 +78,12 @@ class DraftLayer:
 
         r = r + self.ca(rms(r, self.pre).half(), attention)
         return r + self.cm(
-            rms(r, self.post).half(), lambda z: self.down(gate(self.gu(z)))
+            rms(r, self.post).half(), lambda z: self.down(self.gu.swiglu(z))
         )
 
 
 class Proposer:
-    def __init__(self, path, stage):
+    def __init__(self, path, stage, bits=16):
         config = json.loads((Path(path) / "config.json").read_text())["dflash_config"]
         if (
             tuple(config["target_layer_ids"]) != TAPS
@@ -93,7 +93,7 @@ class Proposer:
             raise ValueError("Expected matching Glimmer 1.5 DFlash2 assistant")
         self.d = d = stage.dev
         self.stage = stage
-        f = Shards(path)
+        f = Shards(path, bits)
         with torch.cuda.device(d):
             self.fc = f.linear(d, "fc")
             self.hidden = f.read("hidden_norm.weight", d).float()
@@ -138,18 +138,14 @@ class Proposer:
         logits = self.head(h)
         scores, choices = logits.topk(16, dim=-1)
         hproj = (h @ self.rank.T).float()
-        # Greedy conditional chain over the draft's top-16 candidates.
+        # Construct conditional scores for all predecessor/candidate pairs.
         prev = torch.cat((self.ids[:1].expand(1, 16), choices[:-1]))
         edges = torch.bmm(
             self.pred[prev] * hproj[:, None, :], self.succ[choices].transpose(1, 2)
         )
-        best = (scores.float()[:, None, :] + edges).argmax(-1)
-        chosen = []
-        i = self.arange[:1] * 0
-        for row in range(15):
-            i = best[row].index_select(0, i)
-            chosen.append(choices[row].index_select(0, i))
-        return torch.cat(chosen)
+        return torch.cat(
+            [choices.float(), (scores.float()[:, None, :] + edges).flatten(1)], 1
+        )
 
     def propose(self, taps, begin, pos, anchor):
         with torch.cuda.device(self.d):
@@ -167,7 +163,7 @@ class Proposer:
                 self.start = torch.tensor([begin], device=self.d)
                 self.features = features.clone()
                 self.graph = torch.cuda.CUDAGraph()
-                stream = self.stage.stream
+                self.stream = stream = torch.cuda.Stream(device=self.d)
                 stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(stream):
                     self.forward(self.pos, self.start, self.features)
@@ -178,4 +174,4 @@ class Proposer:
             self.start.fill_(begin)
             self.features.copy_(features)
             self.graph.replay()
-            return self.out.tolist()
+            return self.out.cpu()

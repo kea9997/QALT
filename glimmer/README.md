@@ -18,11 +18,21 @@ Omit the assistant for ordinary greedy generation. Use stdin for a private promp
 
 ## Implementation
 
-* Direct fractional INT4 loading, groups of 256. QALT packs weights for SM86, uses FP16 activations with FP32 accumulation in the custom verification kernel, and keeps FP32 target residuals. Large prefill projections expand one weight matrix at a time for cuBLAS. Torch supplies allocation, graph capture, elementwise operations and ATen Flash Attention. The private ATen interface can change with PyTorch versions.
-* 52 target layers split 26 + 26, with two pinned host buffers for overlapped 2,048-token prefill chunks. No P2P requirement. Use `--serial` as the prefill control. During single-sequence generation the two stages run in order.
-* DFlash-2 uses five hidden states and a 16-token block. The target verifies the candidate prefix and supplies the next token. Different reduction orders can affect near ties. There is no general bitwise equivalence guarantee.
-* Text only. No vision encoder, sampling, tool server, multi-user scheduler, or shared KV cache. Use one engine instance per exclusive session. Do not share an instance across threads.
+* QALT reads the original fractional INT4 safetensors in groups of 256. It packs signed nibbles for SM86 integer Tensor Cores. During short verification passes the target and draft both use four 4-bit planes per activation (16 bits). Group maxima determine the activation scales. Integer dot products are rescaled into FP32. Target residuals stay in FP32. The FFN gate and up projections share activation loads.
+* The target is split into 26 layers per GPU. Two reusable pinned buffers overlap 2,048-token prefill chunks across the GPUs. A single decode sequence passes through the stages in order. P2P access is optional. For the sequential prefill control use `--serial`.
+* The draft consumes five target hidden states. Its top-16 candidates are scored conditionally on the predecessor. The CPU selector builds a 16-node tree using the candidate logits and suffix matches in the current request. Each node attends to its ancestors and itself. The target picks the next token at each visited node. QALT commits only the matching path and reorders the corresponding KV slots and hidden states.
+* Up to a prefix length of 8,192 tokens, the SM86 tree kernel shares each KV tile across four candidate rows. Beyond that, QALT uses Flash Attention over the common prefix, then merges the branch and sliding-window boundary using the prefix log-sum-exp. KV data stays in FP16.
+* Torch supplies allocation, graph capture and ATen Flash Attention. Large prefill projections use cuBLAS. When enough VRAM is available, QALT caches up to 6 GiB of expanded matrices per GPU, reserving 5 GiB for workspaces at allocation time. Set `prefill_cache=False` to disable it. The private ATen interface can change with PyTorch versions.
+* Text only, one sequence at a time. No vision, sampling or shared KV cache. Use an exclusive process per configuration and keep its captured graphs alive. The first generation pays capture costs. Near-tied logits may change with numerical precision and reduction order. The draft cannot bypass target verification.
 
-## Checks
+## Checks and controls
 
-`python -m glimmer.check` compares INT4 expansion, matrix products and causal sliding-window attention with PyTorch references on both devices. For performance tests, warm up both paths and use the same token IDs with `Glimmer.generate(ids, limit, width=1)` and `width=16`. Change `engine.pipeline` to compare prefill modes. Generation speed excludes the first token. The returned timing includes device synchronization when the selected tokens move back to the CPU.
+Run `python -m glimmer.check` to exercise packing, expansion, projections, fused SwiGLU and windowed attention against references on both GPUs. Use the same input IDs in each comparison and warm each graph shape. The returned generation speed excludes the first token. It includes device synchronization to read token IDs.
+
+- `Glimmer(..., bits=0, draft_bits=0)` selects the original FP16 projection kernels for comparison. Use `bits=12` only for a separate target precision experiment. Precision settings do not change the files on disk.
+- `engine.generate(ids, limit, width=1)` disables speculation. For a chain control use `branching=False`. The selector temperature only ranks proposal branches. Target token selection is greedy.
+- For prefill comparison, toggle `engine.pipeline`. Avoid timing repeated prefixes from a separate serving engine without recording its cache hits.
+
+## Attribution
+
+The INT4 multiply in [planes.cu](planes.cu) and the probability model in [selector.inc](selector.inc) adapt [Glimmer Turbo 7d71493](https://github.com/NevermindNilas/glimmer-turbo/tree/7d7149360e64ade0dd919fd7e1ec465db81f83af). Both files include the upstream MIT notice. The implementation reads the QALT scale and offset tensors directly and runs without a llama.cpp server or GGUF conversion. Model weights and their licenses are separate.
