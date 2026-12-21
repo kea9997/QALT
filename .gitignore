@@ -127,3 +127,10 @@ __pycache__/
 !/docs/results.js
 !/docs/nano-256k.json
 !/docs/assets/share.png
+
+# Glimmer text backend (source only)
+!/glimmer/
+!/glimmer/*.py
+!/glimmer/kernels.cu
+!/glimmer/build.sh
+!/glimmer/README.md

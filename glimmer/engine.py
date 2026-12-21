@@ -1,0 +1,359 @@
+"""QALT Glimmer 1.5 · single-sequence inference directly from Meta INT4 shards."""
+
+import json
+import time
+from pathlib import Path
+
+import torch
+from safetensors import safe_open
+
+from .ops import Q4, flash, gate, invoke, lib, norm, rms
+
+PREFIX = "model.language_model."
+STOP = {200001, 200008}
+TAPS = (1, 13, 25, 37, 49)
+
+
+class Shards:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.files = {}
+        for p in sorted(self.path.glob("*.safetensors")):
+            f = safe_open(p, framework="pt", device="cpu")
+            for key in f.keys():  # noqa: SIM118 - safe_open exposes keys(), not iteration.
+                if key in self.files:
+                    raise ValueError(f"Duplicate tensor {key}")
+                self.files[key] = f
+
+    def read(self, key, dev):
+        return self.files[key].get_tensor(key).to(dev)
+
+    def linear(self, dev, *names):
+        def get(kind):
+            a = [self.read(n + ".weight_" + kind, dev) for n in names]
+            return torch.cat(a) if len(a) > 1 else a[0]
+
+        return Q4(get("packed"), get("offset"), get("scale"))
+
+
+class Embedding:
+    def __init__(self, f, dev):
+        self.q, self.z, self.s = [
+            f.read(PREFIX + "embed_tokens.weight_" + t, dev)
+            for t in ("packed", "offset", "scale")
+        ]
+
+        if (
+            self.q.shape != (202048, 3328)
+            or self.q.dtype != torch.uint8
+            or self.z.shape != (202048, 26)
+            or self.s.shape != self.z.shape
+        ):
+            raise ValueError("Unexpected token embedding format")
+
+    def raw(self, ids):
+        q = self.q.index_select(0, ids)
+        z = self.z.index_select(0, ids).float()
+        s = self.s.index_select(0, ids).float()
+        x = torch.stack([q & 15, q >> 4], -1).view(len(ids), 26, 256)
+        return ((x + z[:, :, None]) * s[:, :, None]).view(len(ids), 6656)
+
+    def __call__(self, ids):
+        return rms(self.raw(ids))
+
+
+def rotary(ctx, dev):
+    freq = 500000.0 ** (-torch.arange(64, device=dev, dtype=torch.float32) / 64.0)
+    theta = torch.outer(torch.arange(ctx, device=dev, dtype=torch.float32), freq)
+    return torch.stack([theta.cos(), theta.sin()], -1)
+
+
+class Layer:
+    def __init__(self, f, dev, i, ctx):
+        self.i = i
+        self.window = 2048 if i % 4 != 3 else 0
+        self.k = torch.empty(ctx, 2, 128, device=dev, dtype=torch.half)
+        self.v = torch.empty_like(self.k)
+        p = f"{PREFIX}layers.{i}."
+
+        def group(prefix, *names):
+            return f.linear(dev, *(p + prefix + "." + n + "_proj" for n in names))
+
+        self.qkvg = group("self_attn", "q", "k", "v", "gate")
+        self.out = group("self_attn", "o")
+        self.gu = group("mlp", "gate", "up")
+        self.down = group("mlp", "down")
+        for proj, dims in zip(
+            (self.qkvg, self.out, self.gu, self.down),
+            ((8704, 6656), (6656, 4096), (39936, 6656), (6656, 19968)),
+        ):
+            if (proj.n, proj.k) != dims:
+                raise ValueError(f"Invalid projection in layer {i}")
+
+        def weight(k):
+            return f.read(PREFIX + k + ".weight", dev).float()
+
+        self.pre, self.post, self.middle, self.end = [
+            weight(f"layers.{i}.{n}_layernorm") + 1
+            for n in ("input", "post_attention", "pre_feedforward", "post_feedforward")
+        ]
+        self.next = (
+            weight(f"layers.{i + 1}.input_layernorm") + 1 if i < 51 else weight("norm")
+        )
+
+        if any(
+            x.shape != (6656,)
+            for x in (self.pre, self.post, self.middle, self.end, self.next)
+        ):
+            raise ValueError("Unexpected norm size")
+
+    def __call__(self, x, r, pos, cq, ck, trig):
+        z = self.qkvg(x)
+        q = z.new_empty((len(x), 32, 128))
+        invoke(lib.kv, z, q, self.k, self.v, pos, trig, len(x), int(bool(self.window)))
+        a = flash(q, self.k, self.v, cq, ck, self.window)
+        x = norm(self.out(gate(z, a)), r, self.post, self.middle)
+        return norm(self.down(gate(self.gu(x))), r, self.end, self.next)
+
+
+class Stage:
+    def __init__(self, f, dev, start, stop, ctx, taps):
+        self.dev = dev
+        self.first = start == 0
+        self.last = stop == 52
+        self.taps = taps
+        self.graphs = {}
+        self.stream = torch.cuda.Stream(device=dev)
+        self.ctx = ctx
+        with torch.cuda.device(dev):
+            self.trig = rotary(ctx, dev)
+            if self.first:
+                self.embed = Embedding(f, dev)
+            self.layers = [Layer(f, dev, i, ctx) for i in range(start, stop)]
+            if self.last:
+                self.head = f.linear(dev, "lm_head")
+                if (self.head.n, self.head.k) != (202048, 6656):
+                    raise ValueError("Invalid language head")
+            torch.cuda.synchronize(dev)
+
+    def forward(self, data, pos, all_logits, skip_head=False):
+        n = len(data)
+        cq = pos.new_zeros(2)
+        cq[1].fill_(n)
+        ck = pos.new_zeros(2)
+        ck[1:] = pos + n
+        r = self.embed(data) if self.first else data.clone()
+        x = (rms(r) * self.layers[0].pre).half()
+        taps = []
+        for block in self.layers:
+            if self.taps and block.i in TAPS:
+                taps.append(r.half())
+            x = block(x, r, pos, cq, ck, self.trig)
+        if self.last and not skip_head:
+            # Positive output multiplier and tanh preserve the greedy argmax.
+            scores = self.head(x if all_logits else x[-1:])
+            result = scores.argmax(1)
+        else:
+            result = r
+        return result, taps
+
+    def run(self, data, offset, graph, all_logits):
+        with torch.cuda.device(self.dev):
+            if not graph:
+                pos = torch.tensor([offset], device=self.dev, dtype=torch.int32)
+                return self.forward(data, pos, all_logits)
+            key = (len(data), all_logits)
+            if key not in self.graphs:
+                buf = data.clone()
+                pos = torch.tensor([offset], device=self.dev, dtype=torch.int32)
+                graph = torch.cuda.CUDAGraph()
+                self.stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(self.stream):
+                    self.forward(buf, pos, all_logits)
+                torch.cuda.current_stream().wait_stream(self.stream)
+                with torch.cuda.graph(graph, stream=self.stream):
+                    result = self.forward(buf, pos, all_logits)
+                self.graphs[key] = (graph, buf, pos, result)
+            graph, buf, pos, result = self.graphs[key]
+            buf.copy_(data)
+            pos.fill_(offset)
+            graph.replay()
+            return result
+
+
+def sync(devices):
+    for i in devices:
+        torch.cuda.synchronize(i)
+
+
+class Glimmer:
+    def __init__(
+        self,
+        path,
+        ctx=131072,
+        devices=(0, 1),
+        split=26,
+        chunk=2048,
+        graphs=True,
+        assistant=None,
+        pipeline=True,
+    ):
+        path = Path(path)
+        config = json.loads((path / "config.json").read_text())["text_config"]
+        if (
+            config["model_type"] != "muse_glimmer_text"
+            or config["num_hidden_layers"] != 52
+            or any(
+                config.get(k) != v
+                for k, v in {
+                    "intermediate_size": 19968,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 2,
+                    "head_dim": 128,
+                    "sliding_window": 2048,
+                    "qk_scale_factor": 3.87,
+                    "rms_norm_eps": 1e-5,
+                    "post_norm_eps": 1e-8,
+                }.items()
+            )
+            or config["hidden_size"] != 6656
+            or config["vocab_size"] != 202048
+            or config["layer_types"]
+            != (["sliding_attention"] * 3 + ["full_attention"]) * 13
+            or config["layer_rope_theta"] != [500000.0, 500000.0, 500000.0, 0] * 13
+        ):
+            raise ValueError("Requires Muse Glimmer 1.5 30B INT4")
+        if not 1 <= ctx <= 131072 or not 1 <= chunk <= 4096 or not 0 < split < 52:
+            raise ValueError("Invalid context, chunk or split")
+        if len(set(devices)) != len(devices) or len(devices) not in (1, 2):
+            raise ValueError("Expected one or two distinct CUDA GPUs")
+        self.ctx, self.devices, self.chunk, self.graphs = ctx, devices, chunk, graphs
+        f = Shards(path)
+        bounds = [0, 52] if len(devices) == 1 else [0, split, 52]
+        self.stages = [
+            Stage(f, d, bounds[i], bounds[i + 1], ctx, assistant is not None)
+            for i, d in enumerate(devices)
+        ]
+        self.pipeline = pipeline
+        self.buffers = None
+        self.draft = None
+        if assistant is not None:
+            from .draft import Proposer
+
+            self.draft = Proposer(assistant, self.stages[0])
+            if self.draft.head is None:
+                with torch.cuda.device(devices[0]):
+                    self.draft.head = f.linear(devices[0], "lm_head")
+        torch.cuda.empty_cache()
+
+    def run(self, ids, offset, decode=False, all_logits=False):
+        if not 0 <= offset or offset + len(ids) > self.ctx or not len(ids):
+            raise ValueError("Context exceeded")
+        x = torch.tensor(ids, device=self.devices[0], dtype=torch.long)
+        taps = []
+        for stage in self.stages:
+            x, feats = stage.run(
+                x.to(stage.dev), offset, self.graphs and decode, all_logits
+            )
+            taps.extend(feats)
+        return x.tolist(), taps
+
+    def piped(self, ids, spec):
+        # Two pinned slots work even across a PCIe host bridge with P2P off.
+        a, b = self.stages
+        if self.buffers is None:
+            self.buffers = torch.empty(
+                (2, self.chunk, 6656), dtype=torch.float32, pin_memory=True
+            )
+        tokens = torch.tensor(ids, device=a.dev, dtype=torch.long)
+        streams = [torch.cuda.current_stream(d) for d in self.devices]
+        consumed = [None, None]
+        saved = []
+        for j, offset in enumerate(range(0, len(ids), self.chunk)):
+            slot = j % 2
+            part = tokens[offset : offset + self.chunk]
+            buf = self.buffers[slot, : len(part)]
+            last = offset + len(part) == len(ids)
+            with torch.cuda.device(a.dev):
+                pos = torch.full((1,), offset, dtype=torch.int32, device=a.dev)
+                state, left = a.forward(part, pos, False)
+                if consumed[slot] is not None:
+                    streams[0].wait_event(consumed[slot])
+                buf.copy_(state, non_blocking=True)
+                ready = streams[0].record_event()
+            with torch.cuda.device(b.dev):
+                streams[1].wait_event(ready)
+                state = buf.to(b.dev, non_blocking=True)
+                consumed[slot] = streams[1].record_event()
+                pos = torch.full((1,), offset, dtype=torch.int32, device=b.dev)
+                out, right = b.forward(state, pos, False, skip_head=not last)
+            if spec and offset + len(part) > len(ids) - 2048:
+                saved.append(left + right)
+        return out.tolist(), saved
+
+    @torch.inference_mode()
+    def generate(self, ids, limit, force=False, width=16):
+        if not 1 <= width <= 16:
+            raise ValueError("Expected width 1..16")
+        if (
+            not ids
+            or min(ids) < 0
+            or max(ids) >= 202048
+            or limit < 1
+            or len(ids) + limit > self.ctx
+        ):
+            raise ValueError("Invalid tokens or context exceeded")
+        spec = self.draft is not None and width > 1
+        start = time.perf_counter()
+        saved = []
+        if self.pipeline and len(self.stages) == 2 and len(ids) > self.chunk:
+            output, saved = self.piped(ids, spec)
+        else:
+            for begin in range(0, len(ids), self.chunk):
+                output, taps = self.run(ids[begin : begin + self.chunk], begin)
+                if spec and begin + len(taps[0]) > len(ids) - 2048:
+                    saved.append(taps)
+        first = time.perf_counter()
+        pos = len(ids)
+        if spec:
+            taps = [torch.cat(items)[-2048:] for items in zip(*saved)]
+            begin = pos - len(taps[0])
+        cycles = accepted = tries = 0
+        while len(output) < limit and (force or output[-1] not in STOP):
+            if spec and pos + 16 <= self.ctx:
+                guess = self.draft.propose(taps, begin, pos, output[-1])[: width - 1]
+                verified, taps = self.run([output[-1]] + guess, pos, True, True)
+                n = 1
+                tries += len(guess)
+                for a, b in zip(guess, verified):
+                    if a != b:
+                        break
+                    n += 1
+                # Count only tokens actually emitted before a stop or the limit.
+                # A full proposal consumes 16 feature slots. Its rejected
+                # suffix is overwritten by the next draft block before attention.
+                if width != 16:
+                    taps = [t[:n] for t in taps]
+                begin = pos
+                pos += n
+                for j, tok in enumerate(verified[:n]):
+                    accepted += int(j < n - 1)
+                    output.append(tok)
+                    if len(output) == limit or (not force and tok in STOP):
+                        break
+            else:
+                more, _ = self.run(output[-1:], pos, True)
+                output.extend(more)
+                pos += 1
+            cycles += 1
+        end = time.perf_counter()
+        return output, {
+            "prompt": len(ids),
+            "generated": len(output),
+            "pp": len(ids) / (first - start),
+            "tg": (len(output) - 1) / max(end - first, 1.0e-9),
+            "total": end - start,
+            "cycles": cycles,
+            "accepted": accepted,
+            "proposed": tries,
+        }
