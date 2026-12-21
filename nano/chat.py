@@ -29,6 +29,36 @@ def arguments(value):
     return dump(obj)
 
 
+def reasoning_effort(request):
+    """Map OpenAI and template controls to Nano's low/high/max tiers."""
+    template = request.get("chat_template_kwargs") or {}
+    thinking = request.get("thinking")
+    reasoning = request.get("reasoning")
+    if not isinstance(template, dict):
+        raise ValueError("expected a chat_template_kwargs object")
+    if (
+        request.get("enable_thinking") is False
+        or template.get("enable_thinking") is False
+        or thinking is False
+        or reasoning is False
+        or (isinstance(thinking, dict) and thinking.get("type") == "disabled")
+        or (isinstance(reasoning, dict) and reasoning.get("enabled") is False)
+    ):
+        return "off"
+    effort = (
+        request.get("reasoning_effort")
+        or (reasoning.get("effort") if isinstance(reasoning, dict) else None)
+        or template.get("reasoning_effort")
+        or "low"
+    )
+    key = str(effort).strip().lower()
+    if key in ("none", "minimal", "off"):
+        return "off"
+    if key in ("low", "high", "max"):
+        return key
+    return {"medium": "high", "xhigh": "max", "ultra": "max"}.get(key, "low")
+
+
 def encode(tok, request, context_length=131072):
     messages = request["messages"]
     if not isinstance(messages, list) or not messages:
@@ -62,7 +92,7 @@ def encode(tok, request, context_length=131072):
                 },
             }
         )
-    effort = request.get("reasoning_effort")
+    effort = reasoning_effort(request)
     settings = {
         "reasoning_effort": effort if effort in ("low", "high", "max") else "low"
     }
@@ -134,25 +164,42 @@ def encode(tok, request, context_length=131072):
 
 
 class Result:
-    """Stream complete UTF-8, suppress reasoning, publish calls only after EOS."""
+    """Stream complete UTF-8, optionally return separate reasoning, publish calls only after EOS."""
 
-    def __init__(self, tok, allowed, emit):
+    def __init__(self, tok, allowed, emit, *, trace=False):
         self.tok = tok
         self.allowed = allowed
         self.emit = emit
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.trace_decoder = codecs.getincrementaldecoder("utf-8")("replace") if trace else None
+        self.trace_parts = []
         self.hidden = False
         self.reasoning = 0
         self.parts = []
         self.pending = []
 
+    def _trace(self, data, final=False):
+        if self.trace_decoder is None:
+            return
+        text = self.trace_decoder.decode(data, final=final)
+        if final:
+            self.trace_decoder.reset()
+        if text:
+            self.trace_parts.append(text)
+            self.emit({"reasoning_content": text})
+
     def add(self, t):
+        # Tekken control IDs delimit reasoning. Never parse user-visible text as tags.
         if t == 34:
             self.hidden = True
-        if self.hidden:
+            self.reasoning += 1
+        elif self.hidden:
             self.reasoning += 1
             if t == 35:
+                self._trace(b"", final=True)
                 self.hidden = False
+            elif t != 2 and self.trace_decoder is not None:
+                self._trace(self.tok.raw[t])
         elif t == 9:
             self.pending.append([])
         elif t not in (2, 35):
@@ -167,6 +214,8 @@ class Result:
             self.emit({"content": s})
 
     def finish(self, ended, kind):
+        if self.hidden:
+            self._trace(b"", final=True)
         self.write(self.decoder.decode(b"", final=True))
         calls = []
         if ended:
@@ -187,6 +236,8 @@ class Result:
                 )
         answer = "".join(self.parts)
         message = {"role": "assistant", "content": answer or None}
+        if self.trace_parts:
+            message["reasoning_content"] = "".join(self.trace_parts)
         if calls:
             message["tool_calls"] = calls
             self.emit({"tool_calls": [dict(index=i, **c) for i, c in enumerate(calls)]})

@@ -104,6 +104,16 @@ curl -N http://127.0.0.1:18196/v1/chat/completions \
 
 Omit `stream` for a single JSON reply with timings. The streaming endpoint sends UTF-8 text as server-sent events, a finish reason, optional usage and timing data, then `[DONE]`. An error after streaming begins appears in an `error` event payload. The server uses greedy decoding. Set temperature to zero. JSON object and JSON schema requests guide the model. Validate returned data in your client.
 
+### Separate reasoning for Hermes
+
+Set `display.show_reasoning: true` in Hermes. To receive the model's optional reasoning segment, add these fields to the chat request on the loopback endpoint.
+
+```json
+{"include_reasoning": true, "reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": true}}
+```
+
+A local Hermes proxy can set the upstream header `X-QALT-Include-Reasoning: 1` instead. The request field takes precedence. The server returns the segment as `message.reasoning_content` or streams `delta.reasoning_content`. Content, JSON and tool arguments stay separate. Missing or empty segments produce no field. The default response omits the segment and still counts reasoning tokens. Set `include_reasoning: false` to hide the field or `enable_thinking: false` to set the reasoning budget to zero.
+
 For **Hermes**, use the custom OpenAI-compatible provider with base URL `http://127.0.0.1:18196/v1` and model `mistral-5-nano-uncensored`. A one-off check from a directory containing a harmless `ticket.txt` is enough to test a real read-only tool.
 
 ```bash

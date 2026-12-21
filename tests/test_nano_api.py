@@ -28,6 +28,7 @@ class Model:
     flash = False
 
     def generate(self, ids, limit, mtp, *, budget, emit, prefix_cache):
+        self.last_budget = budget
         self.last_limit = limit
         self.last = ids
         tokens = self.next[:limit]
@@ -68,13 +69,15 @@ class Tests(unittest.TestCase):
         self.user = {"role": "user", "content": "look up 42"}
         self.server.vram_key = ""
 
-    def request(self, route="/v1/chat/completions", key=None, **fields):
+    def request(self, route="/v1/chat/completions", key=None, trace_header=False, **fields):
         body = {"messages": [self.user], **fields}
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.server.server_port}" + route,
             data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"},
         )
+        if trace_header:
+            req.add_header("X-QALT-Include-Reasoning", "1")
         if key:
             req.add_header("Authorization", "Bearer " + key)
         with urllib.request.urlopen(req, timeout=3) as resp:
@@ -95,6 +98,56 @@ class Tests(unittest.TestCase):
             "서울 🌕",
         )
         self.assertNotIn("secret", json.dumps(rows))
+
+    def test_reasoning_stream_and_json(self):
+        self.model.next = [34] + self.enc("한🌐") + [35] + self.enc('{"n":7}') + [2]
+        params = dict(include_reasoning=True, response_format={"type": "json_object"})
+        normal = self.request(**params)
+        msg = normal["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], "한🌐")
+        self.assertEqual(json.loads(msg["content"]), {"n": 7})
+        rows = self.request(stream=True, stream_options={"include_usage": True}, **params)
+        self.assertEqual(rows[-1]["usage"], normal["usage"])
+        deltas = [r["choices"][0]["delta"] for r in rows[:-1]]
+        for key in ("reasoning_content", "content"):
+            self.assertEqual("".join(d.get(key, "") for d in deltas), msg[key])
+        self.assertFalse(any(d.get("reasoning_content") and d.get("content") for d in deltas))
+
+    def test_reasoning_controls(self):
+        self.assertNotIn("reasoning_content", self.request()["choices"][0]["message"])
+        via_proxy = self.request(trace_header=True)["choices"][0]["message"]
+        self.assertEqual(via_proxy["reasoning_content"], "secret")
+        hidden = self.request(trace_header=True, include_reasoning=False)
+        self.assertNotIn("reasoning_content", hidden["choices"][0]["message"])
+        for options in (
+            {"reasoning_effort": "off"},
+            {"thinking": {"type": "disabled"}},
+            {"enable_thinking": False},
+            {"chat_template_kwargs": {"enable_thinking": False}},
+            {"reasoning": {"enabled": False}},
+            {"reasoning_budget_tokens": 0},
+        ):
+            reply = self.request(include_reasoning=True, **options)
+            self.assertEqual(self.model.last_budget, 0)
+            self.assertNotIn("reasoning_content", reply["choices"][0]["message"])
+        reply = self.request(include_reasoning=True, reasoning={"exclude": True})
+        self.assertGreater(self.model.last_budget, 0)
+        self.assertNotIn("reasoning_content", reply["choices"][0]["message"])
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.request(include_reasoning="false")
+        self.assertEqual(error.exception.code, 400)
+        error.exception.close()
+
+    def test_reasoning_with_tools_and_truncation(self):
+        self.model.next = [34] + self.enc("test") + [35, 9] + self.enc("lookup") + [32, 2]
+        choice = self.request(include_reasoning=True, tools=self.tools)["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(choice["message"]["reasoning_content"], "test")
+        self.assertEqual(choice["message"]["tool_calls"][0]["function"]["name"], "lookup")
+        choice = self.request(include_reasoning=True, max_tokens=4)["choices"][0]
+        self.assertEqual(choice["finish_reason"], "length")
+        self.assertEqual(choice["message"]["reasoning_content"], "tes")
+        self.assertIsNone(choice["message"]["content"])
 
     def test_tools(self):
         self.model.next = [9] + self.enc("lookup") + [32] + self.enc('{"x":42}') + [2]

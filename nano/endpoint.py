@@ -9,10 +9,10 @@ import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 if __package__:
-    from .chat import Result, dump, encode
+    from .chat import Result, dump, encode, reasoning_effort
     from .engine import Engine
 else:
-    from chat import Result, dump, encode
+    from chat import Result, dump, encode, reasoning_effort
     from engine import Engine
 
 alias = "mistral-5-nano-uncensored"
@@ -157,7 +157,7 @@ class Handler(BaseHTTPRequestHandler):
             budget = max(
                 0, min(int(data.get("reasoning_budget_tokens", 1024)), limit // 3)
             )
-            if data.get("reasoning_effort") in ("none", "off", "minimal"):
+            if reasoning_effort(data) == "off":
                 budget = 0
             mtp = data.get("mtp", model.mtp)
             if not isinstance(mtp, bool):
@@ -194,7 +194,12 @@ class Handler(BaseHTTPRequestHandler):
                         )
                     )
 
-            result = Result(model.tok, allowed, chunk)
+            trace = data.get("include_reasoning", self.headers.get("X-QALT-Include-Reasoning") == "1")
+            if not isinstance(trace, bool):
+                raise ValueError("include_reasoning must be boolean")
+            reasoning = data.get("reasoning")
+            exclude = isinstance(reasoning, dict) and reasoning.get("exclude") is True
+            result = Result(model.tok, allowed, chunk, trace=trace and budget > 0 and not exclude)
             if stream:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
