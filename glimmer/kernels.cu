@@ -582,8 +582,9 @@ extern "C" int resume_pre(const float *r, const float *scale, half *out,
 
 // Glimmer's two-tap draft convolution. Round both products as in the
 // unfused reference before adding the previous row's contribution.
+template <bool residual>
 __global__ void causal_pair(const half *x, const half *proj, const float *base,
-                            half *y, int side) {
+                            void *y, int side) {
   int i = blockIdx.x * 256 + threadIdx.x;
   int r = i / 6656, k = i % 6656, b = side * 2;
   auto p = proj + (r * 4 + b) * 416 + k / 16;
@@ -591,12 +592,67 @@ __global__ void causal_pair(const half *x, const half *proj, const float *base,
   float z = __fmul_rn(__half2float(x[i]), __half2float(p[0]) + f[0]);
   if (r)
     z += __fmul_rn(__half2float(x[i - 6656]), __half2float(p[416]) + f[6656]);
-  y[i] = __float2half_rn(z);
+  // Keep the old rounding for every representable value. The output
+  // convolution feeds a float residual, so retain outliers in float.
+  half h = __float2half_rn(z);
+  if constexpr (residual)
+    static_cast<float *>(y)[i] = __hisinf(h) ? z : __half2float(h);
+  else
+    static_cast<half *>(y)[i] = h;
 }
-extern "C" int draft_pair(const half *x, const half *proj, const float *base,
-                          half *y, int side, Stream stream) {
-  if (side < 0 || side > 1)
+extern "C" int draft_pair_residual(const half *x, const half *proj,
+                                   const float *base, void *y, int side,
+                                   Stream stream) {
+  if (side == 0)
+    causal_pair<false><<<416, 256, 0, stream>>>(x, proj, base, y, 0);
+  else if (side == 1)
+    causal_pair<true><<<416, 256, 0, stream>>>(x, proj, base, y, 1);
+  else
     return cudaErrorInvalidValue;
-  causal_pair<<<416, 256, 0, stream>>>(x, proj, base, y, side);
+  return cudaGetLastError();
+}
+
+// All five layers of committed K/V or a single layer of draft Q/K/V.
+// RMS values are produced with the same ATen reduction as the reference.
+// Round each product before adding, as in the eager rotary expression.
+template <bool commit>
+__global__ void draft_store(const float *x, const half *raw, const float2 *trig,
+                            const float *weight, const long long *slots,
+                            half *cache, half *q, int capacity) {
+  int h = blockIdx.x % 40, r = blockIdx.x / 40, i = threadIdx.x;
+  int layer = commit ? h / 8 : 0, head = h % 8;
+  int base = (40 * r + h) * 128;
+  float a = __fmul_rn(x[base + i], weight[h * 128 + i]);
+  float b = __fmul_rn(x[base + 64 + i], weight[h * 128 + 64 + i]);
+  float2 cs = trig[64 * r + i];
+  float lo = __fmul_rn(a, cs.x) - __fmul_rn(b, cs.y);
+  float hi = __fmul_rn(b, cs.x) + __fmul_rn(a, cs.y);
+  half *dst;
+  if (!commit && h < 32) {
+    dst = q + (r * 32 + h) * 128;
+  } else {
+    auto slot = slots[r];
+    if (slot < 0 || slot >= capacity)
+      return;
+    dst = cache + ((2 * layer * capacity + slot) * 8 + head) * 128;
+    const int v = commit ? (r * 10 + layer * 2 + 1) * 1024 + head * 128
+                         : (48 * r + 40 + head) * 128;
+    dst[capacity * 1024 + i] = raw[v + i];
+    dst[capacity * 1024 + i + 64] = raw[v + i + 64];
+  }
+  dst[i] = __float2half_rn(lo);
+  dst[64 + i] = __float2half_rn(hi);
+}
+extern "C" int draft_pack(const float *x, const half *raw, const float2 *trig,
+                          const float *w, const long long *slots, half *cache,
+                          half *q, int capacity, int n, Stream stream) {
+  if (capacity <= 0 || capacity > 8192 || n < 1 || n > capacity)
+    return cudaErrorInvalidValue;
+  if (q)
+    draft_store<false>
+        <<<40 * n, 64, 0, stream>>>(x, raw, trig, w, slots, cache, q, capacity);
+  else
+    draft_store<true><<<40 * n, 64, 0, stream>>>(x, raw, trig, w, slots, cache,
+                                                 nullptr, capacity);
   return cudaGetLastError();
 }

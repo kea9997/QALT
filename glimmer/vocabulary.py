@@ -6,6 +6,7 @@ import torch
 
 from .ops import I, P, invoke, lib
 
+lib.rank_one.argtypes = [P, P, P, I, I, P]
 lib.rank16.argtypes = [P] * 4 + [I, P]
 
 
@@ -23,7 +24,7 @@ class Vocab:
         self.other = copy.copy(peer)
         self.dev = owner.w.device
         self.peer = peer.w.device
-        self.mid = 110592
+        self.mid = 110592 if k == 16 else 102400
         for q, start, end in (
             (self.local, 0, self.mid),
             (self.other, self.mid, owner.n),
@@ -34,14 +35,19 @@ class Vocab:
         self.x = torch.empty((rows, 6656), device=self.peer, dtype=torch.half)
         self.y = self.x.new_empty((rows, self.other.n))
         self.tmp = self.x.new_empty(26 * 4224)
-        self.score = self.x.new_empty((rows, 16))
-        self.work = self.x.new_empty((rows, 23, 16), dtype=torch.int32)
-        self.ids = self.x.new_empty((rows, 16), dtype=torch.long)
-        self.remote = self.x.new_empty((2, rows, 16), dtype=torch.float32)
+        if k == 1:
+            self.work = self.x.new_empty(
+                (rows, (self.other.n + 2047) // 2048), dtype=torch.long
+            )
+        else:
+            self.score = self.x.new_empty((rows, 16))
+            self.work = self.x.new_empty((rows, 23, 16), dtype=torch.int32)
+            self.ids = self.x.new_empty((rows, 16), dtype=torch.long)
+        self.remote = self.x.new_empty((2, rows, k), dtype=torch.float32)
         self.rt = torch.cuda.Stream(device=self.peer)
         self.tx = torch.cuda.Stream(device=self.dev)
         self.send = torch.empty((rows, 6656), dtype=torch.half, pin_memory=True)
-        self.recv = torch.empty((2, rows, 16), dtype=torch.float, pin_memory=True)
+        self.recv = torch.empty((2, rows, k), dtype=torch.float, pin_memory=True)
         self.gate = torch.cuda.Event()
         self.ready = torch.cuda.Event()
         self.done = torch.cuda.Event()
@@ -78,9 +84,12 @@ class Vocab:
                 0,
                 16,
             )
-            invoke(lib.rank16, self.y, self.work, self.score, self.ids, len(self.x))
-            self.remote[0].copy_(self.score)
-            self.remote[1].copy_(self.ids)
+            if self.k == 1:
+                invoke(lib.rank_one, self.y, self.work, self.remote, len(self.x), o.n)
+            else:
+                invoke(lib.rank16, self.y, self.work, self.score, self.ids, len(self.x))
+                self.remote[0].copy_(self.score)
+                self.remote[1].copy_(self.ids)
             self.recv.copy_(self.remote, non_blocking=True)
             self.done.record(self.rt)
         scores, ids = self.pick(self.local, x)

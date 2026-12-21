@@ -10,7 +10,7 @@ from .vocabulary import Vocab
 
 
 @torch.inference_mode()
-def check_ffn():
+def check_ffn(extra=0):
     for d in (0, 1):
         peer = 1 - d
         with torch.cuda.device(d):
@@ -22,7 +22,7 @@ def check_ffn():
                 return Q4(w, z, s, 16)
 
             layer = SimpleNamespace(gu=op(39936, 6656), down=op(6656, 19968))
-            w = Work(layer, Bridge(d, peer))
+            w = Work(layer, Bridge(d, peer, extra))
             st = torch.cuda.Stream(device=d)
 
             def ref(x, layer=layer):
@@ -144,6 +144,7 @@ def check_overlap():
 
 if __name__ == "__main__":
     torch.manual_seed(19)
-    check_ffn()
+    for extra in [0, 2, 16]:
+        check_ffn(extra)
     check_heads()
     check_overlap()

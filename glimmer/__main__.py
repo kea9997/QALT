@@ -42,19 +42,25 @@ def main():
     ap.add_argument(
         "--split",
         type=int,
-        default=32,
+        default=36,
         help="Number of layers on the lead GPU during generation",
     )
     ap.add_argument(
         "--prefill-split",
         type=int,
-        help="Lead GPU layers in pipelined prefill (defaults to the generation split)",
+        help="Lead GPU layers in pipelined prefill (up to 32 by default with parallel DFlash)",
     )
     ap.add_argument(
         "--helper-layers",
         type=int,
         default=0,
         help="Last N first-stage layers with FFN assistance from the second GPU",
+    )
+    ap.add_argument(
+        "--gate-groups",
+        type=int,
+        default=2,
+        help="Extra second-stage gate groups on the lead GPU (0 to 16)",
     )
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--limit", type=int, default=2048)
@@ -91,6 +97,7 @@ def main():
         split=args.split,
         prefill_split=args.prefill_split,
         helper_layers=args.helper_layers,
+        gate_groups=args.gate_groups,
         chunk=args.chunk,
         assistant=args.assistant,
         pipeline=not args.serial,

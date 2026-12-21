@@ -175,7 +175,8 @@ extern "C" int plane_layout(const unsigned char *w, const half2 *m, void *dst,
   return cudaGetLastError();
 }
 template <int P, bool skip_first = false>
-__global__ void planes(const half *x, u4_act<P> *tiles, int nu, int ncol) {
+__global__ void planes(const half *x, u4_act<P> *tiles, int nu, int ncol,
+                       const half *extra = nullptr, int count = 0) {
   int lane = threadIdx.x, c = 8 * blockIdx.y + threadIdx.y, u = blockIdx.x;
   if constexpr (skip_first) {
     if (u % 4 == 0)
@@ -184,6 +185,11 @@ __global__ void planes(const half *x, u4_act<P> *tiles, int nu, int ncol) {
   float v[8] = {};
   if (c < ncol) {
     const half *row = x + (c * nu + u) * 256 + u4_offset(lane);
+    if constexpr (skip_first) {
+      int dense = u - u / 4 - 1;
+      if (dense < count)
+        row = extra + (c * count + dense) * 256 + u4_offset(lane);
+    }
 #pragma unroll
     for (int j = 0; j < 4; j++) {
       v[j] = row[j];
@@ -196,7 +202,7 @@ __global__ void planes(const half *x, u4_act<P> *tiles, int nu, int ncol) {
 template <int P, int nt, int nw, bool swiglu, int shard = 0>
 __global__ void __launch_bounds__(nw * 32)
     plane_mm(const int4 *weights, const half2 *meta, const u4_act<P> *act,
-             half *dst, int nu, int tiles, int ncol) {
+             half *dst, int nu, int tiles, int ncol, int extra = 0) {
   constexpr int ncg = 2;
   constexpr bool clamp = false;
   extern __shared__ float shmem[];
@@ -204,6 +210,7 @@ __global__ void __launch_bounds__(nw * 32)
   int lane = threadIdx.x, g = lane / 4, t = lane % 4, iw = threadIdx.y, iv = 0;
   int tile0 = blockIdx.x * nr;
   if constexpr (shard == 1) {
+    tile0 += extra * 16;
     // Skip every fourth 256-wide group (warp zero of the down projection).
     tile0 += 16 * (1 + tile0 / 48);
   }
@@ -327,8 +334,15 @@ __global__ void __launch_bounds__(nw * 32)
           float v = sum[k][c][i];
           if constexpr (swiglu)
             v = v * sum[nr + k][c][i] / (1.f + __expf(-v));
-          dst[col * tiles * 16 + (tile0 + k) * 16 + g + 8 * (i / 2)] =
-              __float2half(v);
+          int tile = tile0 + k;
+          int at = col * tiles + tile;
+          if constexpr (shard == -1) {
+            // The helper returns only the extra activated columns, packed
+            // after the 20 groups it reduces on its own device.
+            at = tile < 320 ? col * 320 + tile
+                            : 16 * 320 + col * (tiles - 320) + (tile - 320);
+          }
+          dst[at * 16 + g + 8 * (i / 2)] = __float2half(v);
         }
       }
 }
@@ -381,22 +395,30 @@ extern "C" int combine(const float *first, const float *others, half *dst,
   restore_sum<<<416, 256, 0, stream>>>(first, others, dst);
   return cudaGetLastError();
 }
-extern "C" int partition(int code, const int4 *w, const half2 *mt,
-                         const half *x, half *out, void *scratch,
-                         cudaStream_t stream) {
+extern "C" int matrix_partition(int code, const int4 *w, const half2 *mt,
+                                const half *x, half *out, void *scratch,
+                                const half *extra, int count,
+                                cudaStream_t stream) {
+  if (count < 0 || count > 16 || (code == 2 && count && !extra))
+    return cudaErrorInvalidValue;
   auto act = static_cast<u4_act<4> *>(scratch);
   if (code == 1) {
     planes<<<dim3(26, 2), dim3(32, 8), 0, stream>>>(x, act, 26, 16);
-    plane_mm<4, 4, 2, true, 1>
-        <<<464, dim3(32, 2), 4096, stream>>>(w, mt, act, out, 26, 1248, 16);
+    plane_mm<4, 4, 2, true, 1><<<464 - count * 8, dim3(32, 2), 4096, stream>>>(
+        w, mt, act, out, 26, 1248, 16, count);
   } else if (code == 2) {
-    planes<4, true><<<dim3(78, 2), dim3(32, 8), 0, stream>>>(x, act, 78, 16);
+    planes<4, true>
+        <<<dim3(78, 2), dim3(32, 8), 0, stream>>>(x, act, 78, 16, extra, count);
     plane_mm<4, 2, 3, false, 2>
         <<<208, dim3(32, 3), 0, stream>>>(w, mt, act, out, 78, 416, 16);
   } else if (code == 3) {
     planes<<<dim3(20, 2), dim3(32, 8), 0, stream>>>(x, act, 20, 16);
     plane_mm<4, 1, 1, false, 3>
         <<<416, dim3(32, 1), 0, stream>>>(w, mt, act, out, 20, 416, 16);
+  } else if (code == 4) {
+    planes<<<dim3(26, 2), dim3(32, 8), 0, stream>>>(x, act, 26, 16);
+    plane_mm<4, 4, 2, true, -1><<<160 + 8 * count, dim3(32, 2), 4096, stream>>>(
+        w, mt, act, out, 26, 320 + 16 * count, 16);
   } else
     return cudaErrorInvalidValue;
   return cudaGetLastError();

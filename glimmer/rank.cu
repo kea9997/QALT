@@ -59,3 +59,55 @@ extern "C" int rank16(const half *logits, int *tmp, half *scores,
   final_top<<<rows, 256, 0, stream>>>(logits, tmp, scores, ids);
   return cudaGetLastError();
 }
+
+// Greedy verification only needs one winner per row. Encode a score and
+// the inverted token id so lower ids win equal-score ties.
+__device__ unsigned long long winner(unsigned long long v) {
+  __shared__ unsigned long long leaders[8];
+  const auto t = threadIdx.x;
+#pragma unroll
+  for (int d = 16; d; d >>= 1)
+    v = max(v, __shfl_xor_sync(0xffffffff, v, d));
+  if (t % 32 == 0)
+    leaders[t / 32] = v;
+  __syncthreads();
+  v = t < 8 ? leaders[t] : 0;
+#pragma unroll
+  for (int d = 4; d; d >>= 1)
+    v = max(v, __shfl_xor_sync(0xffffffff, v, d));
+  return v;
+}
+__global__ void best_page(const half *logits, unsigned long long *tmp, int n) {
+  const int base = blockIdx.x * 2048;
+  unsigned long long best = 0;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    int id = base + threadIdx.x + 256 * i;
+    if (id < n) {
+      unsigned long long key = ordinal(logits[blockIdx.y * n + id]);
+      best = max(best, (key << 18) | (262143ULL - id));
+    }
+  }
+  best = winner(best);
+  if (threadIdx.x == 0)
+    tmp[blockIdx.y * gridDim.x + blockIdx.x] = best;
+}
+__global__ void best_row(const half *logits, const unsigned long long *tmp,
+                         float *out, int n, int np) {
+  int t = threadIdx.x;
+  auto key = winner(t < np ? tmp[blockIdx.x * np + t] : 0ULL);
+  if (!t) {
+    int id = 262143 - (key & 262143);
+    out[blockIdx.x] = __half2float(logits[blockIdx.x * n + id]);
+    out[gridDim.x + blockIdx.x] = float(id);
+  }
+}
+extern "C" int rank_one(const half *logits, unsigned long long *tmp, float *out,
+                        int rows, int n, cudaStream_t stream) {
+  if (rows != 16 || n < 1 || n > 202048)
+    return cudaErrorInvalidValue;
+  int np = (n + 2047) / 2048;
+  best_page<<<dim3(np, rows), 256, 0, stream>>>(logits, tmp, n);
+  best_row<<<rows, 256, 0, stream>>>(logits, tmp, out, n, np);
+  return cudaGetLastError();
+}

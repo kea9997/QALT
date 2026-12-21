@@ -8,7 +8,8 @@ import torch
 from .engine import TAPS, Shards
 from .ops import I, P, flash, invoke, lib, rms
 
-lib.draft_pair.argtypes = [P] * 4 + [I, P]
+lib.draft_pack.argtypes = [P] * 7 + [I, I, P]
+lib.draft_pair_residual.argtypes = [P] * 4 + [I, P]
 
 
 def rotate(h, weight, table):
@@ -17,6 +18,38 @@ def rotate(h, weight, table):
     return torch.cat(
         [a * cs[..., 0] - b * cs[..., 1], b * cs[..., 0] + a * cs[..., 1]], -1
     ).half()
+
+
+def pack(raw, slots, table, weights, cache):
+    n = len(raw)
+    commit = cache.ndim == 5
+    if (
+        not raw.is_cuda
+        or raw.dtype != torch.half
+        or cache.dtype != torch.half
+        or table.dtype != torch.float32
+        or weights.dtype != torch.float32
+        or slots.dtype != torch.long
+        or any(
+            not t.is_contiguous() or t.device != raw.device
+            for t in (raw, slots, table, weights, cache)
+        )
+        or cache.ndim not in (4, 5)
+        or cache.shape[-2:] != (8, 128)
+        or cache.shape[:-3] != ((5, 2) if commit else (2,))
+        or raw.shape != ((n, 5, 2, 8, 128) if commit else (n, 48, 128))
+        or table.shape != (n, 64, 2)
+        or weights.shape != (40, 128)
+        or slots.shape != (n,)
+    ):
+        raise ValueError("Invalid draft projection or cache")
+    x = raw[:, :, 0].reshape(n, 40, 128) if commit else raw[:, :40]
+    normed = rms(x).contiguous()
+    q = None if commit else raw.new_empty((n, 32, 128))
+    invoke(
+        lib.draft_pack, normed, raw, table, weights, slots, cache, q, cache.size(-3), n
+    )
+    return q
 
 
 class Conv:
@@ -36,8 +69,15 @@ class Conv:
             or proj.dtype != torch.half
         ):
             raise ValueError("Unexpected DFlash convolution dimensions")
-        out = x.new_empty(x.shape)
-        invoke(lib.draft_pair, x.contiguous(), proj.contiguous(), self.base, out, side)
+        out = x.new_empty(x.shape, dtype=torch.float32 if side else torch.half)
+        invoke(
+            lib.draft_pair_residual,
+            x.contiguous(),
+            proj.contiguous(),
+            self.base,
+            out,
+            side,
+        )
         return out
 
     def __call__(self, x, fn):
@@ -50,7 +90,7 @@ HALF_CACHE = 4096
 
 
 class DraftLayer:
-    def __init__(self, f, i, d, ctx):
+    def __init__(self, f, i, d, cache):
         p = f"layers.{i}."
         self.ca = Conv(f, p + "attention_conv", d)
         self.cm = Conv(f, p + "mlp_conv", d)
@@ -78,17 +118,14 @@ class DraftLayer:
             19968,
         ):
             raise ValueError("Invalid draft MLP dimensions")
-        self.k = torch.empty(
-            (min(ctx + 32, HALF_CACHE * 2), 8, 128), device=d, dtype=torch.half
-        )
-        self.v = torch.empty_like(self.k)
+        self.cache = cache
+        self.k, self.v = cache.unbind(0)
+        self.qkn = torch.cat((self.qn.expand(32, 128), self.kn.expand(8, 128)))
 
     def __call__(self, r, idx, rot, cq, ck):
         def attention(x):
-            q, k, v = self.qkv(x).view(16, 48, 128).split([32, 8, 8], 1)
-            self.k.index_copy_(0, idx, rotate(k, self.kn, rot))
-            self.v.index_copy_(0, idx, v)
-            q = rotate(q, self.qn, rot)
+            raw = self.qkv(x).view(16, 48, 128)
+            q = pack(raw, idx, rot, self.qkn, self.cache)
             a = flash(q, self.k, self.v, cq, ck, 2048, causal=False)
             return self.o(a.view(16, -1))
 
@@ -114,7 +151,13 @@ class Proposer:
             self.fc = f.linear(d, "fc")
             self.hidden = f.read("hidden_norm.weight", d).float()
             self.norm = f.read("norm.weight", d).float()
-            self.layers = [DraftLayer(f, i, d, stage.ctx) for i in range(5)]
+            self.cache = torch.empty(
+                (5, 2, min(stage.ctx + 32, 2 * HALF_CACHE), 8, 128),
+                device=d,
+                dtype=torch.half,
+            )
+            self.layers = [DraftLayer(f, i, d, self.cache[i]) for i in range(5)]
+            self.kn = torch.cat([l.kn.expand(8, 128) for l in self.layers])
             self.kv = f.linear(
                 d,
                 *(
@@ -144,9 +187,7 @@ class Proposer:
     def slide(self, pos):
         if pos + 16 <= self.origin + 2 * HALF_CACHE:
             return
-        for layer in self.layers:
-            for cache in (layer.k, layer.v):
-                cache[:HALF_CACHE].copy_(cache[HALF_CACHE:])
+        self.cache[:, :, :HALF_CACHE].copy_(self.cache[:, :, HALF_CACHE:])
         self.origin += HALF_CACHE
         self.bias.fill_(self.origin)
 
@@ -155,9 +196,7 @@ class Proposer:
         kv = self.kv(x).view(len(x), 5, 2, 8, 128)
         trig = self.stage.trig.index_select(0, positions)
         slots = positions - self.bias
-        for i, layer in enumerate(self.layers):
-            layer.k.index_copy_(0, slots, rotate(kv[:, i, 0], layer.kn, trig))
-            layer.v.index_copy_(0, slots, kv[:, i, 1])
+        pack(kv, slots, trig, self.kn, self.cache)
 
     def forward(self, pos, base, features):
         self.commit(features, self.arange + base)

@@ -11,19 +11,24 @@ import torch
 
 from .ops import I, P, invoke, lib
 
-lib.partition.argtypes = [I] + [P] * 6
+lib.matrix_partition.argtypes = [I] + [P] * 6 + [I, P]
 lib.combine.argtypes = [P] * 4
 
 
-def remote(q, dev, gate):
+def remote(q, dev, gate, extra=0):
     obj = copy.copy(q)
-    # Replicate exactly the groups contributing to the first partial sum.
+    # Every fourth group belongs to the first down-projection sum.
+    # The helper also produces a short contiguous buffer of gate outputs
+    # for the first few groups of the other three sums.
     if gate:
 
         def part(x):
-            return x.view(2, 78, -1)[:, ::4].contiguous().to(dev)
+            weights = x.view(2, 78, -1)
+            extra_ids = [g for g in range(78) if g % 4][:extra]
+            groups = list(range(0, 78, 4)) + extra_ids
+            return weights[:, groups].contiguous().to(dev)
 
-        obj.n = 10240
+        obj.n = 2 * 256 * (20 + extra)
     else:
 
         def part(x):
@@ -36,22 +41,30 @@ def remote(q, dev, gate):
     return obj
 
 
-def part(code, q, x):
+def part(code, q, x, extra=0, columns=None):
     sh = {1: (16, 19968), 2: (3, 16, 6656), 3: (16, 6656)}
     out = x.new_empty(sh[code], dtype=torch.half if code == 1 else torch.float32)
     tmp = x.new_empty((q.k // 256 * 4224,))
-    invoke(lib.partition, code, q.w, q.mt, x, out, tmp)
+    invoke(lib.matrix_partition, code, q.w, q.mt, x, out, tmp, columns, extra)
     return out
 
 
 class Bridge:
-    def __init__(self, dev, peer):
+    def __init__(self, dev, peer, extra=0):
+        if type(extra) is not int or not 0 <= extra <= 16:
+            raise ValueError("Expected 0 to 16 extra gate groups")
+        self.extra = extra
         self.dev = dev
         self.peer = peer
         # The graph pool belongs to the capturing GPU. Every buffer used
         # by the other device must live for the full lifetime of the graph.
         self.y = torch.empty((16, 6656), device=peer, dtype=torch.half)
-        self.gu = self.y.new_empty((16, 5120))
+        self.gu = self.y.new_empty((16 * (5120 + extra * 256),))
+        if extra:
+            self.tail = self.gu[16 * 5120 :]
+            self.host = torch.empty_like(self.tail, device="cpu", pin_memory=True)
+            self.columns = torch.empty_like(self.tail, device=dev)
+            self.early = torch.cuda.Stream(device=peer)
         self.tmp = self.y.new_empty(26 * 4224)
         self.out = self.y.new_empty((16, 6656), dtype=torch.float32)
         self.rt = torch.cuda.Stream(device=peer)
@@ -65,8 +78,11 @@ class Bridge:
 class Work:
     def __init__(self, layer, b):
         self.b = b
-        self.gu = remote(layer.gu, b.peer, True)
+        self.gu = remote(layer.gu, b.peer, True, b.extra)
         self.down = remote(layer.down, b.peer, False)
+        self.prepared = torch.cuda.Event()
+        self.dispatched = torch.cuda.Event()
+        self.received = torch.cuda.Event()
         self.go = torch.cuda.Event()
         self.rdy = torch.cuda.Event()
         self.end = torch.cuda.Event()
@@ -91,26 +107,49 @@ class Work:
             b.rt.wait_event(self.rdy)
             b.y.copy_(b.send, non_blocking=True)
             invoke(
-                lib.plane4,
+                lib.matrix_partition,
+                4,
                 self.gu.w,
                 self.gu.mt,
                 b.y,
                 b.gu,
                 b.tmp,
-                10240,
-                6656,
-                16,
-                1,
-                16,
+                None,
+                b.extra,
             )
-            invoke(lib.partition, 3, self.down.w, self.down.mt, b.gu, b.out, b.tmp)
+            if b.extra:
+                self.prepared.record(b.rt)
+                with torch.cuda.stream(b.early):
+                    b.early.wait_event(self.prepared)
+                    b.host.copy_(b.tail, non_blocking=True)
+                    self.dispatched.record(b.early)
+            invoke(
+                lib.matrix_partition,
+                3,
+                self.down.w,
+                self.down.mt,
+                b.gu,
+                b.out,
+                b.tmp,
+                None,
+                0,
+            )
             b.recv.copy_(b.out, non_blocking=True)
             self.end.record(b.rt)
         with torch.cuda.stream(b.rx):
+            if b.extra:
+                b.rx.wait_event(self.dispatched)
+                b.columns.copy_(b.host, non_blocking=True)
+                self.received.record(b.rx)
             b.rx.wait_event(self.end)
             b.first.copy_(b.recv, non_blocking=True)
             self.rx.record(b.rx)
-        rest = part(2, layer.down, part(1, layer.gu, x))
+        # Start the local gate before waiting for the extra columns.
+        # Only the final reduction depends on the full FP32 result.
+        local = part(1, layer.gu, x, b.extra)
+        if b.extra:
+            st.wait_event(self.received)
+        rest = part(2, layer.down, local, b.extra, b.columns if b.extra else None)
         st.wait_event(self.rx)
         first = b.first
         z = torch.empty_like(x)

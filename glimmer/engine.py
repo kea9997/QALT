@@ -260,7 +260,7 @@ class Glimmer:
         path,
         ctx=131072,
         devices=(1, 0),
-        split=32,
+        split=36,
         chunk=2048,
         graphs=True,
         assistant=None,
@@ -271,6 +271,7 @@ class Glimmer:
         parallel=True,
         helper_layers=0,
         prefill_split=None,
+        gate_groups=2,
     ):
         path = Path(path)
         config = json.loads((path / "config.json").read_text())["text_config"]
@@ -303,8 +304,12 @@ class Glimmer:
             raise ValueError("Expected one or two distinct CUDA GPUs")
         if type(helper_layers) is not int or not 0 <= helper_layers <= split:
             raise ValueError("Invalid number of assisted first-stage layers")
+        if type(gate_groups) is not int or not 0 <= gate_groups <= 16:
+            raise ValueError("Expected 0 to 16 extra gate groups")
         if prefill_split is None:
-            prefill_split = split
+            prefill_split = (
+                min(32, split) if parallel and assistant is not None else split
+            )
         if type(prefill_split) is not int or not 1 <= prefill_split <= split:
             raise ValueError("Expected 1 <= prefill_split <= split")
         self.ctx, self.devices, self.chunk, self.graphs = ctx, devices, chunk, graphs
@@ -336,7 +341,7 @@ class Glimmer:
                 # The lead always assists the second stage.
                 count = helper_layers if i == 0 else len(stage.layers)
                 if count:
-                    b = Bridge(stage.dev, devices[1 - i])
+                    b = Bridge(stage.dev, devices[1 - i], gate_groups if i == 1 else 0)
                     for layer in stage.layers[-count:]:
                         layer.parallel = Work(layer, b)
             if draft_bits == 16:

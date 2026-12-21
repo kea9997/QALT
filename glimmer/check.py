@@ -1,6 +1,6 @@
 import torch
 
-from .draft import Conv
+from .draft import Conv, pack, rotate
 from .ops import Q4, flash, norm, resume
 from .tree import branch, packed
 
@@ -22,10 +22,61 @@ def check_boundary_and_conv(d):
             s = torch.randn(6656, device=d)
             out = norm(x, r, s, s)
             assert torch.equal(out, resume(r, s))
+        c.base.zero_()
+        proj.zero_()
+        x.fill_(2048)
+        proj[:, 832:1248] = 64
+        proj[::2, 832:1248] = -64
+        wide = c.mix(x, proj, 1)
+        assert wide.dtype == torch.float32
+        assert (wide[::2] == -131072).all() and (wide[1::2] == 131072).all()
         print("causal_pair and resume exact", d)
 
 
+def check_draft_store():
+    torch.manual_seed(8)
+    for d in [1, 0]:
+        with torch.cuda.device(d):
+            for n in [1, 7, 16, 199, 2048]:
+                for commit in [True, False]:
+                    if not commit and n != 16:
+                        continue
+                    raw = torch.randn(
+                        (n, 5, 2, 8, 128) if commit else (n, 48, 128),
+                        device=d,
+                        dtype=torch.half,
+                    )
+                    idx = torch.randperm(n + 18, device=d)[:n]
+                    table = torch.randn(n, 64, 2, device=d)
+                    w = torch.randn(40, 128, device=d)
+                    shape = (2, n + 18, 8, 128)
+                    cache = raw.new_zeros((5, *shape) if commit else shape)
+                    ref = torch.zeros_like(cache)
+                    q = pack(raw, idx, table, w, cache)
+                    if commit:
+                        for j in range(5):
+                            ref[j, 0].index_copy_(
+                                0,
+                                idx,
+                                rotate(raw[:, j, 0], w[j * 8 : j * 8 + 8], table),
+                            )
+                            ref[j, 1].index_copy_(0, idx, raw[:, j, 1])
+                    else:
+                        assert torch.equal(q, rotate(raw[:, :32], w[:32], table)), (
+                            "query"
+                        )
+                        ref[0].index_copy_(0, idx, rotate(raw[:, 32:40], w[32:], table))
+                        ref[1].index_copy_(0, idx, raw[:, 40:])
+                    assert torch.equal(ref, cache), (
+                        commit,
+                        n,
+                        int((ref != cache).sum()),
+                    )
+            print("draft pack exact", d)
+
+
 def test():
+    check_draft_store()
     torch.manual_seed(321)
     for dev in (0, 1):
         with torch.cuda.device(dev):
