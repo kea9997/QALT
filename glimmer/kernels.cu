@@ -555,3 +555,48 @@ extern "C" int branch_attn(const H *q, const H *k, const H *v, H *y, float *tmp,
   gqa_sum<<<512, 32, 0, stream>>>(tmp, y, p, win, splits);
   return cudaGetLastError();
 }
+
+// Reproduce the next-layer half input from the FP32 residual when the
+// physical stage boundary differs from the original normalization point.
+__global__ void resume_norm(const float *r, const float *scale, half *out) {
+  const int i = blockIdx.x * 6656 + threadIdx.x;
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 26; ++j) {
+    float v = r[i + 256 * j];
+    ss += v * v;
+  }
+  float u = invrms(ss, 6656, 1.e-5f);
+#pragma unroll
+  for (int j = 0; j < 26; ++j)
+    out[i + 256 * j] =
+        __float2half(r[i + 256 * j] * u * scale[threadIdx.x + 256 * j]);
+}
+extern "C" int resume_pre(const float *r, const float *scale, half *out,
+                          int rows, Stream stream) {
+  if (rows <= 0)
+    return cudaErrorInvalidValue;
+  resume_norm<<<rows, 256, 0, stream>>>(r, scale, out);
+  return cudaGetLastError();
+}
+
+// Glimmer's two-tap draft convolution. Round both products as in the
+// unfused reference before adding the previous row's contribution.
+__global__ void causal_pair(const half *x, const half *proj, const float *base,
+                            half *y, int side) {
+  int i = blockIdx.x * 256 + threadIdx.x;
+  int r = i / 6656, k = i % 6656, b = side * 2;
+  auto p = proj + (r * 4 + b) * 416 + k / 16;
+  auto f = base + b * 6656 + k;
+  float z = __fmul_rn(__half2float(x[i]), __half2float(p[0]) + f[0]);
+  if (r)
+    z += __fmul_rn(__half2float(x[i - 6656]), __half2float(p[416]) + f[6656]);
+  y[i] = __float2half_rn(z);
+}
+extern "C" int draft_pair(const half *x, const half *proj, const float *base,
+                          half *y, int side, Stream stream) {
+  if (side < 0 || side > 1)
+    return cudaErrorInvalidValue;
+  causal_pair<<<416, 256, 0, stream>>>(x, proj, base, y, side);
+  return cudaGetLastError();
+}

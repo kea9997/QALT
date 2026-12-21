@@ -1,5 +1,6 @@
 """QALT Glimmer 1.5 · single-sequence inference directly from Meta INT4 shards."""
 
+import copy
 import json
 import time
 from pathlib import Path
@@ -8,7 +9,7 @@ import torch
 from safetensors import safe_open
 
 from . import tree
-from .ops import Q4, flash, gate, invoke, lib, norm, rms
+from .ops import Q4, flash, gate, invoke, lib, norm, resume, rms
 
 PREFIX = "model.language_model."
 STOP = {200001, 200008}
@@ -177,9 +178,17 @@ class Stage:
         ck = pos.new_zeros(2)
         ck[1:] = pos + n if info is None else pos
         r = self.embed(data) if self.first else data.clone()
-        x = (rms(r) * self.layers[0].pre).half()
+        # Keep the original layer-24 RMS reduction independent of placement.
+        start = self.layers[0]
+        x = (
+            (rms(r) * start.pre).half()
+            if self.first or start.i == 24
+            else resume(r, start.pre)
+        )
         taps = []
         for block in self.layers:
+            if block.i == 24 and block is not start:
+                x = (rms(r) * block.pre).half()
             x = block(x, r, pos, cq, ck, self.trig, info, capacity)
             # DFlash target_layer_ids refer to outputs of zero-based layers.
             if self.taps and block.i in TAPS:
@@ -241,8 +250,8 @@ class Glimmer:
         self,
         path,
         ctx=131072,
-        devices=(0, 1),
-        split=24,
+        devices=(1, 0),
+        split=32,
         chunk=2048,
         graphs=True,
         assistant=None,
@@ -251,6 +260,8 @@ class Glimmer:
         draft_bits=16,
         prefill_cache=True,
         parallel=True,
+        helper_layers=0,
+        prefill_split=None,
     ):
         path = Path(path)
         config = json.loads((path / "config.json").read_text())["text_config"]
@@ -281,6 +292,12 @@ class Glimmer:
             raise ValueError("Invalid context, chunk or split")
         if len(set(devices)) != len(devices) or len(devices) not in (1, 2):
             raise ValueError("Expected one or two distinct CUDA GPUs")
+        if type(helper_layers) is not int or not 0 <= helper_layers <= split:
+            raise ValueError("Invalid number of assisted first-stage layers")
+        if prefill_split is None:
+            prefill_split = split
+        if type(prefill_split) is not int or not 1 <= prefill_split <= split:
+            raise ValueError("Expected 1 <= prefill_split <= split")
         self.ctx, self.devices, self.chunk, self.graphs = ctx, devices, chunk, graphs
         if bits not in (0, 12, 16) or draft_bits not in (0, 12, 16):
             raise ValueError("Invalid activation precision")
@@ -306,9 +323,13 @@ class Glimmer:
             from .share import Bridge, Work
 
             for i, stage in enumerate(self.stages):
-                b = Bridge(stage.dev, devices[1 - i])
-                for layer in stage.layers:
-                    layer.parallel = Work(layer, b)
+                # Keep the first part of verification entirely on the lead GPU.
+                # The lead always assists the second stage.
+                count = helper_layers if i == 0 else len(stage.layers)
+                if count:
+                    b = Bridge(stage.dev, devices[1 - i])
+                    for layer in stage.layers[-count:]:
+                        layer.parallel = Work(layer, b)
             if draft_bits == 16:
                 from .vocabulary import Vocab
 
@@ -316,9 +337,24 @@ class Glimmer:
                 target.vocab = Vocab(target.head, self.draft.head, 1, 16)
                 self.draft.vocab = Vocab(self.draft.head, target.head, 16, 15)
             sync(devices)
+        # The input pipeline favors near-equal stages. Reconstruct only
+        # the boundary layers on the second GPU for multi-chunk prefill.
+        self.prefill_stages = self.stages
+        self.handoff = []
+        if self.pipeline and len(devices) == 2 and prefill_split < split:
+            a, b = (copy.copy(st) for st in self.stages)
+            f.bits = bits
+            with torch.cuda.device(b.dev):
+                replicas = [
+                    Layer(f, b.dev, i, ctx) for i in range(prefill_split, split)
+                ]
+            self.handoff = list(zip(replicas, a.layers[prefill_split:]))
+            a.layers = a.layers[:prefill_split]
+            b.layers = replicas + b.layers
+            self.prefill_stages = [a, b]
         torch.cuda.empty_cache()
         self.prefill_bytes = []
-        for stage in self.stages:
+        for stage in self.prefill_stages:
             used = 0
             if prefill_cache:
                 with torch.cuda.device(stage.dev):
@@ -369,7 +405,7 @@ class Glimmer:
 
     def piped(self, ids, spec):
         # Two pinned slots work even across a PCIe host bridge with P2P off.
-        a, b = self.stages
+        a, b = self.prefill_stages
         if self.buffers is None:
             self.buffers = torch.empty(
                 (2, self.chunk, 6656), dtype=torch.float32, pin_memory=True
@@ -405,6 +441,12 @@ class Glimmer:
                 out, right = b.forward(state, pos, False, skip_head=not last)
             if spec and offset + len(part) > len(ids) - 2048:
                 saved.append(left + right)
+        # Only layers with different owners need a copy. For local
+        # attention earlier entries can no longer enter the 2K window.
+        for src, dst in self.handoff:
+            start = max(0, len(ids) - src.window) if src.window else 0
+            dst.k[start : len(ids)].copy_(src.k[start : len(ids)])
+            dst.v[start : len(ids)].copy_(src.v[start : len(ids)])
         return out.tolist(), saved
 
     @torch.inference_mode()
@@ -445,6 +487,7 @@ class Glimmer:
         if spec:
             taps = [torch.cat(items)[-2048:] for items in zip(*saved)]
             begin = pos - len(taps[0])
+            self.draft.reset_window(begin)
         if spec and branching and fitted:
             history = torch.empty(len(ids) + limit, dtype=torch.int32, device="cpu")
             history[:pos] = torch.tensor(ids, dtype=torch.int32)

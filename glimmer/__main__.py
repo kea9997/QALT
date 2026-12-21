@@ -32,7 +32,30 @@ def main():
     ap.add_argument("--model", required=True, type=Path)
     ap.add_argument("--assistant", type=Path, help="matching DFlash-2 directory")
     ap.add_argument("--ctx", type=int, default=131072)
-    ap.add_argument("--split", type=int, default=24)
+    ap.add_argument(
+        "--lead-gpu",
+        type=int,
+        choices=(0, 1),
+        default=1,
+        help="CUDA ordinal for the first stage and DFlash",
+    )
+    ap.add_argument(
+        "--split",
+        type=int,
+        default=32,
+        help="Number of layers on the lead GPU during generation",
+    )
+    ap.add_argument(
+        "--prefill-split",
+        type=int,
+        help="Lead GPU layers in pipelined prefill (defaults to the generation split)",
+    )
+    ap.add_argument(
+        "--helper-layers",
+        type=int,
+        default=0,
+        help="Last N first-stage layers with FFN assistance from the second GPU",
+    )
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--limit", type=int, default=2048)
     ap.add_argument(
@@ -64,7 +87,10 @@ def main():
     model = Glimmer(
         args.model,
         ctx=args.ctx,
+        devices=(args.lead_gpu, 1 - args.lead_gpu),
         split=args.split,
+        prefill_split=args.prefill_split,
+        helper_layers=args.helper_layers,
         chunk=args.chunk,
         assistant=args.assistant,
         pipeline=not args.serial,

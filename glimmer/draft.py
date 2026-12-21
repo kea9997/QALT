@@ -6,7 +6,9 @@ from pathlib import Path
 import torch
 
 from .engine import TAPS, Shards
-from .ops import flash, rms
+from .ops import I, P, flash, invoke, lib, rms
+
+lib.draft_pair.argtypes = [P] * 4 + [I, P]
 
 
 def rotate(h, weight, table):
@@ -19,20 +21,32 @@ def rotate(h, weight, table):
 
 class Conv:
     def __init__(self, f, p, d):
-        self.base = f.read(p + ".base_kernel", d).float()
+        self.base = f.read(p + ".base_kernel", d).float().contiguous().view(4, 6656)
         self.kernel = f.read(p + ".kernel_projection.weight", d).half()
 
-    @staticmethod
-    def mix(x, c):
-        a = x.float() * c[:, 0]
-        a[1:] += x[:-1].float() * c[1:, 1]
-        return a.half()
+    def mix(self, x, proj, side):
+        if (
+            not x.is_cuda
+            or x.device != proj.device
+            or x.device != self.base.device
+            or side not in (0, 1)
+            or x.shape != (16, 6656)
+            or x.dtype != torch.half
+            or proj.shape != (16, 1664)
+            or proj.dtype != torch.half
+        ):
+            raise ValueError("Unexpected DFlash convolution dimensions")
+        out = x.new_empty(x.shape)
+        invoke(lib.draft_pair, x.contiguous(), proj.contiguous(), self.base, out, side)
+        return out
 
     def __call__(self, x, fn):
-        # Token-dependent depthwise, two causal taps on either side.
-        c = (x @ self.kernel.T).float().view(16, 2, 2, 416, 1)
-        c = (c + self.base.view(1, 2, 2, 416, 16)).flatten(3)
-        return self.mix(fn(self.mix(x, c[:, 0])), c[:, 1])
+        proj = x @ self.kernel.T
+        return self.mix(fn(self.mix(x, proj, 0)), proj, 1)
+
+
+# Preserve more than the full 2,048-token attention window on every slide.
+HALF_CACHE = 4096
 
 
 class DraftLayer:
@@ -64,7 +78,9 @@ class DraftLayer:
             19968,
         ):
             raise ValueError("Invalid draft MLP dimensions")
-        self.k = torch.empty((ctx + 32, 8, 128), device=d, dtype=torch.half)
+        self.k = torch.empty(
+            (min(ctx + 32, HALF_CACHE * 2), 8, 128), device=d, dtype=torch.half
+        )
         self.v = torch.empty_like(self.k)
 
     def __call__(self, r, idx, rot, cq, ck):
@@ -118,23 +134,40 @@ class Proposer:
             self.cq = torch.tensor([0, 16], device=d, dtype=torch.int32)
             self.arange = torch.arange(16, device=d)
             self.graph = None
+            self.origin = 0
+            self.bias = torch.zeros(1, device=d, dtype=torch.long)
+
+    def reset_window(self, begin):
+        self.origin = begin // HALF_CACHE * HALF_CACHE
+        self.bias.fill_(self.origin)
+
+    def slide(self, pos):
+        if pos + 16 <= self.origin + 2 * HALF_CACHE:
+            return
+        for layer in self.layers:
+            for cache in (layer.k, layer.v):
+                cache[:HALF_CACHE].copy_(cache[HALF_CACHE:])
+        self.origin += HALF_CACHE
+        self.bias.fill_(self.origin)
 
     def commit(self, features, positions):
         x = rms(self.fc(features), self.hidden).half()
         kv = self.kv(x).view(len(x), 5, 2, 8, 128)
         trig = self.stage.trig.index_select(0, positions)
+        slots = positions - self.bias
         for i, layer in enumerate(self.layers):
-            layer.k.index_copy_(0, positions, rotate(kv[:, i, 0], layer.kn, trig))
-            layer.v.index_copy_(0, positions, kv[:, i, 1])
+            layer.k.index_copy_(0, slots, rotate(kv[:, i, 0], layer.kn, trig))
+            layer.v.index_copy_(0, slots, kv[:, i, 1])
 
     def forward(self, pos, base, features):
         self.commit(features, self.arange + base)
         idx = self.arange + pos
-        ck = torch.cat([self.cq[:1], pos.int() + 16])
+        ck = torch.cat([self.cq[:1], (pos - self.bias).int() + 16])
         r = self.stage.embed.raw(self.ids)
         trig = self.stage.trig.index_select(0, idx)
+        slots = idx - self.bias
         for layer in self.layers:
-            r = layer(r, idx, trig, self.cq, ck)
+            r = layer(r, slots, trig, self.cq, ck)
         h = rms(r[1:], self.norm).half()
         if self.vocab is not None:
             scores, choices = self.vocab(h)
@@ -152,6 +185,7 @@ class Proposer:
 
     def propose(self, taps, begin, pos, anchor):
         with torch.cuda.device(self.d):
+            self.slide(pos)
             features = torch.cat([t.to(self.d) for t in taps], -1)
             # Before verification any rejected positions are overwritten by
             # the subsequent draft block. No stale KV can enter its prefix.

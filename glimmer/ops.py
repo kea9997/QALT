@@ -179,3 +179,24 @@ def flash(q, k, v, cq, ck, window, causal=True):
         window_size_left=window - 1 if window else -1,
         window_size_right=0 if causal else -1,
     )[0]
+
+
+lib.resume_pre.argtypes = [P, P, P, I, P]
+
+
+def resume(r, scale):
+    if (
+        not r.is_cuda
+        or r.device != scale.device
+        or r.ndim != 2
+        or r.shape[1] != 6656
+        or scale.shape != (6656,)
+        or r.dtype != torch.float32
+        or scale.dtype != torch.float32
+        or not r.is_contiguous()
+        or not scale.is_contiguous()
+    ):
+        raise ValueError("Expected contiguous FP32 residuals and scale on one GPU")
+    out = torch.empty_like(r, dtype=torch.half)
+    invoke(lib.resume_pre, r, scale, out, len(r))
+    return out

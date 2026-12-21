@@ -1,13 +1,35 @@
 import torch
 
-from .ops import Q4, flash
+from .draft import Conv
+from .ops import Q4, flash, norm, resume
 from .tree import branch, packed
+
+
+def check_boundary_and_conv(d):
+    with torch.cuda.device(d):
+        torch.manual_seed(9)
+        c = object.__new__(Conv)
+        c.base = torch.randn(4, 6656, device=d)
+        for i in range(12):
+            proj = torch.randn(16, 1664, device=d, dtype=torch.half)
+            u = proj.float().view(16, 2, 2, 416, 1) + c.base.view(1, 2, 2, 416, 16)
+            x = torch.randn(16, 6656, device=d, dtype=torch.half)
+            for side in (0, 1):
+                y = x.float() * u[:, side, 0].reshape(16, 6656)
+                y[1:] += x[:-1].float() * u[1:, side, 1].reshape(15, 6656)
+                assert torch.equal(c.mix(x, proj, side), y.half())
+            r = torch.randn(16, 6656, device=d)
+            s = torch.randn(6656, device=d)
+            out = norm(x, r, s, s)
+            assert torch.equal(out, resume(r, s))
+        print("causal_pair and resume exact", d)
 
 
 def test():
     torch.manual_seed(321)
     for dev in (0, 1):
         with torch.cuda.device(dev):
+            check_boundary_and_conv(dev)
             n, k = 256, 6656
             w = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device=dev)
             z = torch.randn(n, k // 256, device=dev, dtype=torch.half) - 8
