@@ -174,10 +174,14 @@ extern "C" int plane_layout(const unsigned char *w, const half2 *m, void *dst,
                                        k / 256);
   return cudaGetLastError();
 }
-template <int P, bool skip_first = false>
+template <int P, bool skip_first = false, bool partial = false>
 __global__ void planes(const half *x, u4_act<P> *tiles, int nu, int ncol,
                        const half *extra = nullptr, int count = 0) {
   int lane = threadIdx.x, c = 8 * blockIdx.y + threadIdx.y, u = blockIdx.x;
+  if constexpr (partial) {
+    if (u % 4 == 0 && u / 4 < count)
+      return;
+  }
   if constexpr (skip_first) {
     if (u % 4 == 0)
       return;
@@ -202,13 +206,18 @@ __global__ void planes(const half *x, u4_act<P> *tiles, int nu, int ncol,
 template <int P, int nt, int nw, bool swiglu, int shard = 0>
 __global__ void __launch_bounds__(nw * 32)
     plane_mm(const int4 *weights, const half2 *meta, const u4_act<P> *act,
-             half *dst, int nu, int tiles, int ncol, int extra = 0) {
+             half *dst, int nu, int tiles, int ncol, int extra = 0,
+             const float *seed = nullptr) {
   constexpr int ncg = 2;
   constexpr bool clamp = false;
   extern __shared__ float shmem[];
   constexpr int nr = swiglu ? nt / 2 : nt, ns = nt * ncg * 4;
   int lane = threadIdx.x, g = lane / 4, t = lane % 4, iw = threadIdx.y, iv = 0;
   int tile0 = blockIdx.x * nr;
+  if constexpr (shard == -3) {
+    // Skip the prefix of warp-zero groups owned by the other rank.
+    tile0 += 16 * min(extra, 1 + tile0 / 48);
+  }
   if constexpr (shard == 1) {
     tile0 += extra * 16;
     // Skip every fourth 256-wide group (warp zero of the down projection).
@@ -218,7 +227,8 @@ __global__ void __launch_bounds__(nw * 32)
   const half2 *xd[nt];
 #pragma unroll
   for (int i = 0; i < nt; i++) {
-    int tile = min(tile0 + i % nr, tiles - 1) + (i / nr) * tiles;
+    int tile = min(tile0 + i % nr, tiles - 1) +
+               (i / nr) * (shard == -2 ? 1248 : tiles);
     xq[i] = weights + tile * nu * 128 + lane;
     xd[i] = meta + tile * nu * 16 + g;
   }
@@ -229,7 +239,23 @@ __global__ void __launch_bounds__(nw * 32)
     fsum[i] = 0.0f;
   }
 
-  for (int iu = iw + (shard == 2); iu < nu; iu += (shard == 2 ? 4 : nw)) {
+  int start = iw + (shard == 2);
+  if constexpr (shard == -4) {
+    // Continue warp zero *from* the peer's exact FP32 accumulator.
+    // Adding two independently rounded partial sums would change logits.
+    if (iw == 0) {
+      start = 4 * extra;
+#pragma unroll
+      for (int k = 0; k < nt; k++)
+        for (int c = 0; c < 2; c++)
+          for (int i = 0; i < 4; i++) {
+            int col = 8 * c + 2 * t + i % 2;
+            sum[k][c][i] =
+                seed[(col * tiles + tile0 + k) * 16 + g + 8 * (i / 2)];
+          }
+    }
+  }
+  for (int iu = start; iu < nu; iu += (shard == 2 ? 4 : nw)) {
     const int u = iu;
     int4 x[nt][4];
 #pragma unroll
@@ -447,5 +473,49 @@ extern "C" int attention_out(const int4 *w, const half2 *mt, const half *g,
   attention_tiles<<<dim3(16, 2), dim3(32, 8), 0, stream>>>(g, x, act);
   plane_mm<4, 2, 4, false>
       <<<208, dim3(32, 4), 6144, stream>>>(w, mt, act, out, 16, 416, 16);
+  return cudaGetLastError();
+}
+
+// Local leading columns of the fused gate/up projection. "tiles" is
+// the output stride. The two inputs still start 1,248 tiles apart.
+extern "C" int tp_gate_prefix(const int4 *w, const half2 *mt, const half *x,
+                              half *out, void *scratch, int groups,
+                              cudaStream_t stream) {
+  if (groups < 1 || groups >= 78)
+    return cudaErrorInvalidValue;
+  auto act = static_cast<u4_act<4> *>(scratch);
+  planes<<<dim3(26, 2), dim3(32, 8), 0, stream>>>(x, act, 26, 16);
+  plane_mm<4, 4, 2, true, -2><<<groups * 8, dim3(32, 2), 4096, stream>>>(
+      w, mt, act, out, 26, groups * 16, 16);
+  return cudaGetLastError();
+}
+
+// Two ranks share a prefix of the first K lane. The original local and
+// remote strides differ, so keep these launches separate from the fixed split.
+extern "C" int tp_partial(int code, const int4 *w, const half2 *mt,
+                          const half *x, half *out, void *scratch,
+                          const float *seed, int m, cudaStream_t stream) {
+  if (m < 1 || m >= 20)
+    return cudaErrorInvalidValue;
+  auto act = static_cast<u4_act<4> *>(scratch);
+  if (code == 1 || code == 4) {
+    planes<<<dim3(26, 2), dim3(32, 8), 0, stream>>>(x, act, 26, 16);
+    if (code == 1)
+      plane_mm<4, 4, 2, true, -3><<<(78 - m) * 8, dim3(32, 2), 4096, stream>>>(
+          w, mt, act, out, 26, 1248, 16, m);
+    else
+      plane_mm<4, 4, 2, true><<<m * 8, dim3(32, 2), 4096, stream>>>(
+          w, mt, act, out, 26, m * 16, 16);
+  } else if (code == 2 && seed) {
+    planes<4, false, true>
+        <<<dim3(78, 2), dim3(32, 8), 0, stream>>>(x, act, 78, 16, nullptr, m);
+    plane_mm<4, 2, 4, false, -4><<<208, dim3(32, 4), 6144, stream>>>(
+        w, mt, act, out, 78, 416, 16, m, seed);
+  } else if (code == 3) {
+    planes<<<dim3(m, 2), dim3(32, 8), 0, stream>>>(x, act, m, 16);
+    plane_mm<4, 1, 1, false, 3>
+        <<<416, dim3(32, 1), 0, stream>>>(w, mt, act, out, m, 416, 16);
+  } else
+    return cudaErrorInvalidValue;
   return cudaGetLastError();
 }

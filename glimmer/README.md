@@ -41,6 +41,27 @@ Use a fresh process for each check. Run `python -m glimmer.check_parallel` to co
 - `engine.generate(ids, limit, width=1)` disables speculation. For a chain control use `branching=False`. The selector temperature only ranks proposal branches. Target token selection is greedy.
 - For prefill comparison, toggle `engine.pipeline`. Avoid timing repeated prefixes from a separate serving engine without recording its cache hits.
 
+## Optional tensor parallel verifier
+
+Use a separate process with the matching assistant. This experiment preserves the existing prefill pipeline and only distributes the linear projections of 16-node DFlash-2 verification. The residual, KV state, attention softmax and normalization stay on each layer's owner. A layer can use both GPUs regardless of where its residual lives. The two stages still run in order and keep full weights locally for prefill.
+
+```sh
+bash glimmer/build.sh
+python -m glimmer.check_tp
+python -m glimmer --model "$MODEL" --assistant "$ASSISTANT" --lead-gpu 1 --split 40 --prefill-split 32 --tp52 full --tp-groups 4 --ctx 131072 --prompt "Explain GQA in two sentences."
+```
+
+| Mode | Work shared by the two GPUs in each of 52 layers |
+| --- | --- |
+| `full` | Q, K, V, attention gate and O output rows, MLP gate and up rows and the corresponding down-projection K groups |
+| `overlap` | Tail of the attention gate in parallel with local attention, plus FFN sharding |
+| `ffn` | FFN sharding only, with local attention |
+| Omit `--tp52` | The original stage placement and helper settings |
+
+For the lead stage, `--tp-groups` selects 1–20 out of 78 groups of 256 hidden channels. Below 20, the full mode assigns the first groups of accumulator lane zero to the peer. The peer returns an FP32 seed and the owner resumes the same lane in its original order. The other modes transfer the activated tail in FP16 and perform the down projection on the owner. At 20 groups the peer computes lane zero in full. The second stage uses the existing asymmetric FFN split. The default group count is eight. The FFN-only measurement used `--split 42 --tp-groups 8`.
+
+All exchanges use pinned host buffers. The stream producing the input forks the transfer and waits for the receive event before consuming a shard. The host buffers are reused after the join. Use a single request per engine. Extra traffic can increase GPU activity and slow generation. Check the local power and thermal readings before enabling any mode. Single-GPU inference, stage-only mode, alternate precision and manual helper-layer overrides are incompatible with TP52. Chain decoding and tiny end-of-context tails use the original path.
+
 ## Attribution
 
 The INT4 multiply in [planes.cu](planes.cu) and the probability model in [selector.inc](selector.inc) adapt [Glimmer Turbo 7d71493](https://github.com/NevermindNilas/glimmer-turbo/tree/7d7149360e64ade0dd919fd7e1ec465db81f83af). Both files include the upstream MIT notice. The implementation reads the QALT scale and offset tensors directly and runs without a llama.cpp server or GGUF conversion. Model weights and their licenses are separate.
