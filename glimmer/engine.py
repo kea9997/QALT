@@ -74,6 +74,7 @@ def rotary(ctx, dev):
 class Layer:
     def __init__(self, f, dev, i, ctx):
         self.parallel = None
+        self.tp = None
         self.i = i
         self.window = 2048 if i % 4 != 3 else 0
         self.k = torch.empty(ctx, 2, 128, device=dev, dtype=torch.half)
@@ -112,7 +113,8 @@ class Layer:
             raise ValueError("Unexpected norm size")
 
     def __call__(self, x, r, pos, cq, ck, trig, info=None, capacity=None):
-        z = self.qkvg(x)
+        tp = self.tp if info is not None else None
+        z = tp.project(x) if tp else self.qkvg(x)
         q = z.new_empty((len(x), 32, 128))
         if info is not None:
             invoke(
@@ -136,7 +138,8 @@ class Layer:
                 lib.kv, z, q, self.k, self.v, pos, trig, len(x), int(bool(self.window))
             )
             a = flash(q, self.k, self.v, cq, ck, self.window)
-        x = norm(self.out.attention(z, a), r, self.post, self.middle)
+        y = tp.finish(self, z, a) if tp else self.out.attention(z, a)
+        x = norm(y, r, self.post, self.middle)
         if info is not None and self.parallel is not None:
             y = self.parallel(self, x)
         else:
@@ -272,6 +275,8 @@ class Glimmer:
         helper_layers=0,
         prefill_split=None,
         gate_groups=2,
+        tp52=None,
+        tp_groups=8,
     ):
         path = Path(path)
         config = json.loads((path / "config.json").read_text())["text_config"]
@@ -312,6 +317,20 @@ class Glimmer:
             )
         if type(prefill_split) is not int or not 1 <= prefill_split <= split:
             raise ValueError("Expected 1 <= prefill_split <= split")
+        if tp52 is not None and (
+            tp52 not in ("full", "overlap", "ffn")
+            or len(devices) != 2
+            or not parallel
+            or bits != 16
+            or draft_bits != 16
+            or assistant is None
+            or helper_layers != 0
+        ):
+            raise ValueError(
+                "TP52 needs two GPUs, a DFlash-2 assistant, 16-bit planes and no helper override"
+            )
+        if type(tp_groups) is not int or not 1 <= tp_groups <= 20:
+            raise ValueError("TP52 requires 1 to 20 peer groups")
         self.ctx, self.devices, self.chunk, self.graphs = ctx, devices, chunk, graphs
         if bits not in (0, 12, 16) or draft_bits not in (0, 12, 16):
             raise ValueError("Invalid activation precision")
@@ -336,14 +355,21 @@ class Glimmer:
         if len(devices) == 2 and parallel and bits == 16 and assistant is not None:
             from .share import Bridge, TapTransfer, Work
 
-            for i, stage in enumerate(self.stages):
-                # Keep the first part of verification entirely on the lead GPU.
-                # The lead always assists the second stage.
-                count = helper_layers if i == 0 else len(stage.layers)
-                if count:
-                    b = Bridge(stage.dev, devices[1 - i], gate_groups if i == 1 else 0)
-                    for layer in stage.layers[-count:]:
-                        layer.parallel = Work(layer, b)
+            if tp52 is not None:
+                from .tp import configure
+
+                configure(self.stages, tp52, tp_groups, gate_groups)
+            else:
+                for i, stage in enumerate(self.stages):
+                    # Keep the first part of verification entirely on the lead GPU.
+                    # The lead always assists the second stage.
+                    count = helper_layers if i == 0 else len(stage.layers)
+                    if count:
+                        b = Bridge(
+                            stage.dev, devices[1 - i], gate_groups if i == 1 else 0
+                        )
+                        for layer in stage.layers[-count:]:
+                            layer.parallel = Work(layer, b)
             if draft_bits == 16:
                 from .vocabulary import Vocab
 

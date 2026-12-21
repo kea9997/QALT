@@ -62,6 +62,17 @@ def main():
         default=2,
         help="Extra second-stage gate groups on the lead GPU (0 to 16)",
     )
+    ap.add_argument(
+        "--tp52",
+        choices=("full", "overlap", "ffn"),
+        help="Experimental tensor sharding on all 52 DFlash verification layers",
+    )
+    ap.add_argument(
+        "--tp-groups",
+        type=int,
+        default=8,
+        help="Lead stage FFN groups on the peer (1-20)",
+    )
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--limit", type=int, default=2048)
     ap.add_argument(
@@ -98,6 +109,8 @@ def main():
         prefill_split=args.prefill_split,
         helper_layers=args.helper_layers,
         gate_groups=args.gate_groups,
+        tp52=args.tp52,
+        tp_groups=args.tp_groups,
         chunk=args.chunk,
         assistant=args.assistant,
         pipeline=not args.serial,
