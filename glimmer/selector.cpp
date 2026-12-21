@@ -5,7 +5,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <queue>
 #include <vector>
 namespace {
 constexpr float w[] = {
@@ -38,7 +37,10 @@ extern "C" int select16(const float *lattice, const int *history, int length,
   if (length < 1 || length > 131072 || !(temp > 0))
     return -1;
   try {
-    std::priority_queue<Edge> queue;
+    // At most 17 pushes and one pop per level. Preserve heap ordering,
+    // including the ordering of equal priorities, without per-step growth.
+    std::array<Edge, 15 * 16 + 1> queue;
+    auto last = queue.begin();
     std::vector<Hit> hits[16];
     auto tokens = out, depth = out + 16, mask = out + 32, parents = out + 48;
     tokens[0] = history[length - 1];
@@ -84,8 +86,9 @@ extern "C" int select16(const float *lattice, const int *history, int length,
           }
       float first = -99, second = -99, ent = 0;
       int match = -1;
+      const float logsum = mx + std::log(sum);
       for (int k = 0; k < 16; k++) {
-        a[k] -= mx + std::log(sum);
+        a[k] -= logsum;
         ent -= a[k] * std::exp(a[k]);
         if (a[k] > first) {
           second = first;
@@ -95,6 +98,10 @@ extern "C" int select16(const float *lattice, const int *history, int length,
         if (int(ids[k]) == next)
           match = k;
       }
+      // Keep the root and short alternatives unchanged. Once a path
+      // reaches half the proposal budget, modestly favor continuing it.
+      // These scores affect scheduling only. The target verifies each edge.
+      const bool deep = d >= 7;
       const float f[] = {d / 15.f,
                          std::log1p(float(d)),
                          float(d == 0),
@@ -109,11 +116,12 @@ extern "C" int select16(const float *lattice, const int *history, int length,
                          first,
                          second / 5,
                          ent,
-                         entropy};
+                         deep ? entropy + .7f : entropy};
       float y[4];
       score(f, y);
+      const float scale = std::exp(y[0]);
       for (int k = 0; k < 16; k++)
-        a[k] = a[k] * std::exp(y[0]) + (k == match ? y[1] : 0);
+        a[k] = a[k] * scale + (k == match ? y[1] : 0);
       int count = 16;
       if (next >= 0 && match < 0)
         a[count++] = y[2] - 3;
@@ -123,11 +131,13 @@ extern "C" int select16(const float *lattice, const int *history, int length,
         a[k] = std::exp(a[k] - mx);
         sum += a[k];
       }
-      for (int k = 0; k < count; k++)
-        queue.push({mass * a[k] / sum, node, k == 16 ? next : int(ids[k]),
-                    k == 16 ? -1 : k});
-      auto e = queue.top();
-      queue.pop();
+      for (int k = 0; k < count; ++k) {
+        *last++ = {mass * a[k] / sum * (deep ? 1.05f : 1.f), node,
+                   k == 16 ? next : int(ids[k]), k == 16 ? -1 : k};
+        std::push_heap(queue.begin(), last);
+      }
+      std::pop_heap(queue.begin(), last);
+      const auto e = *--last;
       int j = node + 1;
       parents[j] = e.parent;
       tokens[j] = e.token;

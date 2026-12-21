@@ -116,3 +116,34 @@ class Work:
         z = torch.empty_like(x)
         invoke(lib.combine, first, rest, z)
         return z
+
+
+class TapTransfer:
+    """Return a verified feature block to the drafter before the next step.
+
+    Own the remote and pinned buffers outside the captured graph. A separate
+    instance per tap keeps writes independent until the graph joins.
+    """
+
+    def __init__(self, source, dest):
+        self.tx = torch.cuda.Stream(device=source)
+        self.rx = torch.cuda.Stream(device=dest)
+        self.source = torch.empty((16, 6656), device=source, dtype=torch.half)
+        self.host = torch.empty_like(self.source, device="cpu", pin_memory=True)
+        self.dest = torch.empty_like(self.source, device=dest)
+        self.ready = torch.cuda.Event()
+        self.sent = torch.cuda.Event()
+        self.done = torch.cuda.Event()
+
+    def start(self, residual):
+        self.source.copy_(residual)
+        self.ready.record()
+        with torch.cuda.stream(self.tx):
+            self.tx.wait_event(self.ready)
+            self.host.copy_(self.source, non_blocking=True)
+            self.sent.record(self.tx)
+        with torch.cuda.stream(self.rx):
+            self.rx.wait_event(self.sent)
+            self.dest.copy_(self.host, non_blocking=True)
+            self.done.record(self.rx)
+        return self.dest

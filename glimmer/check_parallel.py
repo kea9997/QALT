@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import torch
 
-from .ops import Q4
-from .share import Bridge, Work
+from .ops import Q4, gate
+from .share import Bridge, TapTransfer, Work
 from .vocabulary import Vocab
 
 
@@ -103,7 +103,47 @@ def check_heads():
             print("exact", d, k)
 
 
+@torch.inference_mode()
+def check_overlap():
+    for d in [1, 0]:
+        with torch.cuda.device(d):
+            torch.manual_seed(393)
+            n, k = 6656, 4096
+            w = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device=d)
+            z = torch.randn(n, k // 256, dtype=torch.half, device=d) - 8
+            q = Q4(w, z, torch.rand_like(z) * 0.002, 16)
+            for i in range(10):
+                x = torch.randn(16, 8704, dtype=torch.half, device=d)
+                v = torch.randn(16, 32, 128, dtype=torch.half, device=d)
+                assert torch.equal(q.attention(x, v), q(gate(x, v)))
+            print("fusion exact", d)
+            s = torch.cuda.Stream(device=d)
+            op = TapTransfer(d, 1 - d)
+            v = torch.randn(16, 6656, dtype=torch.float32, device=d)
+
+            def relay(op=op, v=v):
+                dest = op.start(v)
+                torch.cuda.current_stream().wait_event(op.done)
+                return dest, v + 1
+
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                relay()
+            s.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=s):
+                dest, _y = relay()
+            torch.cuda.empty_cache()
+            for i in range(30):
+                v.normal_()
+                g.replay()
+                torch.cuda.synchronize(d)
+                assert torch.equal(dest.to(d), v.half())
+            print("transfer exact", d)
+
+
 if __name__ == "__main__":
     torch.manual_seed(19)
     check_ffn()
     check_heads()
+    check_overlap()

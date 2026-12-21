@@ -357,6 +357,11 @@ extern "C" int plane4(const int4 *w, const half2 *mt, const half *x, half *out,
       OP(4, 4, 2, true);
   } else if (bits == 12)
     OP(3, 2, 3, false);
+  else if (n == 6656 || n == 8704)
+    // The small projections otherwise issue only 104 or 136 CTAs on
+    // 82 SMs. Double output tiles in flight without changing the four
+    // accumulation lanes, plane precision or order of addition.
+    OP(4, 2, 4, false);
   else
     OP(4, 4, 4, false);
   return cudaGetLastError();
@@ -394,5 +399,31 @@ extern "C" int partition(int code, const int4 *w, const half2 *mt,
         <<<416, dim3(32, 1), 0, stream>>>(w, mt, act, out, 20, 416, 16);
   } else
     return cudaErrorInvalidValue;
+  return cudaGetLastError();
+}
+
+// Gate the 32 attention heads and immediately pack the same rounded FP16
+// values. One warp owns a 256-element group. No intermediate global store.
+__global__ void attention_tiles(const half *gate, const half *value,
+                                u4_act<4> *tiles) {
+  int c = blockIdx.y * 8 + threadIdx.y, u = blockIdx.x;
+  int base = u * 256 + u4_offset(threadIdx.x);
+  float v[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    int i = base + (j & 3) + 32 * (j >> 2);
+    float x = __half2float(gate[c * 8704 + 4608 + i]);
+    float b = __half2float(value[c * 4096 + i]);
+    v[j] = __half2float(__float2half_rn(b / (1.f + __expf(-x))));
+  }
+  u4_quant<4>(v, 1.f, tiles[2 * u + blockIdx.y], threadIdx.y);
+}
+extern "C" int attention_out(const int4 *w, const half2 *mt, const half *g,
+                             const half *x, half *out, void *scratch,
+                             cudaStream_t stream) {
+  auto act = static_cast<u4_act<4> *>(scratch);
+  attention_tiles<<<dim3(16, 2), dim3(32, 8), 0, stream>>>(g, x, act);
+  plane_mm<4, 2, 4, false>
+      <<<208, dim3(32, 4), 6144, stream>>>(w, mt, act, out, 16, 416, 16);
   return cudaGetLastError();
 }

@@ -23,6 +23,7 @@ def invoke(fn, *args):
 
 
 lib.plane_layout.argtypes = [P] * 3 + [I] * 3 + [P]
+lib.attention_out.argtypes = [P] * 7
 lib.plane4.argtypes = [P] * 5 + [I] * 5 + [P]
 
 
@@ -74,6 +75,26 @@ class Q4:
             return w
         invoke(lib.unpack4, self.w, self.meta, w, self.n, self.k)
         return w
+
+    def attention(self, z, a):
+        if self.bits != 16 or len(z) != 16:
+            return self(gate(z, a))
+        if (
+            (self.n, self.k) != (6656, 4096)
+            or z.shape != (16, 8704)
+            or a.shape != (16, 32, 128)
+            or z.dtype != torch.float16
+            or a.dtype != torch.float16
+            or z.device != self.w.device
+            or a.device != z.device
+            or not z.is_contiguous()
+            or not a.is_contiguous()
+        ):
+            raise ValueError("Unexpected attention projection input")
+        y = z.new_empty((16, 6656))
+        tmp = z.new_empty(16 * 4224)
+        invoke(lib.attention_out, self.w, self.mt, z, a, y, tmp)
+        return y
 
     def swiglu(self, x):
         if self.bits and len(x) <= 16:

@@ -9,7 +9,7 @@ import torch
 from safetensors import safe_open
 
 from . import tree
-from .ops import Q4, flash, gate, invoke, lib, norm, resume, rms
+from .ops import Q4, flash, invoke, lib, norm, resume, rms
 
 PREFIX = "model.language_model."
 STOP = {200001, 200008}
@@ -136,7 +136,7 @@ class Layer:
                 lib.kv, z, q, self.k, self.v, pos, trig, len(x), int(bool(self.window))
             )
             a = flash(q, self.k, self.v, cq, ck, self.window)
-        x = norm(self.out(gate(z, a)), r, self.post, self.middle)
+        x = norm(self.out.attention(z, a), r, self.post, self.middle)
         if info is not None and self.parallel is not None:
             y = self.parallel(self, x)
         else:
@@ -151,6 +151,7 @@ class Stage:
         self.first = start == 0
         self.last = stop == 52
         self.taps = taps
+        self.transfers = {}
         self.fast_attn = True
         self.graphs = {}
         self.stream = torch.cuda.Stream(device=dev)
@@ -186,13 +187,21 @@ class Stage:
             else resume(r, start.pre)
         )
         taps = []
+        pending = []
         for block in self.layers:
             if block.i == 24 and block is not start:
                 x = (rms(r) * block.pre).half()
             x = block(x, r, pos, cq, ck, self.trig, info, capacity)
             # DFlash target_layer_ids refer to outputs of zero-based layers.
             if self.taps and block.i in TAPS:
-                taps.append(r.half())
+                transfer = self.transfers.get(block.i)
+                if transfer is not None and info is not None:
+                    taps.append(transfer.start(r))
+                    pending.append(transfer)
+                else:
+                    taps.append(r.half())
+        for transfer in pending:
+            torch.cuda.current_stream().wait_event(transfer.done)
         if self.last and not skip_head:
             # Positive output multiplier and tanh preserve the greedy argmax.
             if (
@@ -320,7 +329,7 @@ class Glimmer:
                     f.bits = draft_bits
                     self.draft.head = f.linear(devices[0], "lm_head")
         if len(devices) == 2 and parallel and bits == 16 and assistant is not None:
-            from .share import Bridge, Work
+            from .share import Bridge, TapTransfer, Work
 
             for i, stage in enumerate(self.stages):
                 # Keep the first part of verification entirely on the lead GPU.
@@ -334,6 +343,9 @@ class Glimmer:
                 from .vocabulary import Vocab
 
                 target = self.stages[1]
+                target.transfers = {
+                    i: TapTransfer(target.dev, self.draft.d) for i in TAPS if i >= split
+                }
                 target.vocab = Vocab(target.head, self.draft.head, 1, 16)
                 self.draft.vocab = Vocab(self.draft.head, target.head, 16, 15)
             sync(devices)
