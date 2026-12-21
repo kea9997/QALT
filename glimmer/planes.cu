@@ -85,12 +85,19 @@ u4_quant(const float (&v)[8], const float scale, u4_act<P> &y, const int n) {
   }
 }
 
+template <bool streaming>
 static __device__ __forceinline__ int4
 u4_load(const int4 *p) { // bypasses L1: the weights are read once
   int4 v;
-  asm volatile("ld.global.cg.v4.b32 {%0,%1,%2,%3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(p));
+  if constexpr (streaming) {
+    asm("ld.global.cs.v4.b32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p));
+  } else {
+    asm volatile("ld.global.cg.v4.b32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+  }
   return v;
 }
 
@@ -199,7 +206,8 @@ __global__ void planes(const half *x, u4_act<P> *tiles, int nu, int ncol,
   u4_quant<P>(v, 1.f, tiles[u * 2 + blockIdx.y], threadIdx.y);
 }
 
-template <int P, int nt, int nw, bool swiglu, int shard = 0>
+template <int P, int nt, int nw, bool swiglu, int shard = 0, int limbs = 1,
+          bool streaming = false>
 __global__ void __launch_bounds__(nw * 32)
     plane_mm(const int4 *weights, const half2 *meta, const u4_act<P> *act,
              half *dst, int nu, int tiles, int ncol, int extra = 0) {
@@ -236,8 +244,8 @@ __global__ void __launch_bounds__(nw * 32)
     for (int k = 0; k < nt; k++) {
 #pragma unroll
       for (int j = 0; j < 4; j++) {
-        x[k][j] = u4_load(xq[k] + (int64_t)(clamp ? min(u, nu - 1) : u) * 128 +
-                          j * 32);
+        x[k][j] = u4_load<streaming>(
+            xq[k] + (int64_t)(clamp ? min(u, nu - 1) : u) * 128 + j * 32);
       }
     }
 
@@ -267,22 +275,54 @@ __global__ void __launch_bounds__(nw * 32)
 
 #pragma unroll
       for (int k = 0; k < nt; k++) {
-        int q[4] = {0, 0, 0, 0};
+        int q[4] = {};
+        if constexpr (P == 4 && limbs > 1) {
+          // Independent signed high and unsigned low limbs. Recombine
+          // in integer arithmetic before applying either FP32 scale.
+          int acc[limbs][4] = {};
 #pragma unroll
-        for (int p = P - 1; p >= 0; p--) {
+          for (int p = 3; p >= 0; --p) {
+            const int limb = p / (4 / limbs);
+            if (limbs == 2 && (p & 1) == 0) {
 #pragma unroll
-          for (int i = 0; i < 4; i++) {
-            q[i] <<= 4;
+              for (int j = 0; j < 4; ++j)
+                acc[limb][j] *= 16;
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              const int4 &bj = b[p][j / 2];
+              if (p == 3)
+                u4_mma<true>(acc[limb], x[k][j], j % 2 ? bj.z : bj.x,
+                             j % 2 ? bj.w : bj.y);
+              else
+                u4_mma<false>(acc[limb], x[k][j], j % 2 ? bj.z : bj.x,
+                              j % 2 ? bj.w : bj.y);
+            }
           }
 #pragma unroll
-          for (int j = 0; j < 4; j++) {
-            const int4 &bj = b[p][j / 2];
-            if (p == P - 1) {
-              u4_mma<true>(q, x[k][j], j % 2 ? bj.z : bj.x,
-                           j % 2 ? bj.w : bj.y);
-            } else {
-              u4_mma<false>(q, x[k][j], j % 2 ? bj.z : bj.x,
-                            j % 2 ? bj.w : bj.y);
+          for (int i = 0; i < 4; ++i)
+            if constexpr (limbs == 2)
+              q[i] = acc[1][i] * 256 + acc[0][i];
+            else
+              q[i] = (acc[3][i] * 4096 + acc[2][i] * 256) +
+                     (acc[1][i] * 16 + acc[0][i]);
+        } else {
+#pragma unroll
+          for (int p = P - 1; p >= 0; p--) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+              q[i] <<= 4;
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+              const int4 &bj = b[p][j / 2];
+              if (p == P - 1) {
+                u4_mma<true>(q, x[k][j], j % 2 ? bj.z : bj.x,
+                             j % 2 ? bj.w : bj.y);
+              } else {
+                u4_mma<false>(q, x[k][j], j % 2 ? bj.z : bj.x,
+                              j % 2 ? bj.w : bj.y);
+              }
             }
           }
         }
@@ -346,16 +386,18 @@ __global__ void __launch_bounds__(nw * 32)
         }
       }
 }
-template <int P, int nt, int nw, bool gate>
+template <int P, int nt, int nw, bool gate, int limbs = 1,
+          bool streaming = false>
 void launch_mm(const int4 *w, const half2 *mt, const half *x, half *out,
                void *scratch, int n, int k, int a, cudaStream_t stream) {
   const int nu = k / 256, tiles = n / (gate ? 32 : 16), nr = gate ? nt / 2 : nt;
   auto act = static_cast<u4_act<P> *>(scratch);
   static_assert(sizeof(u4_act<P>) <= 4224);
   planes<<<dim3(nu, 2), dim3(32, 8), 0, stream>>>(x, act, nu, a);
-  plane_mm<P, nt, nw, gate><<<(tiles + nr - 1) / nr, dim3(32, nw),
-                              nt * 8 * 32 * (nw - 1) * sizeof(float), stream>>>(
-      w, mt, act, out, nu, tiles, a);
+  plane_mm<P, nt, nw, gate, 0, limbs, streaming>
+      <<<(tiles + nr - 1) / nr, dim3(32, nw),
+         nt * 8 * 32 * (nw - 1) * sizeof(float), stream>>>(w, mt, act, out, nu,
+                                                           tiles, a);
 }
 extern "C" int plane4(const int4 *w, const half2 *mt, const half *x, half *out,
                       void *scratch, int n, int k, int a, int gate, int bits,
@@ -368,14 +410,14 @@ extern "C" int plane4(const int4 *w, const half2 *mt, const half *x, half *out,
     if (bits == 12)
       OP(3, 4, 2, true);
     else
-      OP(4, 4, 2, true);
+      launch_mm<4, 4, 2, true, 4, false>(w, mt, x, out, scratch, n, k, a,
+                                         stream);
   } else if (bits == 12)
     OP(3, 2, 3, false);
-  else if (n == 6656 || n == 8704)
-    // The small projections otherwise issue only 104 or 136 CTAs on
-    // 82 SMs. Double output tiles in flight without changing the four
-    // accumulation lanes, plane precision or order of addition.
-    OP(4, 2, 4, false);
+  else if (n == 6656 && k == 19968)
+    launch_mm<4, 2, 4, false, 2, true>(w, mt, x, out, scratch, n, k, a, stream);
+  else if (n == 8704 || n == 6656)
+    launch_mm<4, 2, 4, false, 4, true>(w, mt, x, out, scratch, n, k, a, stream);
   else
     OP(4, 4, 4, false);
   return cudaGetLastError();
@@ -404,12 +446,13 @@ extern "C" int matrix_partition(int code, const int4 *w, const half2 *mt,
   auto act = static_cast<u4_act<4> *>(scratch);
   if (code == 1) {
     planes<<<dim3(26, 2), dim3(32, 8), 0, stream>>>(x, act, 26, 16);
-    plane_mm<4, 4, 2, true, 1><<<464 - count * 8, dim3(32, 2), 4096, stream>>>(
-        w, mt, act, out, 26, 1248, 16, count);
+    plane_mm<4, 4, 2, true, 1, 1, true>
+        <<<464 - count * 8, dim3(32, 2), 4096, stream>>>(w, mt, act, out, 26,
+                                                         1248, 16, count);
   } else if (code == 2) {
     planes<4, true>
         <<<dim3(78, 2), dim3(32, 8), 0, stream>>>(x, act, 78, 16, extra, count);
-    plane_mm<4, 2, 3, false, 2>
+    plane_mm<4, 2, 3, false, 2, 4, true>
         <<<208, dim3(32, 3), 0, stream>>>(w, mt, act, out, 78, 416, 16);
   } else if (code == 3) {
     planes<<<dim3(20, 2), dim3(32, 8), 0, stream>>>(x, act, 20, 16);
@@ -445,7 +488,7 @@ extern "C" int attention_out(const int4 *w, const half2 *mt, const half *g,
                              cudaStream_t stream) {
   auto act = static_cast<u4_act<4> *>(scratch);
   attention_tiles<<<dim3(16, 2), dim3(32, 8), 0, stream>>>(g, x, act);
-  plane_mm<4, 2, 4, false>
+  plane_mm<4, 2, 4, false, 0, 4, true>
       <<<208, dim3(32, 4), 6144, stream>>>(w, mt, act, out, 16, 416, 16);
   return cudaGetLastError();
 }

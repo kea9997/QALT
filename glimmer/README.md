@@ -41,6 +41,31 @@ Use a fresh process for each check. Run `python -m glimmer.check_parallel` to co
 - `engine.generate(ids, limit, width=1)` disables speculation. For a chain control use `branching=False`. The selector temperature only ranks proposal branches. Target token selection is greedy.
 - For prefill comparison, toggle `engine.pipeline`. Avoid timing repeated prefixes from a separate serving engine without recording its cache hits.
 
+## Verification on SM86
+
+For a 16-row verification pass, INT4 Tensor Core instructions multiply signed weights by activation planes. The top plane is signed. The other planes are unsigned. Independent integer accumulators allow the GPU to issue work on two bytes or four nibbles before recombining their sums. The worst absolute dot product for a 256-element group is bounded by 256 × 8 × 32768, within int32. The kernel combines these terms before applying FP32 scales and offsets. The four warp sums still reduce in their original order. The vocabulary projection keeps its original dependency chain. The code preserves the 12-bit control.
+
+## Offline candidate projection experiments
+
+The default assistant uses its original weights. For a local experiment, reserve an idle GPU and prepare a UTF-8 text file with distinct prompts, one per line. Keep training and validation topics separate and reserve a third set for end-to-end comparison. These commands require new output directories. The trace files contain input and output token IDs and activations. Keep them private and use only trusted local files.
+
+```sh
+python -m glimmer.distill capture "$MODEL" prompts.txt "$ASSISTANT" traces --device 1
+CUDA_VISIBLE_DEVICES="" python -m glimmer.distill fit updates "$ASSISTANT" traces --split 30
+```
+
+With 36 prompts this trains on the first 30 and evaluates the remaining six on CPU. The capture limit is 288 generated tokens per input at 8K context. Training uses the frozen model's own greedy continuations, restricted to transitions covered by the candidate sets. It fits a rank-8, rank-32 or diagonal correction to the assistant's 256-channel conditional projection. Each checkpoint contains a small additive matrix. Training features and both codebooks use FP16 rounding. The replay counts covered path tokens at fixed starting positions. Actual inference can select different positions and differs in rounding.
+
+For an isolated A/B test, instantiate a fresh engine and use the following snippet once before calling generate.
+
+```python
+from glimmer.distill import folded_projection
+
+engine.draft.rank.copy_(folded_projection(engine.draft.rank, "updates/delta-32-1.safetensors"))
+```
+
+No update loads automatically. Evaluate a fresh baseline and candidate on identical input IDs. Check full output IDs, accepted tokens, end-to-end speed and GPU power before using any candidate. The target still verifies every proposed token, but changed tree shapes can change numerical rounding and greedy outputs.
+
 ## Attribution
 
 The INT4 multiply in [planes.cu](planes.cu) and the probability model in [selector.inc](selector.inc) adapt [Glimmer Turbo 7d71493](https://github.com/NevermindNilas/glimmer-turbo/tree/7d7149360e64ade0dd919fd7e1ec465db81f83af). Both files include the upstream MIT notice. The implementation reads the QALT scale and offset tensors directly and runs without a llama.cpp server or GGUF conversion. Model weights and their licenses are separate.
