@@ -6,7 +6,9 @@
 
 [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
 
-[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.4.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
+[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.5.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.5.0)
+
+**v1.5.0** · [Hermes 추론 표시](nano/README.md#separate-reasoning-for-hermes) · [Glimmer 30B 실험 엔진](glimmer/README.md) · [RTX 5090 Laptop 개발 가이드](docs/G16.md)
 
 ## 미스트랄 나노 95B · RTX 3090 두 장에서 256K
 

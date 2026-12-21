@@ -6,7 +6,9 @@
 
 [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
 
-[Website](https://kea9997.github.io/QALT/) · [Nano 256K results](docs/NANO_256K.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.4.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.4.0)
+[Website](https://kea9997.github.io/QALT/) · [Nano 256K results](docs/NANO_256K.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.5.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.5.0)
+
+**v1.5.0** · [Hermes reasoning](nano/README.md#separate-reasoning-for-hermes) · [Experimental Glimmer 30B](glimmer/README.md) · [RTX 5090 Laptop development](docs/G16.md)
 
 ## Mistral Nano 95B · 256K on two RTX 3090s
 
