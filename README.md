@@ -27,6 +27,7 @@ The table uses separate code prompts, zero prefix reuse and 128 forced output to
 | What do you want to run? | Tested setup | Start here |
 |---|---|---|
 | **Mistral Nano 95B** with MTP · 128K or 256K | Linux · 2 × RTX 3090 24 GB | [Nano setup](nano/README.md#build-and-run) |
+| **Muse Glimmer 1.5 30B NVFP4** with DFlash-2 · 256K | Windows · RTX 5090 Laptop 24 GB | [Run locally](docs/G16.md#windows-single-gpu-nvfp4) · [Basalt comparison](docs/G16.md#faster-verification-on-the-g16) |
 | **DeepSeek V4.1 Flash or Qwen3.8 Flash-Next** with a local chat UI and agent APIs | Windows · RTX 5090 Laptop 24 GB · 64 GB RAM · 2 NVMe drives | [Windows setup](#quick-start) |
 | **DeepSeek V4.1 Flash 1214** on two GPUs | Linux · 2 × RTX 3090 24 GB · 128 GB RAM | [DeepSeek setup](docs/LINUX_MULTIGPU.md#install-or-update) |
 

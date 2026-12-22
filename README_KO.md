@@ -27,6 +27,7 @@ QALT는 NVIDIA GPU에서 로컬 모델을 실행하는 오픈소스 CUDA 추론 
 | 사용 목적 | 실측 환경 | 설치 안내 |
 |---|---|---|
 | **Mistral Nano 95B**로 128K 또는 256K 문맥에서 긴 코드 다루기 | 리눅스 · RTX 3090 24GB 2장 | [Nano 설치](nano/README.md#build-and-run) |
+| **Muse Glimmer 1.5 30B NVFP4**로 로컬 대화하기 · DFlash-2 · 256K | Windows · RTX 5090 Laptop 24GB | [설치와 실행](docs/G16.md#windows-single-gpu-nvfp4) · [바잘트 비교](docs/G16.md#faster-verification-on-the-g16) |
 | **DeepSeek V4.1 Flash 또는 Qwen3.8 Flash-Next**로 채팅하고 에이전트 연결하기 | Windows · RTX 5090 Laptop 24GB · RAM 64GB · NVMe 2개 | [Windows 설치](#빠른-시작) |
 | **DeepSeek V4.1 Flash 1214**를 두 GPU에서 실행하기 | 리눅스 · RTX 3090 24GB 2장 · RAM 128GB | [DeepSeek 설치](docs/LINUX_MULTIGPU.md#install-or-update) |
 

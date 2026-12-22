@@ -1,5 +1,7 @@
 # QALT Glimmer for dual RTX 3090
 
+For Windows on one RTX 5090 Laptop GPU, see the [NVFP4 setup and benchmarks](../docs/G16.md). The Linux INT4 build below uses two RTX 3090s.
+
 Experimental, single-request text inference for the original Muse Glimmer 1.5 30B INT4 QAT safetensors and optional matching DFlash-2 assistant. This module is independent of the Mistral Nano worker. It does not stop other servers, download weights or bind a port. Reserve both GPUs before running the commands below.
 
 ## Build and run

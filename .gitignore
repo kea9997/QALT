@@ -132,6 +132,7 @@ __pycache__/
 !/glimmer/
 !/glimmer/*.py
 !/glimmer/kernels.cu
+!/glimmer/blackwell.cu
 !/glimmer/planes.cu
 !/glimmer/rank.cu
 !/glimmer/selector.cpp
