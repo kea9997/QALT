@@ -413,9 +413,9 @@ extern "C" __global__ void rmsdraft(const void* x, const float* weight, u16* y, 
     for (int j=0;j<26;j++) y[offset+256*j] = rb(a[j]*z*weight[t+256*j]);
 }
 
-extern "C" __global__ void draftkv(const u16* raw, u16* q, u16* kv, const float* qw,
-                                    const float* kw, const float2* trig, const int* start,
-                                    int cap, int commit) {
+__device__ __forceinline__ void draft_kv_row(const u16* raw, u16* q, u16* kv, const float* qw,
+                                            const float* kw, const float2* trig, const int* start,
+                                            int cap, int commit) {
     int r = blockIdx.y, h = blockIdx.x, d = threadIdx.x;
     int pos = *start+r+(commit ? commit-1 : 0), heads = commit ? 8 : 40;
     bool isq = !commit && h < 32;
@@ -436,6 +436,21 @@ extern "C" __global__ void draftkv(const u16* raw, u16* q, u16* kv, const float*
         dest[d+1024] = src[d+1024];
         dest[d+1088] = src[d+1088];
     }
+}
+
+extern "C" __global__ void draftkv(const u16* raw, u16* q, u16* kv, const float* qw,
+                                    const float* kw, const float2* trig, const int* start,
+                                    int cap, int commit) {
+    draft_kv_row(raw,q,kv,qw,kw,trig,start,cap,commit);
+}
+
+// The projection uses a fixed 16-row MMA tile. Only the accepted prefix
+// can be written into the assistant's circular cache on graph replay.
+extern "C" __global__ void commit_kv(const u16* raw, u16* kv, const float* kw,
+                                     const float2* trig, const int* start,
+                                     int cap, const int* count) {
+    if(blockIdx.y >= *count) return;
+    draft_kv_row(raw,nullptr,kv,nullptr,kw,trig,start,cap,1);
 }
 
 // Each 16x8 tile reads contiguous fragments for the draft convolution.
@@ -597,19 +612,22 @@ extern "C" __global__ void packed16(const uint2* w, const unsigned* ws,
 
 // Exact top-16 over each partition and then over their union. Pack a
 // descending logit and ascending token ID into one sortable 64-bit key.
-extern "C" __global__ void shortlist(const float* logits, u64* tmp, int* ids, int merge) {
+extern "C" __global__ void shortlist(const float* logits, u64* tmp, int* ids, int merge,
+                                     const int* order, int active) {
     int row = blockIdx.y+1, t = threadIdx.x;
     __shared__ u64 keys[8];
     int base = blockIdx.x*256, index = base+t;
     u64 best[16] = {};
-    int count = merge ? 64*16 : 202048;
+    int count = merge ? 64*16 : active;
     int stride = merge ? 256 : 64*256;
     for (int i=index; i<count; i+=stride) {
         u64 v;
         if (merge) v = tmp[(row-1)*1024+i];
         else {
-            float x = logits[row*202048+i];
-            v = token_key(x,i);
+            // Excluded logits belong to a previous pass and must never compete.
+            int id = order ? order[i] : i;
+            float x = logits[row*202048+id];
+            v = token_key(x,id);
         }
         #pragma unroll
         for (int j=0;j<16;j++) {
@@ -693,11 +711,157 @@ extern "C" __global__ void edges16(const float* logits, const int* options,
     }
 }
 
+// The prompt index groups continuation offsets by a hash of three IDs.
+// Verify every suffix against the actual IDs and break ties by latest offset.
+// Bucket offsets are ascending, so the first 16-token match group suffices.
+__device__ __forceinline__ int continuation(const int* index, const int* end) {
+    constexpr unsigned mask=0xffffffffu;
+    unsigned key=((unsigned(end[-3])*257u+end[-2])*257u+end[-1])&65535u;
+    int first=index[key], upper=index[key+1];
+    const int* prompt=index+65537;
+    const int* positions=prompt+index[65536]+3;
+    int best=0;
+    for(int i=upper-1;i>=first;i-=32){
+        int j=i-int(threadIdx.x), len=0;
+        if(j>=first){
+            int p=positions[j];
+            while(len<16 && len<p && prompt[p-len-1]==end[-len-1]) ++len;
+            // Context capacity is at most 2^20 tokens.
+            if(len>=3) best=max(best,(len<<20)|p);
+        }
+        if(__any_sync(mask,len==16)) break;
+    }
+    #pragma unroll
+    for(int d=16;d;d>>=1) best=max(best,__shfl_xor_sync(mask,best,d));
+    return best;
+}
+
+// Each rank owns a queue across all earlier parents. The prompt path uses
+// one extra rank for a copy missing from the assistant's top sixteen.
+template<bool Copy>
+__device__ __forceinline__ void rank_tree(const float* lattice, int* ids, int* layout,
+                                          const int* control, const int* index) {
+    constexpr unsigned mask=Copy ? 0xffffffffu : 0xffffu;
+    constexpr int width=Copy ? 32 : 16;
+    __shared__ int tail[32], extra[16];
+    int lane=threadIdx.x;
+    double queue[15];
+    int rank=0,depth=0;
+    double mass=1.0, advance=1.0;
+    int remaining=control ? control[0] : 16;
+    int average=control ? control[1] : 1024;
+    if(lane<16){
+        if constexpr(Copy) tail[lane]=layout[lane];
+        layout[lane]=0;
+        layout[16+lane]=0;
+    }
+    __syncwarp(mask);
+    for(int j=1;j<=15;j++) {
+        int off=depth*272;
+        double score=lattice[off+16+rank*16+(lane&15)];
+        double top=score;
+        #pragma unroll
+        for(int b=8;b;b>>=1) top=fmax(top,__shfl_xor_sync(mask,top,b,16));
+        double temp=Copy ? 1.4 : (rank ? 2.2 : (depth ? 1.4 : 1.6));
+        double p=exp((score-top)/temp);
+        double total=p;
+        #pragma unroll
+        for(int b=8;b;b>>=1) total+=__shfl_xor_sync(mask,total,b,16);
+        int token=int(lattice[off+(lane&15)]);
+        if constexpr(Copy){
+            if(lane<=depth) tail[16+lane]=ids[layout[16*j+lane]];
+            __syncwarp(mask);
+            int match=continuation(index,tail+17+depth);
+            int copy=match ? index[65537+(match&0xfffff)] : -1;
+            bool found=__any_sync(mask,token==copy);
+            if(lane==16) extra[j-1]=copy;
+            if(lane>=16){
+                token=(lane==16 && !found) ? copy : -1;
+                p=0;
+            }
+            if(match){
+                double bonus=(match>>20)>=6 ? total : total*0.1;
+                if(token==copy) p+=bonus;
+                total+=bonus;
+            }
+        } else {
+            if(!depth && average<=640 && 1.0/total<0.55) advance=0.95;
+            if(depth+1>=remaining) mass=0;
+        }
+        queue[j-1]=(token<0 || token==200001 || token==200008) ? -1.0 : (mass/total)*p;
+        double best=-1.0;
+        int key=512;
+        for(int a=0;a<j;a++){
+            if(queue[a]>best){best=queue[a];key=a*width+lane;}
+        }
+        #pragma unroll
+        for(int b=width/2;b;b>>=1){
+            double peer=__shfl_xor_sync(mask,best,b,width);
+            int other=__shfl_xor_sync(mask,key,b,width);
+            if(peer>best || (peer==best && other<key)){best=peer;key=other;}
+        }
+        int parent=key/width;
+        rank=key%width;
+        if(lane==rank) queue[parent]=-1.0;
+        mass=best*advance;
+        int d=layout[parent];
+        if constexpr(Copy) __syncwarp(mask);
+        if(!lane){
+            ids[j]=(Copy && rank==16) ? extra[parent] : int(lattice[d*272+rank]);
+            layout[j]=d+1;
+        }
+        rank&=15;
+        depth=d+1;
+        if(lane<16) layout[16+j*16+lane]=lane<=d ? layout[16+parent*16+lane] : (lane==depth ? j : 0);
+        __syncwarp(mask);
+    }
+}
+extern "C" __global__ void proposal_tree(const float* lattice,int* ids,int* layout,const int* control) {
+    rank_tree<false>(lattice,ids,layout,control,nullptr);
+}
+extern "C" __global__ void prompt_tree(const float* lattice,int* ids,int* layout,const int* index) {
+    rank_tree<true>(lattice,ids,layout,nullptr,index);
+}
+
+// Each lane holds one tree node. Return the target predictions, including
+// the final bonus token. Cache rows correspond to inputs, not predictions.
+// control holds remaining budget and a Q8 moving average of tokens per pass.
+extern "C" __global__ void accept_tree(const int* ids, const int* layout,
+                                      const int* pred, int* path, int* packet, int* control) {
+    constexpr unsigned mask=0xffffu;
+    int lane=threadIdx.x;
+    int depth=layout[lane];
+    int parent=lane ? layout[16+lane*16+depth-1] : -1;
+    int candidate=ids[lane], prediction=pred[lane];
+    int limit=min(16, __shfl_sync(mask, lane ? 0 : control[0], 0, 16));
+    int node=0, count=0;
+    while(count<limit) {
+        int token=__shfl_sync(mask,prediction,node,16);
+        if(lane==count) {
+            path[count]=node;
+            packet[1+count]=token;
+        }
+        ++count;
+        if(token==200001 || token==200008) break;
+        unsigned children=__ballot_sync(mask,parent==node && candidate==token);
+        if(!children) break;
+        node=__ffs(children)-1;
+    }
+    if(!lane) {
+        path[16]=count;
+        packet[0]=count;
+        control[0]-=count;
+        control[1]=(3*control[1]+256*count+2)/4;
+    }
+}
+
 // Every thread owns one column. Strictly increasing source rows make
 // forward compaction safe even at the local ring boundary.
 extern "C" __global__ void compact_path(unsigned** caches, unsigned* taps, const int* pos,
                                        const int* path, int used, int local_cap, int ctx) {
     int block=blockIdx.x, col=threadIdx.x;
+    if(!used) used=path[16];
+    if(used<=1 || path[used-1]==used-1) return;
     if (block>=52) {
         int c=(block-52)*256+col;
         if(c>=16640) return;
@@ -741,8 +905,12 @@ __device__ __forceinline__ void tiles4(const uint4* w, const unsigned* ws, const
                                    int rows, int n, int k) {
     int warp=(blockIdx.x*blockDim.x+threadIdx.x)/32, lane=threadIdx.x%32;
     int base=blockIdx.y*B, g=lane/4, t=lane%4, nk=k/64;
+    // The decode tile streams through the weight matrix once. Give the
+    // shared activation tile cache priority over weight and scale traffic.
+    constexpr bool stream=A==1 && B==1;
+    constexpr int unroll=stream ? 4 : 2;
     float c[A][B][8]={};
-    #pragma unroll 2
+    #pragma unroll unroll
     for(int i=0;i<nk;i++) {
         uint4 weights[A], inputs[B];
         unsigned sa[A];
@@ -750,8 +918,10 @@ __device__ __forceinline__ void tiles4(const uint4* w, const unsigned* ws, const
         #pragma unroll
         for(int a=0;a<A;a++) {
             int tile=(warp*A+a)*nk+i;
-            weights[a]=w[tile*32+lane];
-            sa[a]=ws[tile*16+g*2+(t&1)];
+            auto wp=w+tile*32+lane;
+            auto sp=ws+tile*16+g*2+(t&1);
+            weights[a]=stream ? __ldcs(wp) : *wp;
+            sa[a]=stream ? __ldcs(sp) : *sp;
         }
         #pragma unroll
         for(int b=0;b<B;b++) {
@@ -825,7 +995,7 @@ extern "C" __global__ void residual_pack(const uint4* x, unsigned* q, u8* scales
 
 template<int S,typename Out> __device__ __forceinline__ void residual_product(
         const uint4* w,const unsigned* ws,const uint4* x,const uint2* xs,
-        const float* mult,Out* y,int n,int k){
+        const float* mult,Out* y,int n,int k,const int* order=nullptr){
     int warp=threadIdx.x/32, lane=threadIdx.x%32, g=lane/4,t=lane%4;
     int group=(blockIdx.x*4+warp)/S,nk=k/64;
     float c[2][8]={};
@@ -855,7 +1025,7 @@ template<int S,typename Out> __device__ __forceinline__ void residual_product(
     for(int i=0;i<8;i++){
         int r=2*t+(i&1)+(i/4)*8, j=group*16+g+(i&2)*4;
         float value=c[0][i]*mult[j];
-        if constexpr(sizeof(Out)==4) y[r*n+j]=value;
+        if constexpr(sizeof(Out)==4) y[r*n+(order ? order[j] : j)]=value;
         else y[r*n+j]=rb(value);
     }
 }
@@ -865,8 +1035,8 @@ RESIDUAL4(4)
 
 // Preserve FP32 scores for the assistant shortlist and conditional selector.
 extern "C" __global__ void draft_logits(const uint4* w,const unsigned* ws,const uint4* x,
-                                      const uint2* xs,const float* a,float* y,int n,int k){
-    residual_product<1>(w,ws,x,xs,a,y,n,k);
+                                      const uint2* xs,const float* a,float* y,int n,int k,const int* order){
+    residual_product<1>(w,ws,x,xs,a,y,n,k,order);
 }
 
 
@@ -874,12 +1044,13 @@ extern "C" __global__ void draft_logits(const uint4* w,const unsigned* ws,const 
 template<int S> __device__ __forceinline__ void split4(const uint4* w,const unsigned* ws,const uint4* x,const uint2* xs,const float* alpha,u16* out,int rows,int n,int k) {
     int warp=threadIdx.x/32, lane=threadIdx.x%32, g=lane/4,t=lane%4;
     int group=(blockIdx.x*blockDim.x/32+warp)/S,nk=k/64;
+    // Preserve the four K partitions and their reduction order.
     float c[8]={};
     #pragma unroll 4
     for(int i=warp%S;i<nk;i+=S){
         int tile=group*nk+i;
-        auto a=w[tile*32+lane], b=x[i*32+lane];
-        unsigned sa=ws[tile*16+g*2+(t&1)];
+        auto a=__ldcs(w+tile*32+lane), b=x[i*32+lane];
+        unsigned sa=__ldcs(ws+tile*16+g*2+(t&1));
         auto sb=xs[i*8+g];
         block4(c,a,b.x,b.y,sa,sb.x);
         block4(c+4,a,b.z,b.w,sa,sb.y);
@@ -963,6 +1134,16 @@ extern "C" __global__ void output16(const uint2* w,const unsigned* ws,const floa
 TILE16(16,16)
 TILE16(8,16)
 TILE16(32,64)
+
+// Fuse accepted feature selection with the assistant FC input packing.
+extern "C" __global__ void gather_taps(const unsigned* x, uint4* out, const int* path) {
+    int idx=blockIdx.x*blockDim.x+threadIdx.x;
+    int tile=idx/32, g=idx/4%8, t=idx%4;
+    int last=path[16]-1;
+    auto a=x+path[min(g,last)]*16640+tile*8+t;
+    auto b=x+path[min(g+8,last)]*16640+tile*8+t;
+    out[idx]=make_uint4(a[0],b[0],a[4],b[4]);
+}
 
 extern "C" __global__ void interleave16(const unsigned* x, uint4* out, int rows, int k) {
     int idx=blockIdx.x*blockDim.x+threadIdx.x;

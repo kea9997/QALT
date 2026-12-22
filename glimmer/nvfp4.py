@@ -68,6 +68,7 @@ class Shards:
         for name in names:
             self.offsets(name)
             pool.submit(np.bitwise_or.reduce, self.raw[name][::4096])
+        return pool
 
     def read(self, key, shape, dtype):
         name = self.index[key]
@@ -118,7 +119,12 @@ class Shards:
 
 
 class Linear:
-    def __init__(self, g, f, k, parts, quant=False, *, prefill=False, residual=False):
+    def __init__(
+        self, g, f, k, parts, quant=False, *, prefill=False, residual=False, order=None
+    ):
+        if order is not None and (not residual or parts != [("lm_head", VOCAB)]):
+            raise ValueError("Only the native assistant vocabulary supports a row map")
+        self.order = g.put(order) if order is not None else P()
         self.residual = residual
         self.g, self.k, self.n = g, k, sum(n for _, n in parts)
         if k % 64 or self.n % 64:
@@ -161,8 +167,9 @@ class Linear:
                 step = (2 * FF * D // k) // 64 * 64
                 for i in range(0, n, step):
                     size = min(n - i, step)
-                    g.put(weights[i : i + size], raw)
-                    g.put(scales[i : i + size], rs)
+                    rows = slice(i, i + size) if order is None else order[i : i + size]
+                    g.put(weights[rows], raw)
+                    g.put(scales[rows], rs)
                     g.launch(
                         "reorder4" if quant or residual else "reorder16",
                         size * k // (4096 if quant or residual else 2048),
@@ -211,7 +218,7 @@ class Linear:
         # reuses this buffer. Keep the intermediate BF16 rounding in CUDA.
         return per_row if dyn else None
 
-    def __call__(self, x, out, rows, *, scores=False):
+    def __call__(self, x, out, rows, *, scores=False, path=None, score_rows=None):
         g, n, k = self.g, self.n, self.k
         if self.long and rows > (16 if self.residual else 512):
             return self.prefill(x, out, rows)
@@ -223,7 +230,7 @@ class Linear:
             g.launch("residual_pack", k // 128, 128, x, q, s, k, int(k == FF), rows)
             g.launch(
                 "draft_logits" if scores else f"residual4_{split}",
-                n * split // 64,
+                (score_rows or n) * split // 64,
                 128,
                 self.w,
                 self.ws,
@@ -233,6 +240,7 @@ class Linear:
                 out,
                 n,
                 k,
+                *((self.order,) if scores else ()),
             )
             return
         if self.activation:
@@ -275,7 +283,11 @@ class Linear:
         else:
             batches = (rows + 15) // 16
             x2 = g.repack[0]
-            g.launch("interleave16", batches * k // 64, 128, x, x2, rows, k)
+            if path is None:
+                g.launch("interleave16", batches * k // 64, 128, x, x2, rows, k)
+            else:
+                assert k == D * 5 and rows == 16
+                g.launch("gather_taps", k // 64, 128, x, x2, path)
             height = 64 if rows > 32 else 16
             width = (8 if n in (8704, D) else 16) if height == 16 else 32
             block = 256 if height == 16 else 128
@@ -353,6 +365,7 @@ class Engine:
         grouped=True,
         prompt_lookup=True,
         residual_draft=True,
+        compact_draft=True,
         native_attention=True,
     ):
         auto = chunk is None
@@ -456,14 +469,20 @@ class Engine:
                 np.stack((np.cos(phase), np.sin(phase)), -1).astype(np.float32),
                 at(self.trig, begin * 512),
             )
+        draft_layout = None
         with f.stack:
-            f.prefetch()
+            pool = f.prefetch()
+            if assistant and self.graphs and self.residual_draft and compact_draft:
+                from .nvfp4_draft import draft_order
+
+                # Token classification can overlap loading the 52 target layers.
+                draft_layout = pool.submit(draft_order, model)
             self.embedding = Linear(g, f, D, [(PREFIX + "embed_tokens", VOCAB)])
             self.head = Linear(g, f, D, [("lm_head", VOCAB)])
             self.norm = g.put(f.read(PREFIX + "norm.weight", (D,), "BF16") + 1)
             self.layers = [Layer(self, f, i) for i in range(52)]
         self.tree = True
-        self.path = g.alloc(16 * 4)
+        self.path = g.alloc(17 * 4)
         self.kvptrs = g.put(
             np.array([layer.kv.value for layer in self.layers], np.uint64)
         )
@@ -477,12 +496,20 @@ class Engine:
             # The target keeps its BF16 head. A second layout of the same
             # weights accelerates proposals. Reserve an additional 512 MiB
             # of the CUDA budget for graphs and runtime allocations.
-            head_bytes = VOCAB * (D * 9 // 16 + 4)
+            head_bytes = VOCAB * (D * 9 // 16 + 4 + (4 if draft_layout else 0))
             if self.residual_draft and g.free_memory() > head_bytes + (512 << 20):
+                order = None
+                if draft_layout is not None:
+                    order, self.draft.excluded = draft_layout.result()
                 head_weights = Shards(model)
                 with head_weights.stack:
                     self.draft.head = Linear(
-                        g, head_weights, D, [("lm_head", VOCAB)], residual=True
+                        g,
+                        head_weights,
+                        D,
+                        [("lm_head", VOCAB)],
+                        residual=True,
+                        order=order,
                     )
         g.sync()
         self.clear_prefix()
@@ -721,28 +748,75 @@ class Engine:
             on_tokens(out)
         lookup = None
         native_head = self.draft is not None and self.draft.head is not None
-        seen = set(prompt) if native_head and self.tree and pos <= 2048 else None
+        fused = bool(self.draft and self.tree and self.graphs and self.grouped)
+        device_steps = fused_steps = lookup_steps = tail_steps = compact_steps = 0
+        compact = bool(
+            fused
+            and native_head
+            and pos <= 2048
+            and self.draft.excluded
+            and self.draft.excluded.isdisjoint(prompt)
+            and out[0] not in self.draft.excluded
+        )
+        copy_tree = (
+            fused
+            and self.prompt_lookup
+            and self.draft.lookup_index is not None
+            and pos > 2048
+        )
+        if fused and limit > 2 and out[-1] not in STOP and pos + 16 <= self.ctx:
+            self.draft.begin_tree(limit - 1, prompt if copy_tree else None)
         while len(out) < limit and out[-1] not in STOP:
             batch, layout, edges = [out[-1]], None, None
-            if self.draft and pos + 16 <= self.ctx:
+            if fused and len(out) + 1 == limit and pos + 16 <= self.ctx:
+                # The target alone emits the last token. The common path below
+                # still updates the assistant state if this prefix will be reused.
+                tail_steps += 1
+            elif self.draft and pos + 16 <= self.ctx:
                 if (
                     steps == 0
                     and self.tree
                     and self.grouped
                     and self.prompt_lookup
+                    and not copy_tree
                     and len(prompt) > 2048
                 ):
                     from .nvfp4_draft import PromptLookup
 
                     lookup = PromptLookup(prompt)
-                if seen is not None and pos <= 2048:
-                    seen.update(out[-16:])
+                if fused:
+                    on_device = native_head and pos <= 2048
+                    candidate = tail = None
+                    if copy_tree:
+                        # Pass exactly 16 committed IDs before the anchor.
+                        tail = out[-17:-1]
+                        if len(tail) < 16:
+                            tail = list(prompt[len(tail) - 16 :]) + tail
+                        lookup_steps += 1
+                    elif not on_device:
+                        candidate = self.draft.propose(
+                            pos, out[-1], lookup, out[-17:-1]
+                        )
+                    use_compact = compact and on_device
+                    emitted = self.draft.verify_tree(
+                        pos, out[-1], candidate, tail, compact=use_compact
+                    )
+                    if use_compact:
+                        compact_steps += 1
+                        compact = self.draft.excluded.isdisjoint(emitted)
+                    written = max(written, pos + 16)
+                    steps += 1
+                    fused_steps += 1
+                    device_steps += int(on_device)
+                    proposed += 15
+                    accepted += len(emitted) - 1
+                    out.extend(emitted)
+                    pos += len(emitted)
+                    if on_tokens:
+                        on_tokens(out)
+                    continue
                 batch, layout, edges = self.draft.propose(
-                    pos,
-                    out[-1],
-                    lookup,
-                    out[-17:-1],
-                    seen,
+                    pos, out[-1], lookup, out[-17:-1]
                 )
             written = max(written, pos + len(batch))
             predictions = self.run(batch, pos, len(batch), layout)
@@ -766,7 +840,7 @@ class Engine:
                     )
             used = len(path)
             accepted += used - 1
-            if self.draft:
+            if self.draft and (reuse or (out[-1] not in STOP and len(out) < limit)):
                 if path[-1] != used - 1:
                     self.host_path[:used] = path
                     self.g.upload(self.host_path[:used], self.path)
@@ -806,7 +880,15 @@ class Engine:
             "allocated_gib": round(self.g.allocated / 2**30, 3),
             "chunk": self.chunk,
             "native_attention": self.native_attention,
-            "native_draft_head": native_head and lookup is None and proposed > 0,
+            "native_draft_head": native_head
+            and lookup is None
+            and not copy_tree
+            and proposed > 0,
+            "device_steps": device_steps,
+            "fused_steps": fused_steps,
+            "lookup_steps": lookup_steps,
+            "tail_steps": tail_steps,
+            "compact_steps": compact_steps,
         }
 
 
@@ -837,6 +919,11 @@ def main():
     )
     parser.add_argument(
         "--bf16-draft", action="store_true", help="Keep BF16 assistant activations"
+    )
+    parser.add_argument(
+        "--full-draft-vocab",
+        action="store_true",
+        help="Score every token in the assistant even on short ASCII and Korean requests",
     )
     parser.add_argument(
         "--scalar-decode",
@@ -877,6 +964,7 @@ def main():
         grouped=not args.scalar_decode,
         prompt_lookup=not args.no_prompt_lookup,
         residual_draft=not args.bf16_draft,
+        compact_draft=not args.full_draft_vocab,
         native_attention=not args.bf16_attention,
     )
     try:

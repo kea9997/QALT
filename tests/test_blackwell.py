@@ -77,17 +77,74 @@ class LookupTests(unittest.TestCase):
         alternate = edges[0, 1]
         self.assertLess(edges[alternate, 1], edges[alternate, 0])
 
-    def test_recent_tokens_keep_their_weight(self):
-        from glimmer.nvfp4_draft import branches
+    def test_copy_length_prefers_longer_match(self):
+        from glimmer.nvfp4_draft import PromptLookup
 
-        row = [0.2, 0.0] + [-20.0] * 14
-        lattice = [list(range(16)) + row * 16 for _ in range(15)]
-        seen = {0, 1}
-        recent, _, _ = branches(lattice, 1, seen=seen)
-        earlier, _, _ = branches(lattice, 1, history=[0], seen=seen)
-        self.assertEqual(recent[1], 1)
-        self.assertEqual(earlier[1], 0)
-        self.assertEqual(seen, {0, 1})
+        lookup = PromptLookup([1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 8])
+        self.assertEqual(lookup.match("".join(map(chr, [1, 2, 3, 4, 5, 6]))), (7, 6))
+        self.assertEqual(lookup.match("".join(map(chr, [4, 5, 6]))), (8, 3))
+        self.assertEqual(lookup.match(""), (None, 0))
+
+    def test_compact_draft_falls_back_for_excluded_ids(self):
+        from unittest.mock import Mock
+
+        from glimmer.nvfp4 import Engine
+
+        e = Engine.__new__(Engine)
+        e.g = Mock(allocated=0)
+        e.ctx = e.chunk = 4096
+        e.native_attention = e.grouped = e.graphs = e.tree = e.prompt_lookup = True
+        e.draft = Mock(excluded=frozenset({99}))
+        # Check prompt, first target token and a token in the middle of a
+        # verified block. A later request must be able to opt back in.
+        for prompt, first, block, modes in (
+            ([99], 1, [2, 3], [False, False]),
+            ([10], 99, [2, 3], [False, False]),
+            ([10], 1, [99, 3], [True, False]),
+            ([10], 1, [2, 3], [True, True]),
+        ):
+            e.draft.reset_mock()
+            e.draft.verify_tree.side_effect = [block, [4, 5]]
+            e.run = Mock(return_value=[first])
+            out, stats = e.generate(prompt, 5)
+            self.assertEqual(out, [first, *block, 4, 5])
+            self.assertEqual(stats["compact_steps"], sum(modes))
+            self.assertEqual(
+                [item.kwargs["compact"] for item in e.draft.verify_tree.call_args_list],
+                modes,
+            )
+
+    def test_final_single_token_with_reuse(self):
+        from unittest.mock import Mock, call
+
+        from glimmer.nvfp4 import Engine
+
+        e = Engine.__new__(Engine)
+        e.g = Mock(allocated=0)
+        e.ctx = e.chunk = 4096
+        e.native_attention = e.grouped = e.graphs = e.tree = e.prompt_lookup = True
+        e.draft = Mock()
+        prompt = list(range(2050))
+        for limit in (2, 4):
+            e.clear_prefix()
+            e.draft.reset_mock()
+            e.run = Mock(side_effect=[[100], [104]])
+            e.draft.verify_tree.return_value = [101, 102]
+            out, stats = e.generate(prompt, limit, reuse=True)
+            self.assertEqual(stats["tail_steps"], 1)
+            self.assertEqual(stats["lookup_steps"], int(limit == 4))
+            self.assertEqual(out, [100, 104] if limit == 2 else [100, 101, 102, 104])
+            self.assertEqual(e.previous, tuple(prompt + out[:-1]))
+            self.assertEqual(e.draft.commit.call_args_list, [call(2048, 2), call(1)])
+            e.draft.propose.assert_not_called()
+            if limit == 2:
+                e.draft.begin_tree.assert_not_called()
+                e.draft.verify_tree.assert_not_called()
+            else:
+                e.draft.begin_tree.assert_called_once_with(3, prompt)
+                e.draft.verify_tree.assert_called_once_with(
+                    2050, 100, None, prompt[-16:], compact=False
+                )
 
     def test_head_switch_has_separate_graphs(self):
         from types import SimpleNamespace
@@ -131,8 +188,10 @@ class LookupTests(unittest.TestCase):
         row = [0.4, 0.0] + [-20.0] * 14
         lattice = [list(range(16)) + row * 16 for _ in range(15)]
         for token in (15, 12000):
-            lookup = PromptLookup([9, 8, 7, token])
+            lookup = PromptLookup([12, 11, 10, 9, 8, 7, token])
             tokens, _, edges = branches(lattice, 7, 1.0, lookup, [9, 8])
+            self.assertEqual(tokens[1], 0)
+            tokens, _, edges = branches(lattice, 7, 1.0, lookup, [12, 11, 10, 9, 8])
             self.assertEqual(tokens[1], token)
             self.assertEqual(edges[0, token], 1)
             self.assertEqual(len(edges), 15)
@@ -241,6 +300,48 @@ class Blackwell(unittest.TestCase):
                 "wide4", (n // 64, 1, 1), 128, packed, scales, *args[2:], out, m, n, k
             )
             np.testing.assert_array_equal(fp(g.get(out, (m, n), np.uint16)), actual)
+
+    def test_streaming_mlp_tiles(self):
+        # Exercise the actual reduction lengths. The down projection has
+        # 78 blocks per split, including a tail after four-way unrolling.
+        # Power-of-two scales keep both accumulation orders exact in FP32.
+        rng = np.random.default_rng(600)
+        g = self.g
+        n = 128
+        mult = g.put(np.linspace(0.001, 0.002, n, dtype=np.float32))
+
+        def matrix(rows, k):
+            values = rng.integers(0, 256, (rows, k // 2), np.uint8)
+            scales = rng.choice(np.array([48, 56], np.uint8), (rows, k // 16))
+            return g.put(values), g.put(scales)
+
+        for width, k in ((64, 6656), (16, 19968)):
+            raw, scales = matrix(n, k)
+            w, ws = g.alloc(n * k // 2), g.alloc(n * k // 16)
+            g.launch("reorder4", n * k // 4096, 128, raw, scales, w, ws, k)
+            q, qs = g.alloc(16 * k // 2), g.alloc(16 * k // 16)
+            ref, out = g.alloc(16 * n * 2), g.alloc(16 * n * 2)
+            for rows in (1, 16):
+                x, xs = matrix(rows, k)
+                g.launch("packed4", n // 64, 128, w, ws, x, xs, mult, ref, rows, n, k)
+                g.launch("interleave4", k // 256, 128, x, xs, q, qs, rows, k)
+                g.launch(
+                    f"tile4_{width}_16",
+                    n // width,
+                    128,
+                    w,
+                    ws,
+                    q,
+                    qs,
+                    mult,
+                    out,
+                    rows,
+                    n,
+                    k,
+                )
+                np.testing.assert_array_equal(
+                    g.get(out, (rows, n), np.uint16), g.get(ref, (rows, n), np.uint16)
+                )
 
     def test_fused_mlp_layout(self):
         g = self.g
@@ -972,11 +1073,104 @@ class Blackwell(unittest.TestCase):
                 if split == 1:
                     scores = g.alloc(16 * n * 4)
                     g.launch(
-                        "draft_logits", n // 64, 128, pw, ps, q, qs, a, scores, n, k
+                        "draft_logits",
+                        n // 64,
+                        128,
+                        pw,
+                        ps,
+                        q,
+                        qs,
+                        a,
+                        scores,
+                        n,
+                        k,
+                        P(),
                     )
                     logits = g.get(scores, (16, n), np.float32)
                     np.testing.assert_array_equal(fp(bf(logits)), result)
                     self.assertTrue(np.any(logits != result))
+                    # Sparse projection writes the original vocabulary columns
+                    # and leaves every excluded score untouched.
+                    order = rng.permutation(n).astype(np.int32)
+                    mapped = g.alloc(16 * n * 4, zero=True)
+                    g.launch(
+                        "draft_logits",
+                        1,
+                        128,
+                        pw,
+                        ps,
+                        q,
+                        qs,
+                        a,
+                        mapped,
+                        n,
+                        k,
+                        g.put(order),
+                    )
+                    check = g.get(mapped, (16, n), np.float32)
+                    np.testing.assert_array_equal(check[:, order[:64]], logits[:, :64])
+                    np.testing.assert_array_equal(check[:, order[64:]], 0)
+
+    def test_native_tree(self):
+        from glimmer.nvfp4 import STOP
+        from glimmer.nvfp4_draft import branches
+
+        rng = np.random.default_rng(913)
+        g = self.g
+        tree = g.alloc(272 * 4)
+        ids = g.alloc(16 * 4)
+        scores = g.alloc(15 * 272 * 4)
+        for scale in (0, 0.5, 2, 12, 120):
+            for _ in range(5):
+                x = (rng.normal(size=(15, 272)) * scale).astype(np.float32)
+                x[:, :16] = np.arange(240).reshape(15, 16)
+                x[:, 2:4] = STOP
+                g.put(x, scores)
+                g.put(np.array([107], np.int32), ids)
+                for control in (None, (16, 640), (16, 641), (2, 1024), (1, 512)):
+                    tx, layout, _ = branches(
+                        x.tolist(), 107, native=True, control=control
+                    )
+                    state = g.put(np.array(control, np.int32)) if control else P()
+                    g.launch("proposal_tree", 1, 16, scores, ids, tree, state)
+                    np.testing.assert_array_equal(g.get(ids, 16, np.int32), tx)
+                    np.testing.assert_array_equal(g.get(tree, 272, np.int32), layout)
+
+    def test_prompt_tree(self):
+        from glimmer.nvfp4 import STOP
+        from glimmer.nvfp4_draft import PromptLookup, branches, prompt_index
+
+        rng = np.random.default_rng(850)
+        g = self.g
+        scores, ids, tree = g.alloc(15 * 272 * 4), g.alloc(16 * 4), g.alloc(272 * 4)
+        # Include a full bucket of repeats, an off-list copy, matching STOP,
+        # identical hash keys with different IDs and a partial history.
+        common = list(range(16))
+        cases = [
+            ([7] * 4096, [], 7),
+            (common + [202047] + common[-3:] + [13] + common[:-1], [], 15),
+            (common + [STOP[0]] + common[:-1], [], 15),
+            (common + [20] + [13, 14, 65551, 22] + common[:-1], [], 15),
+            (common + [5] + common[:9], common[9:15], 15),
+            (common + [7] + common + [8] + common[:-1], [], 15),
+        ]
+        prompt = rng.integers(0, 8, 16492).tolist()
+        for j in range(32, 180, 5):
+            cases.append((prompt, prompt[j - 16 : j], prompt[j]))
+        for source, history, anchor in cases:
+            lookup = PromptLookup(source)
+            x = rng.normal(size=(15, 272)).astype(np.float32)
+            x[:, :16] = np.arange(16)
+            x[:, 12:14] = STOP
+            expected, layout, _ = branches(x.tolist(), anchor, 1.4, lookup, history)
+            g.put(x, scores)
+            g.put(np.array([anchor], np.int32), ids)
+            g.put(np.array((source + history)[-16:], np.int32), tree)
+            g.launch(
+                "prompt_tree", 1, 32, scores, ids, tree, g.put(prompt_index(source))
+            )
+            np.testing.assert_array_equal(g.get(ids, 16, np.int32), expected)
+            np.testing.assert_array_equal(g.get(tree, 272, np.int32), layout)
 
     def test_shortlist(self):
         g = self.g
@@ -989,11 +1183,32 @@ class Blackwell(unittest.TestCase):
         logits[3, 64:80] = 100
         raw = g.put(logits)
         tmp, top = g.alloc(15 * 1024 * 8), g.alloc(15 * 16 * 4)
-        g.launch("shortlist", (64, 15, 1), 256, raw, tmp, top, 0)
-        g.launch("shortlist", (1, 15, 1), 256, raw, tmp, top, 1)
+        g.launch("shortlist", (64, 15, 1), 256, raw, tmp, top, 0, P(), 202048)
+        g.launch("shortlist", (1, 15, 1), 256, raw, tmp, top, 1, P(), 202048)
         actual = g.get(top, (15, 16), np.int32)
         expected = np.argsort(-logits[1:], axis=1, kind="stable")[:, :16]
         np.testing.assert_array_equal(actual, expected)
+        # Even stale large scores outside the active set must be ignored.
+        # Equal scores are sorted by original ID, irrespective of storage order.
+        selected = np.arange(202047, 202047 - 32768 * 2, -2, dtype=np.int32)
+        order = g.put(selected)
+        for merge in (0, 1):
+            g.launch(
+                "shortlist",
+                (1 if merge else 64, 15, 1),
+                256,
+                raw,
+                tmp,
+                top,
+                merge,
+                order,
+                len(selected),
+            )
+        active = np.sort(selected)
+        expected = active[
+            np.argsort(-logits[1:, active], axis=1, kind="stable")[:, :16]
+        ]
+        np.testing.assert_array_equal(g.get(top, (15, 16), np.int32), expected)
         # A predecessor-dependent edge must override the first logit.
         choices = np.tile(np.arange(16, dtype=np.int32), (15, 1))
         codes = bf(np.eye(16, 256))
@@ -1031,6 +1246,107 @@ class Blackwell(unittest.TestCase):
             atol=0.0005,
         )
 
+    def test_device_accept(self):
+        from glimmer.nvfp4 import STOP
+
+        g = self.g
+        # Two siblings share the same continuation ID. Only the accepted
+        # parent is legal. Follow 0 -> 2 -> 4, then emit the bonus token.
+        ids = np.arange(100, 116, dtype=np.int32)
+        ids[3] = ids[4]
+        layout = np.zeros(272, np.int32)
+        for i in range(1, 16):
+            chain = [0, i - 2, i] if i in (3, 4) else [0, i]
+            layout[i] = len(chain) - 1
+            layout[16 + 16 * i : 16 + 16 * i + len(chain)] = chain
+        path, packet = g.alloc(17 * 4), g.alloc(17 * 4)
+        for cap, first, second, expected in (
+            (16, 102, 104, [102, 104, 999]),
+            (1, 102, 104, [102]),
+            (2, 102, 104, [102, 104]),
+            (16, 102, STOP[1], [102, STOP[1]]),
+            (16, STOP[0], 104, [STOP[0]]),
+            (16, 400, 104, [400]),
+        ):
+            pred = np.full(16, 999, np.int32)
+            pred[0], pred[2] = first, second
+            state = g.put(np.array([cap, 1024], np.int32))
+            g.launch(
+                "accept_tree",
+                1,
+                16,
+                g.put(ids),
+                g.put(layout),
+                g.put(pred),
+                path,
+                packet,
+                state,
+            )
+            n = len(expected)
+            np.testing.assert_array_equal(
+                g.get(packet, 17, np.int32)[: n + 1], [n, *expected]
+            )
+            selected = g.get(path, 17, np.int32)
+            self.assertEqual(selected[16], n)
+            np.testing.assert_array_equal(selected[:n], [0, 2, 4][:n])
+            np.testing.assert_array_equal(
+                g.get(state, 2, np.int32), [cap - n, 768 + 64 * n]
+            )
+
+    def test_device_accept_full_tile(self):
+        g = self.g
+        ids = np.arange(100, 116, dtype=np.int32)
+        layout = np.zeros(272, np.int32)
+        for i in range(16):
+            layout[i] = i
+            layout[16 + 16 * i : 17 + 17 * i] = np.arange(i + 1)
+        path, packet = g.alloc(17 * 4), g.alloc(17 * 4)
+        state = g.put(np.array([22, 1024], np.int32))
+        g.launch(
+            "accept_tree",
+            1,
+            16,
+            g.put(ids),
+            g.put(layout),
+            g.put(ids + 1),
+            path,
+            packet,
+            state,
+        )
+        np.testing.assert_array_equal(
+            g.get(packet, 17, np.int32), [16, *range(101, 117)]
+        )
+        np.testing.assert_array_equal(g.get(path, 17, np.int32), np.arange(17))
+        np.testing.assert_array_equal(g.get(state, 2, np.int32), [6, 1792])
+
+    def test_device_commit_and_tap_gather(self):
+        g = self.g
+        rng = np.random.default_rng(871)
+        k = 33280
+        x = rng.integers(0, 2**32, (16, k // 2), dtype=np.uint32)
+        a, b = g.alloc(x.nbytes), g.alloc(x.nbytes)
+        path = np.zeros(17, np.int32)
+        path[:4] = [0, 1, 5, 12]
+        path[-1] = 4
+        device_path = g.put(path)
+        g.launch("gather_taps", k // 64, 128, g.put(x), a, device_path)
+        g.launch("interleave16", k // 64, 128, g.put(x[path[:4]]), b, 4, k)
+        np.testing.assert_array_equal(
+            g.get(a, x.shape, np.uint32), g.get(b, x.shape, np.uint32)
+        )
+        start, cap = 31, 32
+        pos = g.put(np.array([start], np.int32))
+        count = g.put(np.array([4], np.int32))
+        raw = g.put(bf(rng.normal(size=(16, 2048))))
+        trig = g.put(rng.normal(size=(start + 16, 64, 2)).astype(np.float32))
+        kw = g.put(np.ones(128, np.float32))
+        one, two = [g.alloc(cap * 4096, zero=True) for _ in range(2)]
+        g.launch("commit_kv", (8, 16, 1), 64, raw, one, kw, trig, pos, cap, count)
+        g.launch("draftkv", (8, 4, 1), 64, raw, P(), two, P(), kw, trig, pos, cap, 1)
+        np.testing.assert_array_equal(
+            g.get(one, (cap, 2048), np.uint16), g.get(two, (cap, 2048), np.uint16)
+        )
+
     def test_commit_across_ring_boundary(self):
         # 32 slots for the local cache, 80 for global keys/scales.
         g = self.g
@@ -1051,18 +1367,31 @@ class Blackwell(unittest.TestCase):
             for i in range(52)
         ]
         pos = 29
-        g.launch(
-            "compact_path",
-            117,
-            256,
-            g.put(np.array(ptrs, np.uint64)),
-            tp,
-            g.put(np.array([pos], np.int32)),
-            g.put(path),
-            len(path),
-            32,
-            80,
-        )
+        device_path = np.zeros(17, np.int32)
+        device_path[: len(path)] = path
+        device_path[16] = len(path)
+        # Both graph-selected and host-selected paths must compact the same
+        # rows, including the separate global data and scale buffers.
+        for fused in (False, True):
+            g.put(local, lp)
+            g.put(glob, gp)
+            g.launch(
+                "compact_path",
+                52 if fused else 117,
+                256,
+                g.put(np.array(ptrs, np.uint64)),
+                P() if fused else tp,
+                g.put(np.array([pos], np.int32)),
+                g.put(device_path),
+                0 if fused else len(path),
+                32,
+                80,
+            )
+            if not fused:
+                host_local = g.get(lp, local.shape, np.uint32)
+                host_global = g.get(gp, glob.shape, np.uint32)
+        np.testing.assert_array_equal(host_local, g.get(lp, local.shape, np.uint32))
+        np.testing.assert_array_equal(host_global, g.get(gp, glob.shape, np.uint32))
         local[:, (pos + np.arange(len(path))) % 32] = local[:, (pos + path) % 32]
         for buf in (
             glob[:, : 80 * 64].reshape(13, 80, 64),
@@ -1117,6 +1446,7 @@ class Blackwell(unittest.TestCase):
 
         e = Engine.__new__(Engine)
         e.native_attention = True
+        e.tree = False
         e.ctx = 262144
         e.chunk = 4608
         e.layers = [SimpleNamespace(cap=6656)]

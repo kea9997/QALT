@@ -251,6 +251,7 @@ def qalt(args):
         grouped=not args.scalar_decode,
         prompt_lookup=not args.no_prompt_lookup,
         residual_draft=not args.bf16_draft,
+        compact_draft=not args.full_draft_vocab,
         native_attention=not args.bf16_attention,
     )
     outputs = {}
@@ -283,6 +284,11 @@ def qalt(args):
                 "chunk": e.chunk,
                 "native_attention": e.native_attention,
                 "native_draft_head": stats["native_draft_head"],
+                "device_steps": stats["device_steps"],
+                "fused_steps": stats["fused_steps"],
+                "lookup_steps": stats["lookup_steps"],
+                "tail_steps": stats["tail_steps"],
+                "compact_steps": stats["compact_steps"],
                 "cpu_seconds": cpu,
             },
         )
@@ -420,6 +426,11 @@ def main():
         "--bf16-draft", action="store_true", help="Keep BF16 assistant activations"
     )
     ap.add_argument(
+        "--full-draft-vocab",
+        action="store_true",
+        help="Score every token in the assistant even on short ASCII and Korean requests",
+    )
+    ap.add_argument(
         "--scalar-decode", action="store_true", help="Run the previous QALT decode path"
     )
     ap.add_argument(
@@ -430,6 +441,16 @@ def main():
     ap.add_argument("--repeat", type=int, default=3)
     ap.add_argument("--limit", type=int, default=384)
     group = ap.add_mutually_exclusive_group()
+    group.add_argument(
+        "--extended10",
+        action="store_true",
+        help="Two fresh examples per category with 768 output tokens",
+    )
+    group.add_argument(
+        "--fresh100",
+        action="store_true",
+        help="100 distinct requests with fixed caps and a separate warm-up",
+    )
     group.add_argument(
         "--short-suite",
         action="store_true",
@@ -486,10 +507,11 @@ def main():
         or args.verify_target
         or args.no_prompt_lookup
         or args.bf16_draft
+        or args.full_draft_vocab
         or args.bf16_attention
     ) and args.engine != "qalt":
         ap.error(
-            "--bf16-attention, --bf16-draft, --scalar-decode, --no-prompt-lookup and --verify-target require qalt"
+            "--bf16-attention, --bf16-draft, --full-draft-vocab, --scalar-decode, --no-prompt-lookup and --verify-target require qalt"
         )
     if not args.engine or min(args.limit, args.repeat) < 1:
         ap.error("Supply an engine, positive --limit and positive --repeat")
@@ -516,6 +538,12 @@ def main():
             requests = suite_subset(args.subset)
         except ValueError as exc:
             ap.error(str(exc))
+    fresh = args.fresh100 or args.extended10
+    if fresh:
+        from .fresh100 import extended
+        from .fresh100 import requests as new_requests
+
+        requests = list(extended() if args.extended10 else new_requests())
     cases = [
         (k, encode(tok, t, "low"), check, limit)
         for k, t, check, limit in requests
@@ -528,9 +556,16 @@ def main():
         else set()
     )
     with (basalt if args.engine == "basalt" else qalt)(args) as bench:
-        for i in range(args.repeat + 1):
+        if fresh:
+            for _, text, _ in (*CASES, LONG_CASES[0]):
+                bench(encode(tok, text, "low"), 96)
+            exact = {k for k, _, check, _ in cases if check is not None}
+        for i in range(1 if fresh else 0, args.repeat + 1):
             for k, ids, check, limit in cases:
                 out, ttft, total, extra = bench(ids, limit)
+                if fresh and args.engine == "qalt":
+                    # Allow offline replay of this synthetic suite after timing.
+                    extra["token_ids"] = out
                 result = answer(tok, out)
                 if k in fixed and len(out) != limit:
                     raise ValueError(
@@ -554,7 +589,7 @@ def main():
                             tg=(len(out) - 1) / (total - ttft),
                             stop=out[-1] in STOP,
                             check=(
-                                result == check
+                                result.strip() == check
                                 if k in exact
                                 else check in result
                                 if check

@@ -5,8 +5,54 @@ import math
 
 import numpy as np
 
-from .nvfp4 import FF, STOP, TAPS, D, Linear, Shards, at, local_capacity
+from .nvfp4 import FF, STOP, TAPS, VOCAB, D, Linear, Shards, at, local_capacity
 from .sm120 import P
+
+
+def draft_order(model):
+    """Group ASCII, Hangul, punctuation and byte pieces in a contiguous prefix."""
+    import re
+    from pathlib import Path
+
+    from tokenizers import Tokenizer
+
+    path = Path(model) / "tokenizer.json"
+    if not path.is_file():
+        return None, None
+    tok = Tokenizer.from_file(str(path))
+    # Partial UTF-8 tokens can decode to a replacement character by themselves.
+    active = re.compile(
+        r"[\x00-\x7f\u1100-\u11ff\u2000-\u22ff\u3130-\u318f\uac00-\ud7af\ufffd]*"
+    )
+    keep = np.fromiter(
+        (
+            i < 2048
+            or i >= 200000
+            or bool(active.fullmatch(tok.decode([i], skip_special_tokens=False)))
+            for i in range(VOCAB)
+        ),
+        dtype=bool,
+        count=VOCAB,
+    )
+    # A native head CTA produces 64 scores. Pad using real vocabulary rows.
+    other = np.flatnonzero(~keep)
+    keep[other[: len(other) % 64]] = True
+    order = np.concatenate((np.flatnonzero(keep), np.flatnonzero(~keep)))
+    return order.astype(np.int32), frozenset(map(int, np.flatnonzero(~keep)))
+
+
+def prompt_index(ids):
+    """Offsets, original IDs, then continuation positions in stable bucket order."""
+    tokens = np.asarray(ids, dtype=np.int32)
+    if not 4 <= len(tokens) <= 1 << 20:
+        raise ValueError("Invalid prompt index length")
+    keys = ((tokens[:-3] * 257 + tokens[1:-2]) * 257 + tokens[2:-1]) & 65535
+    index = np.empty(65537 + len(tokens) + len(keys), np.int32)
+    index[0] = 0
+    np.cumsum(np.bincount(keys, minlength=65536), out=index[1:65537])
+    index[65537 : 65537 + len(tokens)] = tokens
+    index[65537 + len(tokens) :] = np.argsort(keys, kind="stable") + 3
+    return index
 
 
 class PromptLookup:
@@ -18,28 +64,25 @@ class PromptLookup:
         self.source = "".join(map(chr, ids))
 
     def continuation(self, tail):
+        return self.match(tail)[0]
+
+    def match(self, tail):
         # Longest 3..16 token suffix. Prefer the most recent occurrence on
         # ties and require a following token in the original prompt.
-        result = None
+        result = None, 0
         n = 3
         limit = min(len(tail), 16)
         while n <= limit:
             pos = self.source.rfind(tail[-n:], 0, -1)
             if pos < 0:
                 break
-            result = ord(self.source[pos + n])
+            candidate = ord(self.source[pos + n])
             while n < limit and pos and self.source[pos - 1] == tail[-n - 1]:
                 pos -= 1
                 n += 1
+            result = candidate, n
             n += 1
         return result
-
-    def recent_copy(self, tail):
-        # Only already committed output (including the current anchor).
-        return any(
-            self.source.rfind(tail[i : i + 3], 0, -1) >= 0
-            for i in range(max(0, len(tail) - 11), len(tail) - 2)
-        )
 
 
 def branches(
@@ -51,7 +94,8 @@ def branches(
     *,
     calibrated=False,
     residual=False,
-    seen=None,
+    native=False,
+    control=None,
 ):
     """Rank 15 candidate nodes using conditional probabilities and optional copies."""
     queue = []
@@ -59,16 +103,10 @@ def branches(
     paths = [[0]]
     edges = {}
     rank = 0
-    mass = 1.0
-    depth_factor = 1.0
-    recent_ids = set(history[-15:]) | {anchor} if seen is not None else None
+    mass = advance = 1.0
     if lookup:
         recent = "".join(map(chr, history[-16:]))
         prefix = (lookup.source[-16:] + recent)[-16:]
-        # Once committed tokens reflect a copy, favor a longer continuation
-        # over spending the same verification slots on shallow alternatives.
-        if lookup.recent_copy(recent + chr(anchor)):
-            depth_factor = 1.25
     for j in range(1, 16):
         parent = j - 1
         depth = len(paths[parent]) - 1
@@ -76,36 +114,31 @@ def branches(
         best = max(row)
         options = lattice[depth]
         temp = temperature
-        if seen is not None:
-            # Cover more siblings at the root and after a detour. Extend
-            # the leading path more aggressively for its first two hops.
-            if depth == 0:
-                temp = 2.15
-            elif rank:
-                temp = 2.0
-            elif depth < 3:
-                temp = 1.1
+        if native:
+            # CPU reference for proposal_tree. Broaden after an alternate
+            # predecessor and deepen the leading continuations.
+            temp = 2.2 if rank else (1.4 if depth else 1.6)
         probs = [math.exp((v - best) / temp) for v in row]
-        if seen is not None:
-            if rank:
-                probs[0] *= 1.2
-            for idx in range(16):
-                if options[idx] in seen and options[idx] not in recent_ids:
-                    probs[idx] *= 0.8
-        elif calibrated:
+        if calibrated and not native:
             if residual and rank != 0:
                 probs[0] *= 0.55
             elif not residual and rank == 0:
                 probs[0] *= 1.2
         total = sum(probs)
+        if native and control is not None:
+            remaining, average = control
+            if depth == 0 and average <= 640 and 1 / total < 0.55:
+                advance = 0.95
+            if depth + 1 >= remaining:
+                mass = 0.0
         copied = None
         if lookup:
             suffix = prefix + "".join(chr(tokens[i]) for i in paths[parent])
-            copied = lookup.continuation(suffix)
+            copied, length = lookup.match(suffix)
             if copied is not None:
-                # Give an exact suffix match almost as much weight as the
-                # entire assistant distribution, including off-list copies.
-                copy_mass = 0.9 * total
+                # Three-token overlaps often come from repeated field labels.
+                # Only a longer match should take half the probability mass.
+                copy_mass = total if length >= 6 else 0.1 * total
                 try:
                     idx = options.index(copied, 0, 16)
                 except ValueError:
@@ -122,7 +155,7 @@ def branches(
                 continue
             heapq.heappush(queue, (-norm * p, parent, idx, candidate))
         neg, src, rank, candidate = heapq.heappop(queue)
-        mass = -neg * depth_factor
+        mass = -neg * advance
         token = int(candidate)
         # Out-of-shortlist copies have no predecessor row. Approximate their
         # children with the first row. The verifier still sees the true token.
@@ -205,6 +238,7 @@ class Draft:
     def __init__(self, e, path):
         self.e = e
         self.head = None
+        self.excluded = None
         g = e.g
         f = Shards(path)
         cfg = f.config["dflash_config"]
@@ -216,6 +250,15 @@ class Draft:
             raise ValueError("Expected the matching Meta NVFP4 assistant")
         self.ids = g.pinned(17, np.int32)
         self.ids.fill(201818)
+        self.lookup_index = None
+        if e.prompt_lookup and e.grouped and e.graphs and e.ctx > 2048:
+            self.lookup_index = g.alloc((65537 + 2 * e.ctx) * 4)
+            self.prompt_ids = g.pinned(33, np.int32)
+            self.prompt_ids.fill(201818)
+        self.packet = g.alloc(17 * 4)
+        self.host_packet = g.pinned(17, np.int32)
+        self.control = g.alloc(2 * 4)
+        self.initial = g.pinned(2, np.int32)
         self.scores = g.pinned((15, 272), np.float32)
         self.conv = g.alloc(16 * 1664 * 2)
         self.top = g.alloc(15 * 16 * 4)
@@ -239,7 +282,7 @@ class Draft:
             self.norm = g.put(f.read("norm.weight", (D,), "BF16"))
             self.layers = [DraftLayer(e, f, i) for i in range(5)]
 
-    def commit(self, n, skip=0):
+    def commit(self, n, skip=0, *, path=None):
         e = self.e
         g = e.g
 
@@ -251,10 +294,27 @@ class Draft:
                 g.launch("draft_gain", n * op.n // 512, 64, dst, gain, op.n)
 
         def build():
-            project(self.fc, at(e.taps, skip * D * 10), e.y)
+            if path is None:
+                project(self.fc, at(e.taps, skip * D * 10), e.y)
+            else:
+                self.fc(e.taps, e.y, 16, path=path)
             g.launch("rmsdraft", n, 256, e.y, self.hidden, e.x, 0)
             for l in self.layers:
                 project(l.kv, e.x, e.z)
+                if path is not None:
+                    g.launch(
+                        "commit_kv",
+                        (8, 16, 1),
+                        64,
+                        e.z,
+                        l.cache,
+                        l.kn,
+                        e.trig,
+                        e.start,
+                        l.cap,
+                        at(path, 16 * 4),
+                    )
+                    continue
                 g.launch(
                     "draftkv",
                     (8, n, 1),
@@ -270,12 +330,18 @@ class Draft:
                     1 + skip,
                 )
 
-        if e.graphs and (n <= 16 or n == e.chunk or (n == 2048 and len(g.graphs) < 40)):
+        if path is not None:
+            # Already capturing the enclosing verification graph.
+            assert n == 16 and not skip
+            build()
+        elif e.graphs and (
+            n <= 16 or n == e.chunk or (n == 2048 and len(g.graphs) < 40)
+        ):
             g.replay(("commit", n, skip), build)
         else:
             build()
 
-    def forward(self, native_head):
+    def forward(self, native_head, compact=False):
         e = self.e
         launch, emb = e.g.launch, e.embedding
         launch("embed", 16, 256, emb.w, emb.ws, emb.mult, e.ids, e.r, P(), P())
@@ -313,14 +379,36 @@ class Draft:
                 launch("mix", 416, 256, e.y, self.conv, base, P(), e.r, 1)
         launch("rmsdraft", 16, 256, e.r, self.norm, e.x, 1)
         # Only the BF16 head leaves interleaved inputs for the selector.
+        active = VOCAB - len(self.excluded) if compact else VOCAB
+        order = self.head.order if compact else P()
         if not native_head:
             e.head(e.x, e.logits, 16, scores=True)
         else:
-            self.head(e.x, e.logits, 16, scores=True)
+            self.head(e.x, e.logits, 16, scores=True, score_rows=active)
             launch("interleave16", D // 64, 128, e.x, e.g.repack[0], 16, D)
         launch("dense16", 32, 128, self.rank, e.g.repack[0], self.conv, 256)
-        launch("shortlist", (64, 15, 1), 256, e.logits, self.partials, self.top, 0)
-        launch("shortlist", (1, 15, 1), 256, e.logits, self.partials, self.top, 1)
+        launch(
+            "shortlist",
+            (64, 15, 1),
+            256,
+            e.logits,
+            self.partials,
+            self.top,
+            0,
+            order,
+            active,
+        )
+        launch(
+            "shortlist",
+            (1, 15, 1),
+            256,
+            e.logits,
+            self.partials,
+            self.top,
+            1,
+            order,
+            active,
+        )
         if e.tree:
             launch(
                 "edges16",
@@ -348,7 +436,80 @@ class Draft:
             e.next,
         )
 
-    def propose(self, pos, anchor, lookup=None, history=(), seen=None):
+    def begin_tree(self, remaining, source=None):
+        if source is not None:
+            self.e.g.put(prompt_index(source), self.lookup_index)
+        # Reset for each request, including follow-ups that reuse a prefix.
+        self.initial[:] = (remaining, 4 * 256)
+        self.e.g.upload(self.initial, self.control)
+
+    def verify_tree(self, pos, anchor, candidate=None, tail=None, *, compact=False):
+        """Select, compact and commit the greedy path before one host sync."""
+        e = self.e
+        g = e.g
+        if tail is not None:
+            self.prompt_ids[0], self.prompt_ids[1] = pos, anchor
+            self.prompt_ids[17:] = tail
+        elif candidate is None:
+            self.ids[0], self.ids[1] = pos, anchor
+        else:
+            batch, layout, _ = candidate
+            e.inputs[0] = pos
+            e.inputs[1:17] = batch
+            e.inputs[17:289] = layout
+
+        def execute():
+            if tail is not None:
+                g.upload(self.prompt_ids, e.start)
+                self.forward(False)
+                g.launch(
+                    "prompt_tree", 1, 32, self.edges, e.ids, e.layout, self.lookup_index
+                )
+            elif candidate is None:
+                g.upload(self.ids, e.start)
+                self.forward(True, compact)
+                g.launch(
+                    "proposal_tree", 1, 16, self.edges, e.ids, e.layout, self.control
+                )
+            else:
+                g.upload(e.inputs[:289], e.start)
+            e.forward(16, 16, e.layout)
+            g.launch(
+                "accept_tree",
+                1,
+                16,
+                e.ids,
+                e.layout,
+                e.next,
+                e.path,
+                self.packet,
+                self.control,
+            )
+            # Strictly increasing path indices permit in-place compaction.
+            # The FC layer gathers the five taps separately in its input pack.
+            g.launch(
+                "compact_path",
+                52,
+                256,
+                e.kvptrs,
+                P(),
+                e.start,
+                e.path,
+                0,
+                e.layers[0].cap,
+                e.ctx,
+            )
+            self.commit(16, path=e.path)
+            g.download(self.packet, self.host_packet)
+
+        g.replay(("verify_tree", candidate is None, tail is not None, compact), execute)
+        g.sync()
+        count = int(self.host_packet[0])
+        if not 1 <= count <= 16:
+            raise RuntimeError("Invalid verified token count")
+        return self.host_packet[1 : 1 + count].tolist()
+
+    def propose(self, pos, anchor, lookup=None, history=()):
         e = self.e
         self.ids[0], self.ids[1] = pos, anchor
         # With prompt copies, small logit changes can displace a long
@@ -378,6 +539,6 @@ class Draft:
                 history,
                 calibrated=short,
                 residual=e.residual_draft,
-                seen=seen if short else None,
+                native=short and native_head,
             )
         return e.predictions.tolist(), None, None
