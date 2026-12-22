@@ -17,11 +17,13 @@ def encode(tokenizer, text, effort):
 
 def answer(tokenizer, tokens):
     decoded = tokenizer.decode(tokens, skip_special_tokens=False)
-    marker = " to=user<|message|>"
-    if marker not in decoded:
-        return ""
-    value = decoded.split(marker, 1)[1]
-    return value.split("<|eot|>", 1)[0].split("<|endoftext|>", 1)[0].strip()
+    for frame in decoded.split("<|eom|>"):
+        frame = frame.removeprefix("<|start|>assistant").removeprefix(" ")
+        marker = "to=user<|message|>"
+        if frame.startswith(marker):
+            value = frame[len(marker) :]
+            return value.split("<|eot|>", 1)[0].split("<|endoftext|>", 1)[0].strip()
+    return ""
 
 
 def main():
