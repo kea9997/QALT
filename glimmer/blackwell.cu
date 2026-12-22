@@ -997,13 +997,14 @@ template<int S,typename Out> __device__ __forceinline__ void residual_product(
         const uint4* w,const unsigned* ws,const uint4* x,const uint2* xs,
         const float* mult,Out* y,int n,int k,const int* order=nullptr){
     int warp=threadIdx.x/32, lane=threadIdx.x%32, g=lane/4,t=lane%4;
-    int group=(blockIdx.x*4+warp)/S,nk=k/64;
+    int group=(blockIdx.x*(blockDim.x/32)+warp)/S,nk=k/64;
     float c[2][8]={};
-    #pragma unroll 2
+    // Stream one-use weights and scales while reusing both activation tiles.
+    #pragma unroll 4
     for(int i=warp%S;i<nk;i+=S){
         int tile=group*nk+i;
-        auto a=w[tile*32+lane];
-        unsigned sa=ws[tile*16+g*2+(t&1)];
+        auto a=__ldcs(w+tile*32+lane);
+        unsigned sa=__ldcs(ws+tile*16+g*2+(t&1));
         #pragma unroll
         for(int b=0;b<2;b++){
             auto u=x[(b*nk+i)*32+lane];
@@ -1015,7 +1016,7 @@ template<int S,typename Out> __device__ __forceinline__ void residual_product(
     #pragma unroll
     for(int i=0;i<8;i++) c[0][i]=(c[0][i]+c[1][i]*0.125f)*0.125f;
     if constexpr(S>1){
-        __shared__ float buf[8][128];
+        __shared__ float buf[8][256];
         for(int i=0;i<8;i++) buf[i][threadIdx.x]=c[0][i];
         __syncthreads();
         if(warp%S) return;

@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from jinja2 import TemplateError
 
 from .nvfp4 import ASSISTANT, DEFAULT, STOP, Engine
-from .nvfp4_chat import TextTokenizer, prepare_chat, ui
+from .nvfp4_chat import TextTokenizer, prepare_chat, prepare_request, ui
 
 MODEL = "muse-glimmer-1.5-30b-nvfp4"
 MAX_BODY = 8 << 20
@@ -135,7 +135,12 @@ def normalize(request):
 
 
 class Runtime:
-    def __init__(self, ctx, idle):
+    def __init__(
+        self, ctx, idle, *, number_grammar=True, answer_budget=True, concise=True
+    ):
+        self.concise = concise and answer_budget
+        self.answer_budget = answer_budget
+        self.number_grammar = number_grammar
         self.ctx = ctx
         self.idle = idle
         self.engine = None
@@ -145,7 +150,15 @@ class Runtime:
     def load(self):
         if self.engine is None:
             print("loading the model", flush=True)
-            self.engine = Engine(DEFAULT, self.ctx, None, True, ASSISTANT)
+            self.engine = Engine(
+                DEFAULT,
+                self.ctx,
+                None,
+                True,
+                ASSISTANT,
+                number_grammar=self.number_grammar,
+                answer_budget=self.answer_budget,
+            )
             print("weights  loaded", flush=True)
         return self.engine
 
@@ -229,8 +242,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Expected JSON")
             req = json.loads(self.rfile.read(size))
             messages, tools, functions, limit, effort = normalize(req)
-            ids = rt.tok.apply_chat_template(
-                messages, tools=tools or None, reasoning_effort=effort, tokenize=True
+            ids, short = prepare_request(
+                rt.tok,
+                messages,
+                effort,
+                limit,
+                tools=tools or None,
+                concise=rt.concise,
+                ctx=rt.ctx,
             )
             if len(ids) + limit > rt.ctx:
                 raise ValueError("Context limit exceeded")
@@ -246,7 +265,7 @@ class Handler(BaseHTTPRequestHandler):
                 400, {"error": {"message": "Invalid request or context length"}}
             )
         try:
-            self.complete(rt, ids, functions, limit, req)
+            self.complete(rt, ids, functions, limit, req, short)
         except (
             BrokenPipeError,
             ConnectionResetError,
@@ -272,7 +291,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             rt.last = time.monotonic()
 
-    def complete(self, rt, ids, functions, limit, req):
+    def complete(self, rt, ids, functions, limit, req, short):
         base = {
             "id": "chatcmpl-" + secrets.token_hex(12),
             "created": int(time.time()),
@@ -317,7 +336,14 @@ class Handler(BaseHTTPRequestHandler):
             last = time.monotonic()
 
         print("s1 read", flush=True)
-        out, stats = engine.generate(ids, limit, on_tokens=update, reuse=True)
+        out, stats = engine.generate(
+            ids,
+            limit,
+            on_tokens=update,
+            reuse=True,
+            tools=bool(functions),
+            concise=short,
+        )
         done = out[-1] in STOP
         text, calls = response_parts(rt.tok.decode(out), functions, done)
         if done and not text and not calls:
@@ -376,6 +402,21 @@ def main():
     parser.add_argument("--port", type=int, default=18090)
     parser.add_argument("--idle", type=int, default=300)
     parser.add_argument("--exit-on-stdin-close", action="store_true")
+    parser.add_argument(
+        "--no-concise",
+        action="store_true",
+        help="Disable the short-answer system instruction for low-effort single turns",
+    )
+    parser.add_argument(
+        "--no-answer-budget",
+        action="store_true",
+        help="Let reasoning consume the full output budget",
+    )
+    parser.add_argument(
+        "--no-number-grammar",
+        action="store_true",
+        help="Disable the final answer constraint for explicit number-only requests",
+    )
     args = parser.parse_args()
     key = os.environ.pop("QALT_API_KEY", "")
     if len(key) < 24 or not key.isascii() or args.idle < 1:
@@ -384,7 +425,13 @@ def main():
         )
     with LocalServer(("127.0.0.1", args.port), Handler) as server:
         server.auth = ("Bearer " + key).encode()
-        server.runtime = Runtime(262144, args.idle)
+        server.runtime = Runtime(
+            262144,
+            args.idle,
+            number_grammar=not args.no_number_grammar,
+            answer_budget=not args.no_answer_budget,
+            concise=not args.no_concise,
+        )
         if args.exit_on_stdin_close:
 
             def watch():

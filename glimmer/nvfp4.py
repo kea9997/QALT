@@ -12,8 +12,9 @@ from pathlib import Path
 import numpy as np
 from safetensors import safe_open
 
-from .__main__ import answer, encode
+from .__main__ import answer, encode  # noqa: F401 - keep the public encode helper
 from .download_nvfp4 import REPOS, ROOT
+from .number_grammar import NumberGrammar, load_vocabulary
 from .sm120 import GPU, P
 
 DEFAULT, ASSISTANT = [ROOT / repo.split("/")[1] for repo in REPOS]
@@ -23,6 +24,49 @@ STOP = (200001, 200008)
 PREFIX = "model.language_model."
 # Four warps per CTA. Twenty stripes give 160 CTAs for a 16-node pass.
 DECODE_SPLITS = 20
+
+
+# Pinned Muse framing IDs. Only interrupt the initial private self frame.
+_SELF = (328, 19669, 200023)
+_FINAL = (200007, 200022, 140680, 328, 76976, 200023)
+_BREAKS = frozenset((26, 335, 198, 368, 693, 13, 43, 2881, 1044))
+
+
+class AnswerBudget:
+    """Reserve space for user text without changing the total token limit."""
+
+    def __init__(self, limit, numeric, concise=False):
+        # Keep most of a short budget for reasoning. When both phases can
+        # get at least 128 positions, reserve a full 128 for the reply.
+        reserve = 128 if limit >= 256 else max(16, limit // 4)
+        if numeric:
+            reserve = 12
+        self.hard = 56 if concise and not numeric and limit >= 128 else limit - reserve
+        self.soft = self.hard - (0 if numeric else 8)
+        self.pending = False
+        self.done = False
+
+    def clip(self, out, block):
+        # Decide using only the accepted prefix. Never inspect unaccepted branches
+        # or depend on the number of tokens the assistant happened to propose.
+        if self.done or len(out) + len(block) < self.soft:
+            return block
+        # The first packet can reach the soft limit on tiny requests.
+        header = tuple(out[:3])
+        if len(header) < 3:
+            header += tuple(block[: 3 - len(header)])
+        if header != _SELF or 200007 in out:
+            self.done = True
+            return block
+        for i, token in enumerate(block, 1):
+            if token in STOP or token == 200007:
+                self.done = True
+                break
+            n = len(out) + i
+            if n >= self.hard or (n >= self.soft and token in _BREAKS):
+                self.done = self.pending = True
+                return block[:i]
+        return block
 
 
 def at(ptr, offset):
@@ -227,11 +271,13 @@ class Linear:
                 raise ValueError("Residual projection requires one activation tile")
             q, s = g.repack
             split = 4 if n <= D else 1
+            # Two independent four-warp groups share a block on narrow outputs.
+            threads = 256 if split == 4 else 128
             g.launch("residual_pack", k // 128, 128, x, q, s, k, int(k == FF), rows)
             g.launch(
                 "draft_logits" if scores else f"residual4_{split}",
-                (score_rows or n) * split // 64,
-                128,
+                (score_rows or n) * split * 2 // threads,
+                threads,
                 self.w,
                 self.ws,
                 q,
@@ -319,6 +365,10 @@ class Layer:
         self.kv = g.alloc(self.cap * (1024 if self.local else 288))
         p = PREFIX + f"layers.{i}."
         a, m = p + "self_attn.", p + "mlp."
+        # The optional BF16-first mode preserves QKV/gate inputs through one attention
+        # cycle (three local layers and the first global layer). The
+        # output projections and later layers keep residual NVFP4.
+        native_qkv = engine.native_attention and (i >= 4 or engine.v160_attention)
         self.qkv = Linear(
             g,
             f,
@@ -328,7 +378,7 @@ class Layer:
                 for kind, n in zip(("q", "k", "v", "gate"), (4096, 256, 256, 4096))
             ],
             prefill=True,
-            residual=engine.native_attention,
+            residual=native_qkv,
         )
         self.o = Linear(
             g,
@@ -354,6 +404,9 @@ class Layer:
 
 
 class Engine:
+    number_vocab = None
+    answer_budget = True
+
     def __init__(
         self,
         model=DEFAULT,
@@ -367,6 +420,9 @@ class Engine:
         residual_draft=True,
         compact_draft=True,
         native_attention=True,
+        v160_attention=True,
+        number_grammar=True,
+        answer_budget=True,
     ):
         auto = chunk is None
         if auto:
@@ -377,6 +433,8 @@ class Engine:
         self.grouped = grouped
         self.prompt_lookup = prompt_lookup
         self.residual_draft = grouped and residual_draft
+        self.answer_budget = answer_budget
+        self.number_vocab = load_vocabulary(model) if number_grammar else None
         f = Shards(model)
         c = f.config["text_config"]
         if (
@@ -424,6 +482,7 @@ class Engine:
         # The same packed weights serve small residual projections and
         # cuBLASLt prefill. Without Lt, keep the BF16 projection layout.
         self.native_attention = bool(grouped and native_attention and g.lt)
+        self.v160_attention = v160_attention
         # Scale panels require complete groups of 128 rows even on the tail.
         chunk = (chunk + 127) // 128 * 128 if chunk > 512 else chunk
         g.panel_bytes = min((ctx + 15) // 16 * 16, 262144) * 1024 if chunk > 512 else 0
@@ -723,10 +782,26 @@ class Engine:
         g.sync()
         return self.predictions[:scores].tolist()
 
-    def generate(self, prompt, limit, *, on_tokens=None, reuse=False):
+    def numeric_argmax(self, grammar, row):
+        logits = self.g.get(at(self.logits, row * VOCAB * 4), VOCAB, np.float32)
+        return grammar.select(logits)
+
+    def generate(
+        self, prompt, limit, *, on_tokens=None, reuse=False, tools=False, concise=False
+    ):
         if not prompt or limit <= 0 or len(prompt) + limit > self.ctx:
             raise ValueError("Prompt and generation must fit --ctx")
         start = time.perf_counter()
+        grammar = NumberGrammar.for_prompt(self.number_vocab, prompt)
+        budget = None
+        transition = 0
+        if (
+            self.answer_budget
+            and not tools
+            and limit >= 32
+            and tuple(prompt[-3:]) == (200008, 200022, 140680)
+        ):
+            budget = AnswerBudget(limit, grammar is not None, concise)
         cached = self.prefix_length(prompt) if reuse else 0
         floor = self.draft_floor if cached else 0
         self.clear_prefix()
@@ -742,6 +817,8 @@ class Engine:
                     floor = max(floor, i + skip)
                 if skip < len(ids):
                     self.draft.commit(len(ids) - skip, skip)
+        if grammar and not grammar.consume(pred[0]):
+            pred[0] = self.numeric_argmax(grammar, 0)
         first = time.perf_counter()
         out, pos, steps, proposed, accepted = [pred[0]], len(prompt), 0, 0, 0
         if on_tokens:
@@ -767,6 +844,33 @@ class Engine:
         if fused and limit > 2 and out[-1] not in STOP and pos + 16 <= self.ctx:
             self.draft.begin_tree(limit - 1, prompt if copy_tree else None)
         while len(out) < limit and out[-1] not in STOP:
+            if budget and budget.pending:
+                # Re-evaluate the last anchor and overwrite any discarded KV
+                # suffix. Score the first real user token after all six markers.
+                transition = len(out)
+                batch = [out[-1], *_FINAL]
+                first_user = self.run(batch, pos, 1)[0]
+                if self.draft:
+                    self.draft.commit(len(batch))
+                if grammar:
+                    for marker in _FINAL:
+                        grammar.consume(marker)
+                    if not grammar.consume(first_user):
+                        first_user = self.numeric_argmax(grammar, 0)
+                out.extend(_FINAL)
+                out.append(first_user)
+                steps += 1
+                pos += len(batch)
+                written = max(written, pos)
+                if fused and pos + 16 <= self.ctx:
+                    self.draft.begin_tree(limit - len(out))
+                    compact = compact and self.draft.excluded.isdisjoint(
+                        batch + [first_user]
+                    )
+                budget = None
+                if on_tokens:
+                    on_tokens(out)
+                continue
             batch, layout, edges = [out[-1]], None, None
             if fused and len(out) + 1 == limit and pos + 16 <= self.ctx:
                 # The target alone emits the last token. The common path below
@@ -801,6 +905,27 @@ class Engine:
                     emitted = self.draft.verify_tree(
                         pos, out[-1], candidate, tail, compact=use_compact
                     )
+                    if (
+                        budget
+                        and not budget.done
+                        and len(out) + len(emitted) >= budget.soft
+                    ):
+                        emitted = budget.clip(out, emitted)
+                    if grammar:
+                        # Only a masked winner needs a logit read. Keep the valid
+                        # path up to its input and discard all speculative suffixes.
+                        for j, token in enumerate(emitted):
+                            if not grammar.consume(token):
+                                row = int(
+                                    self.g.get(at(self.path, j * 4), 1, np.int32)[0]
+                                )
+                                emitted = emitted[:j] + [
+                                    self.numeric_argmax(grammar, row)
+                                ]
+                                remaining = limit - len(out) - len(emitted)
+                                if remaining and emitted[-1] not in STOP:
+                                    self.draft.begin_tree(remaining)
+                                break
                     if use_compact:
                         compact_steps += 1
                         compact = self.draft.excluded.isdisjoint(emitted)
@@ -827,8 +952,12 @@ class Engine:
             while node is not None:
                 path.append(node)
                 token = predictions[node]
+                if grammar and not grammar.consume(token):
+                    token = self.numeric_argmax(grammar, node)
+                if budget and not budget.done and len(out) + 1 >= budget.soft:
+                    budget.clip(out, [token])
                 out.append(token)
-                if token in STOP or len(out) == limit:
+                if token in STOP or len(out) == limit or (budget and budget.pending):
                     break
                 if edges is not None:
                     node = edges.get((node, token))
@@ -889,6 +1018,10 @@ class Engine:
             "lookup_steps": lookup_steps,
             "tail_steps": tail_steps,
             "compact_steps": compact_steps,
+            "number_grammar": grammar is not None,
+            "constrained_steps": grammar.reselections if grammar else 0,
+            "answer_transition": transition,
+            "concise": concise,
         }
 
 
@@ -913,6 +1046,33 @@ def main():
         help="Use only draft-model candidates for long inputs",
     )
     parser.add_argument(
+        "--no-concise",
+        action="store_true",
+        help="Disable the short-answer system instruction for low-effort single turns",
+    )
+    parser.add_argument(
+        "--no-answer-budget",
+        action="store_true",
+        help="Let reasoning consume the full output budget",
+    )
+    attention = parser.add_mutually_exclusive_group()
+    parser.add_argument(
+        "--no-number-grammar",
+        action="store_true",
+        help="Disable the final answer constraint for explicit number-only requests",
+    )
+    attention.add_argument(
+        "--bf16-first",
+        dest="v160_attention",
+        action="store_false",
+        help="Keep BF16 QKV activations through the first four target layers",
+    )
+    attention.add_argument(
+        "--v160-attention",
+        action="store_true",
+        help="Use the uniform NVFP4 attention projection policy from v1.6.0",
+    )
+    attention.add_argument(
         "--bf16-attention",
         action="store_true",
         help="Restore the earlier target attention projections for up to 512 rows",
@@ -949,7 +1109,7 @@ def main():
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
-    from .nvfp4_chat import TextTokenizer, interact, ui
+    from .nvfp4_chat import TextTokenizer, interact, prepare_request, ui
 
     if args.chat:
         print(
@@ -960,7 +1120,7 @@ def main():
             flush=True,
         )
     tok = TextTokenizer(args.model)
-    ids = encode(tok, args.prompt, args.effort)
+    args.concise = not (args.no_concise or args.no_answer_budget)
     engine = Engine(
         args.model,
         args.ctx,
@@ -972,13 +1132,24 @@ def main():
         residual_draft=not args.bf16_draft,
         compact_draft=not args.full_draft_vocab,
         native_attention=not args.bf16_attention,
+        v160_attention=args.v160_attention,
+        number_grammar=not args.no_number_grammar,
+        answer_budget=not args.no_answer_budget,
     )
     try:
         engine.tree = not args.linear
         if args.chat or args.stream:
             return interact(engine, tok, args)
+        ids, short = prepare_request(
+            tok,
+            [{"role": "user", "content": args.prompt}],
+            args.effort,
+            args.limit,
+            concise=args.concise,
+            ctx=engine.ctx,
+        )
         for _ in range(args.repeat):
-            tokens, stats = engine.generate(ids, args.limit)
+            tokens, stats = engine.generate(ids, args.limit, concise=short)
             result = answer(tok, tokens)
             print(
                 json.dumps(

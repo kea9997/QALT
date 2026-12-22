@@ -128,6 +128,7 @@ __pycache__/
 !/docs/results.js
 !/docs/nano-256k.json
 !/docs/glimmer-100.csv
+!/docs/glimmer-v170.csv
 !/docs/assets/share.png
 
 # Glimmer text backend (source only)

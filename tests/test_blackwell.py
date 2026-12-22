@@ -1051,11 +1051,11 @@ class Blackwell(unittest.TestCase):
                 x = gate * up / (1 + np.exp(-gate))
             ref = (x @ decode(w, s).T) * mult
             g.launch("residual_pack", k // 128, 128, g.put(src), q, qs, k, gated, 16)
-            for split in (1, 4):
+            for split, threads in ((1, 128), (4, 128), (4, 256)):
                 g.launch(
                     f"residual4_{split}",
-                    n * split // 64,
-                    128,
+                    n * split * 2 // threads,
+                    threads,
                     pw,
                     ps,
                     q,
@@ -1066,6 +1066,10 @@ class Blackwell(unittest.TestCase):
                     k,
                 )
                 result = fp(g.get(dst, (16, n), np.uint16))
+                if split == 4 and threads == 128:
+                    reference_split = result
+                if threads == 256:
+                    np.testing.assert_array_equal(result, reference_split)
                 np.testing.assert_array_equal(result[0], 0)
                 self.assertLess(
                     np.linalg.norm(result - ref) / np.linalg.norm(ref), 0.02

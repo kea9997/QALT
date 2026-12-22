@@ -34,9 +34,9 @@ if (Object.hasOwn(window.results,query.get("tokens"))) get("length").value=query
 const suite = get("suite");
 const group = get("group");
 if ([...group.options].some(o=>o.value===query.get("group"))) group.value=query.get("group");
-if (["glimmer","256k","tasks","legacy"].includes(query.get("suite"))) suite.value=query.get("suite");
+if (["concise","glimmer","256k","tasks","legacy"].includes(query.get("suite"))) suite.value=query.get("suite");
 else if (Object.hasOwn(window.results,query.get("tokens"))) suite.value="legacy";
-let target=suite.value==="glimmer"?"glimmer":"nano";
+let target=["concise","glimmer"].includes(suite.value)?"glimmer":"nano";
 const words = document.querySelectorAll("[data-ko]");
 words.forEach(el=>el.dataset.en=el.textContent);
 function tabs(id,attr,selected){
@@ -68,13 +68,37 @@ function chart(){
   get("bars").classList.toggle("current",!legacy);
   const text=(id,en,kr)=>{ get(id).textContent=ko?kr:en; };
   get("legacyPrompt").hidden=!legacy;
-  const glimmer=suite.value==="glimmer";
+  const concise=suite.value==="concise";
+  const glimmer=concise||suite.value==="glimmer";
+  get("csv").href=concise?"glimmer-v170.csv":"glimmer-100.csv";
   get("groupLabel").hidden=get("csv").hidden=!glimmer;
   get("metric").parentElement.hidden=tasks||glimmer;
   get("method").href=docs+(legacy?"docs/NANO_COMPARE.md":"docs/NANO_256K.md");
   tabs("metric","m",metric);
   get("permalink").hidden=true;
   get("share").textContent=ko?"이 그래프 링크 복사":"Copy chart link";
+  if(concise){
+    // v1.6 and v1.7 decode, total time, prior stops, requests, styled requests.
+    const groups = {
+      all:[117.65,163.65,206.94,119.20,28,100,78], chat:[98.65,127.79,39.92,18.38,0,20,20],
+      code:[153.41,253.25,34.28,14.71,1,20,20], write:[82.85,112.29,62.72,24.14,0,20,19],
+      task:[204.14,231.34,13.99,9.84,16,20,9], long:[155.16,164.03,56.03,52.14,11,20,10],
+      "4k":[156.30,185.16,14.73,12.00,5,10,5], "16k":[154.11,149.66,41.31,40.14,6,10,5],
+      holdout:[110.46,177.77,42.11,21.49,6,20,15]
+    };
+    const [prior,current,oldTime,newTime,stops,n,styled]=groups[group.value];
+    text("protocol","Glimmer 30B · RTX 5090 Laptop · pooled decode including reasoning",
+         "Glimmer 30B · RTX 5090 Laptop · 추론 토큰을 포함한 전체 생성 속도");
+    bars(["v1.6.0","v1.7.0"],[prior,current],2);
+    text("difference",`Natural stops rose from ${stops}/${n} to ${n}/${n}. Total time fell from ${oldTime.toFixed(2)} to ${newTime.toFixed(2)} seconds.`,
+         `자연 종료가 ${stops}/${n}건에서 ${n}/${n}건으로 늘었습니다. 총 소요 시간은 ${oldTime.toFixed(2)}초에서 ${newTime.toFixed(2)}초로 줄었습니다.`);
+    text("sample",`Same user messages · revised system instructions on ${styled}/${n} requests · 192 or 256 tokens · one warm run per build`,
+         `같은 사용자 질문 · ${n}건 중 ${styled}건에서 시스템 지시문 변경 · 192 또는 256토큰 한도 · 예열 후 버전별 1회`);
+    text("fine","Across all 100 requests, v1.7.0 passed 19/19 exact checks. Output fell from 19,138 to 11,950 tokens. Median time to first token rose from 59.4 to 78.9 ms. Natural stops do not measure correctness.",
+         "전체 100건 중 정답을 채점한 19건이 모두 맞았습니다. 생성 토큰은 19,138개에서 11,950개로 줄고 첫 토큰 지연 중앙값은 59.4ms에서 78.9ms로 늘었습니다. 자연 종료는 정답 여부와 별개입니다.");
+    get("method").href=docs+"docs/G16.md#glimmer-v170-results";
+    return;
+  }
   if(glimmer){
     const groups = {
       all:[97.52,117.65,92,95,100], chat:[86.43,98.65,17,17,20],
@@ -87,7 +111,7 @@ function chart(){
     const gain=((current/base-1)*100).toFixed(1);
     text("protocol","Glimmer 1.5 30B NVFP4 · RTX 5090 Laptop 24 GB · pooled decode including reasoning",
          "Glimmer 1.5 30B NVFP4 · RTX 5090 Laptop 24GB · 추론 토큰을 포함한 전체 생성 속도");
-    bars(["Basalt v0.10.0","QALT"],[base,current],2);
+    bars(["Basalt v0.10.0","QALT v1.6.0"],[base,current],2);
     text("difference",`QALT gained ${gain}% in pooled decode. It decoded faster on ${decode}/${n} prompts and finished sooner on ${total}/${n}.`,
          `QALT의 전체 생성 속도가 ${gain}% 높았습니다. ${n}개 중 ${decode}개에서 생성이 빨랐고 ${total}개에서 먼저 끝났습니다.`);
     text("sample","Same weights and prompts · one run after warm-up · greedy · no prompt reuse · 192 or 256 output tokens",
@@ -145,7 +169,7 @@ function render(){
   words.forEach(el=>el.textContent=ko?el.dataset.ko:el.dataset.en);
   get("lang").textContent=ko?"English":"한국어";
   document.querySelector("[data-doc]").href=ko?docs+"README_KO.md":repo+"#readme";
-  document.querySelector(".version").href="?suite=glimmer"+(ko?"&lang=ko":"")+"#results";
+  document.querySelector(".version").href="?suite=concise"+(ko?"&lang=ko":"")+"#results";
   guide(); chart();
 }
 get("lang").onclick=()=>{
@@ -158,7 +182,7 @@ get("share").onclick=async()=>{
   const url=new URL(location.pathname,location.origin);
   url.searchParams.set("suite",suite.value);
   if(suite.value==="legacy") url.searchParams.set("tokens",get("length").value);
-  if(suite.value==="glimmer") url.searchParams.set("group",group.value);
+  if(["concise","glimmer"].includes(suite.value)) url.searchParams.set("group",group.value);
   else if(suite.value!=="tasks") url.searchParams.set("metric",metric?"decode":"prefill");
   if(ko) url.searchParams.set("lang","ko");
   url.hash="results";

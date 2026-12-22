@@ -253,10 +253,13 @@ def qalt(args):
         residual_draft=not args.bf16_draft,
         compact_draft=not args.full_draft_vocab,
         native_attention=not args.bf16_attention,
+        v160_attention=args.v160_attention is not False,
+        number_grammar=not args.no_number_grammar,
+        answer_budget=not args.no_answer_budget,
     )
     outputs = {}
 
-    def bench(ids, limit):
+    def bench(ids, limit, *, concise=False):
         first = None
 
         def on_tokens(tokens):
@@ -266,11 +269,13 @@ def qalt(args):
 
         cpu_start = process_time()
         start = perf_counter()
-        tokens, stats = e.generate(ids, limit, on_tokens=on_tokens, reuse=False)
+        tokens, stats = e.generate(
+            ids, limit, on_tokens=on_tokens, reuse=False, concise=concise
+        )
         total = perf_counter() - start
         cpu = process_time() - cpu_start
         if args.verify_target:
-            previous = outputs.setdefault((tuple(ids), limit), tokens)
+            previous = outputs.setdefault((tuple(ids), limit, concise), tokens)
             if previous != tokens:
                 raise ValueError(
                     f"Inconsistent speculative output at {len(ids)} input tokens"
@@ -283,12 +288,17 @@ def qalt(args):
                 "steps": stats["steps"],
                 "chunk": e.chunk,
                 "native_attention": e.native_attention,
+                "bf16_qkv_layers": sum(not layer.qkv.residual for layer in e.layers),
+                "bf16_o_layers": sum(not layer.o.residual for layer in e.layers),
                 "native_draft_head": stats["native_draft_head"],
                 "device_steps": stats["device_steps"],
                 "fused_steps": stats["fused_steps"],
                 "lookup_steps": stats["lookup_steps"],
                 "tail_steps": stats["tail_steps"],
                 "compact_steps": stats["compact_steps"],
+                "number_grammar": stats["number_grammar"],
+                "constrained_steps": stats["constrained_steps"],
+                "answer_transition": stats["answer_transition"],
                 "cpu_seconds": cpu,
             },
         )
@@ -298,8 +308,8 @@ def qalt(args):
         if args.verify_target:
             # Reuse the weights only. A distinct graph key omits draft taps.
             e.draft = None
-            for (ids, limit), expected in outputs.items():
-                actual, _ = e.generate(list(ids), limit, reuse=False)
+            for (ids, limit, concise), expected in outputs.items():
+                actual, _ = e.generate(list(ids), limit, reuse=False, concise=concise)
                 if actual != expected:
                     raise ValueError(
                         f"Target-only output differs at {len(ids)} input tokens"
@@ -418,6 +428,33 @@ def main():
     ap.add_argument("--ctx", type=int, default=262144)
     ap.add_argument("--chunk", type=int, default=None)
     ap.add_argument(
+        "--concise",
+        action="store_true",
+        help="Benchmark the short-answer system instruction and reduced reasoning budget",
+    )
+    ap.add_argument(
+        "--no-answer-budget",
+        action="store_true",
+        help="Let reasoning consume the full output budget",
+    )
+    attention = ap.add_mutually_exclusive_group()
+    ap.add_argument(
+        "--no-number-grammar",
+        action="store_true",
+        help="Disable the final answer constraint for explicit number-only requests",
+    )
+    attention.add_argument(
+        "--bf16-first",
+        dest="v160_attention",
+        action="store_false",
+        help="Keep BF16 QKV activations through the first four target layers",
+    )
+    attention.add_argument(
+        "--v160-attention",
+        action="store_true",
+        help="Use the uniform NVFP4 attention projection policy from v1.6.0",
+    )
+    attention.add_argument(
         "--bf16-attention",
         action="store_true",
         help="Restore the earlier target attention projections for up to 512 rows",
@@ -493,6 +530,7 @@ def main():
         ),
     )
     ap.add_argument("--pack", type=Path, default=Path("downloads/basalt010/bzz.basalt"))
+    ap.set_defaults(v160_attention=None)
     args = ap.parse_args()
     if args.report:
         return report(
@@ -509,9 +547,18 @@ def main():
         or args.bf16_draft
         or args.full_draft_vocab
         or args.bf16_attention
+        or args.v160_attention is not None
+        or args.no_number_grammar
+        or args.no_answer_budget
     ) and args.engine != "qalt":
         ap.error(
-            "--bf16-attention, --bf16-draft, --full-draft-vocab, --scalar-decode, --no-prompt-lookup and --verify-target require qalt"
+            "--no-answer-budget, --v160-attention, --bf16-first, --no-number-grammar, --bf16-attention, --bf16-draft, --full-draft-vocab, --scalar-decode, --no-prompt-lookup and --verify-target require qalt"
+        )
+    if args.concise and (
+        args.engine != "qalt" or args.no_answer_budget or args.long_generation
+    ):
+        ap.error(
+            "--concise requires QALT with answer budgeting and variable-length generation"
         )
     if not args.engine or min(args.limit, args.repeat) < 1:
         ap.error("Supply an engine, positive --limit and positive --repeat")
@@ -544,11 +591,32 @@ def main():
         from .fresh100 import requests as new_requests
 
         requests = list(extended() if args.extended10 else new_requests())
+    if args.concise:
+        requests = list(requests)
+        texts = {k: t for k, t, _, _ in requests}
     cases = [
         (k, encode(tok, t, "low"), check, limit)
         for k, t, check, limit in requests
         if not args.cases or k in args.cases
     ]
+    styles = {}
+    if args.concise:
+        from .nvfp4_chat import prepare_request
+
+        for i, (k, ids, check, limit) in enumerate(cases):
+            # Keep both hashes so the normal paired report still rejects
+            # different system prompts. User content and caps are unchanged.
+            text = texts[k]
+            rendered, short = prepare_request(
+                tok,
+                [{"role": "user", "content": text}],
+                "low",
+                limit,
+                concise=True,
+                ctx=args.ctx,
+            )
+            styles[k] = (short, digest(ids))
+            cases[i] = k, rendered, check, limit
     fixed = {k for k, _, _ in GENERATION_CASES}
     exact = (
         {k for k, _, _ in LONG_CASES}
@@ -562,7 +630,12 @@ def main():
             exact = {k for k, _, check, _ in cases if check is not None}
         for i in range(1 if fresh else 0, args.repeat + 1):
             for k, ids, check, limit in cases:
-                out, ttft, total, extra = bench(ids, limit)
+                if args.concise:
+                    short, original = styles[k]
+                    out, ttft, total, extra = bench(ids, limit, concise=short)
+                    extra.update(concise=short, standard_input_hash=original)
+                else:
+                    out, ttft, total, extra = bench(ids, limit)
                 if fresh and args.engine == "qalt":
                     # Allow offline replay of this synthetic suite after timing.
                     extra["token_ids"] = out

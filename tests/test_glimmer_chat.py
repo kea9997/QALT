@@ -17,6 +17,377 @@ from glimmer.nvfp4_chat import interact, prepare_chat, ui
 
 
 class ChatTests(unittest.TestCase):
+    def test_api_number_grammar_option(self):
+        from glimmer.local_api import Runtime
+
+        with (
+            patch("glimmer.local_api.TextTokenizer"),
+            patch("glimmer.local_api.Engine") as engine,
+            redirect_stdout(io.StringIO()),
+        ):
+            Runtime(4096, 30).load()
+            self.assertTrue(engine.call_args.kwargs["number_grammar"])
+            Runtime(4096, 30, number_grammar=False, answer_budget=False).load()
+            self.assertFalse(engine.call_args.kwargs["answer_budget"])
+            self.assertFalse(engine.call_args.kwargs["number_grammar"])
+
+    def test_answer_budget_is_independent_of_tree_width(self):
+        from glimmer.nvfp4 import AnswerBudget
+
+        # A break inside the soft window wins over a later one, even when
+        # both are in the same speculative packet. A later EOM cannot cancel it.
+        prefix = [328, 19669, 200023] + [9] * 130
+        block = [26, 9, 198, 26, 200007, 200022]
+        for width in (1, 2, 6):
+            budget = AnswerBudget(192, False)
+            out = prefix.copy()
+            for i in range(0, len(block), width):
+                out.extend(budget.clip(out, block[i : i + width]))
+                if budget.pending:
+                    break
+            self.assertTrue(budget.pending)
+            self.assertEqual(out, prefix + block[:3])
+
+    def test_answer_budget_limits_and_natural_frames(self):
+        from glimmer.nvfp4 import AnswerBudget
+
+        prefix = [328, 19669, 200023]
+        for limit, numeric, keep in (
+            (32, False, 16),
+            (192, False, 144),
+            (256, False, 128),
+            (192, True, 180),
+        ):
+            budget = AnswerBudget(limit, numeric)
+            block = budget.clip(prefix, [9] * limit)
+            self.assertEqual(len(block) + len(prefix), keep)
+            self.assertTrue(budget.pending)
+        for start, block in (
+            ([328, 76976, 200023], [10] * 20),
+            (prefix + [200007], [10] * 20),
+            (prefix, [10, 200007] + [10] * 16),
+            (prefix, [10] * 9 + [200008]),
+        ):
+            budget = AnswerBudget(32, False)
+            self.assertEqual(budget.clip(start, block), block)
+            self.assertFalse(budget.pending)
+
+    def test_budget_replaces_unseen_suffix_and_restarts_draft(self):
+        from glimmer.nvfp4 import Engine
+
+        e = Engine.__new__(Engine)
+        e.g = Mock(allocated=0)
+        e.ctx = e.chunk = 4096
+        e.native_attention = e.grouped = e.graphs = e.tree = e.prompt_lookup = True
+        e.draft = Mock(excluded=frozenset())
+        e.draft.verify_tree.side_effect = [
+            [19669, 200023, 9, 9, 9, 9, 26, 123, 456],
+            [200008],
+        ]
+        e.run = Mock(side_effect=[[328], [55]])
+        e.clear_prefix()
+        prompt = [200008, 200022, 140680]
+        frames = []
+        out, stats = e.generate(
+            prompt, 32, reuse=True, on_tokens=lambda ids: frames.append(list(ids))
+        )
+        markers = [200007, 200022, 140680, 328, 76976, 200023]
+        self.assertEqual(stats["answer_transition"], 8)
+        self.assertEqual(stats["accepted"], 6)
+        self.assertEqual(out[8:], markers + [55, 200008])
+        self.assertTrue(all(frame == out[: len(frame)] for frame in frames))
+        e.run.assert_called_with([26, *markers], 10, 1)
+        e.draft.commit.assert_called_with(7)
+        e.draft.begin_tree.assert_called_with(17)
+        self.assertEqual(e.previous, (*prompt, *out[:-1]))
+
+    def test_budget_forced_frame_applies_numeric_grammar(self):
+        from glimmer.number_grammar import NumberGrammar
+        from glimmer.nvfp4 import Engine
+
+        e = Engine.__new__(Engine)
+        e.g = Mock(allocated=0)
+        e.ctx = e.chunk = 4096
+        e.native_attention = e.grouped = e.graphs = True
+        e.draft = None
+        # The first token after the transition would be a percent sign.
+        e.run = Mock(
+            side_effect=[[328], [19669], [200023]] + [[9]] * 17 + [[17], [200008]]
+        )
+        rule = NumberGrammar(frozenset([33]))
+
+        def choose_digit(grammar, row):
+            self.assertEqual(row, 0)
+            self.assertTrue(grammar.active)
+            self.assertTrue(grammar.consume(33))
+            return 33
+
+        e.numeric_argmax = Mock(side_effect=choose_digit)
+        with patch.object(NumberGrammar, "for_prompt", return_value=rule):
+            out, stats = e.generate([200008, 200022, 140680], 32)
+        self.assertEqual(stats["answer_transition"], 20)
+        e.numeric_argmax.assert_called_once_with(rule, 0)
+        self.assertEqual(out[-2:], [33, 200008])
+
+    def test_budget_opt_out_tools_and_continuations(self):
+        from glimmer.nvfp4 import Engine
+
+        header = [200008, 200022, 140680]
+        for enabled, tools, prompt, limit in (
+            (False, False, header, 32),
+            (True, True, header, 32),
+            (True, False, header + [328, 19669, 200023], 32),
+            (True, False, header, 31),
+        ):
+            e = Engine.__new__(Engine)
+            e.g = Mock(allocated=0)
+            e.ctx = e.chunk = 4096
+            e.native_attention = e.grouped = e.graphs = True
+            e.draft = None
+            e.answer_budget = enabled
+            e.run = Mock(side_effect=[[328], [19669], [200023]] + [[9]] * limit)
+            out, stats = e.generate(prompt, limit, tools=tools)
+            self.assertEqual(len(out), limit)
+            self.assertEqual(stats["answer_transition"], 0)
+            self.assertNotIn(200007, out)
+
+    def test_output_constraint_needs_context(self):
+        from glimmer.nvfp4_chat import prepare_request
+
+        tok = Mock()
+        for text, enabled in (
+            ("The only passenger left at dawn. Write a mystery.", True),
+            ("Which shapes have exactly three sides? Briefly explain.", True),
+            ("The train has just arrived. Write a scene.", True),
+            ("Reply with just the word.", False),
+            ("Return only the first field.", False),
+            ("Return exactly three lines.", False),
+            ("Provide a JSON array only.", False),
+            ("No explanation. Digits only.", False),
+            ("Give only the number. Briefly explain.", False),
+        ):
+            messages = [{"role": "user", "content": text}]
+            _, short = prepare_request(tok, messages, "low", 192, concise=True)
+            self.assertEqual(short, enabled, text)
+            self.assertEqual(tok.apply_chat_template.call_args.args[0][-1], messages[0])
+
+    def test_code_and_explanation_instructions(self):
+        from glimmer.nvfp4_chat import _BRIEF, _CODE, _REASON, concise_instruction
+
+        for text in (
+            "Write a Rust iterator over positive integers.",
+            "Swift에서 Codable로 간단한 구조체 예제를 보여 줘.",
+            "Give a Python data class and parser for records.",
+        ):
+            self.assertEqual(concise_instruction(text), _CODE)
+        for text in (
+            "Write a record of our meeting.",
+            "Create a plan for a class of 20.",
+            "Write a story about a wind generator.",
+        ):
+            self.assertEqual(concise_instruction(text), _BRIEF)
+        for text in ("Briefly explain why.", "간단히 이유를 알려 줘."):
+            self.assertEqual(concise_instruction(text), _REASON)
+
+    def test_concise_prompt_and_fallback(self):
+        from glimmer.nvfp4_chat import prepare_request
+
+        tok = Mock()
+        tok.apply_chat_template.return_value = [3, 4]
+        request = [{"role": "user", "content": "Please make a meal plan."}]
+        ids, short = prepare_request(tok, request, "low", 192, concise=True)
+        self.assertEqual(ids, [3, 4])
+        self.assertTrue(short)
+        messages = tok.apply_chat_template.call_args.args[0]
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertEqual(messages[1:], request)
+        self.assertEqual(len(request), 1)
+        tok.apply_chat_template.side_effect = [[1, 2, 3], [1]]
+        ids, short = prepare_request(tok, request, "low", 192, concise=True, ctx=193)
+        self.assertEqual(ids, [1])
+        self.assertFalse(short)
+        self.assertEqual(tok.apply_chat_template.call_args.args[0], request)
+
+    def test_concise_preserves_user_formats_and_system(self):
+        from glimmer.nvfp4_chat import prepare_request
+
+        tok = Mock()
+        user = {"role": "user", "content": "Suggest two plots."}
+        for req, effort, limit, tools in (
+            ([user], "high", 192, None),
+            ([user], "low", 1024, None),
+            ([user], "low", 64, None),
+            ([user], "low", 192, [{"type": "function"}]),
+            ([{"role": "system", "content": "Use XML."}, user], "low", 192, None),
+            ([user, {"role": "assistant", "content": "OK"}, user], "low", 192, None),
+            *[
+                ([dict(user, content=s)], "low", 192, None)
+                for s in (
+                    "숫자만 적어 줘.",
+                    "400자 정도로 써 줘.",
+                    "Give only the integer.",
+                    "Please explain in detail.",
+                    "Return exactly six characters.",
+                )
+            ],
+        ):
+            _, short = prepare_request(
+                tok, req, effort, limit, concise=True, tools=tools
+            )
+            self.assertFalse(short)
+            self.assertEqual(tok.apply_chat_template.call_args.args[0], req)
+            self.assertEqual(tok.apply_chat_template.call_args.kwargs["tools"], tools)
+
+    def test_concise_budget_has_no_forced_stop(self):
+        from glimmer.nvfp4 import AnswerBudget
+
+        for numeric, hard in ((False, 56), (True, 180)):
+            policy = AnswerBudget(192, numeric, concise=True)
+            start = [328, 19669, 200023]
+            chunk = policy.clip(start, [9] * 190)
+            self.assertEqual(len(chunk) + len(start), hard)
+            self.assertTrue(policy.pending)
+            self.assertTrue(set(STOP).isdisjoint(chunk))
+
+    def test_number_requests(self):
+        from glimmer.number_grammar import wants_number
+
+        for prompt in (
+            "승률을 백분율로 숫자만 알려 줘.",
+            "숫자만 답해 줘.",
+            "소수로 숫자만 적어 주세요.",
+            "Return a bare number without units.",
+            "What is the quotient? Give only the number.",
+            "Digits only.",
+        ):
+            self.assertTrue(wants_number(prompt), prompt)
+        for prompt in (
+            "비율을 % 기호를 포함해서 답해 줘.",
+            "Include the percent sign. Number only.",
+            "단위도 포함해서 숫자만 출력해.",
+            "각각 숫자만 답해 줘.",
+            "Return a JSON list. Digits only.",
+            "이전 요청은 숫자만 답해 줘. 이번에는 풀이도 써 줘.",
+            "Translate 'number only' into Korean.",
+            "Please explain with an example.",
+        ):
+            self.assertFalse(wants_number(prompt), prompt)
+
+    def test_number_grammar_resumes_only_a_complete_request(self):
+        from glimmer.number_grammar import NumberGrammar
+
+        tokenizer = Mock()
+        tokenizer.decode.side_effect = lambda ids, **kwargs: (
+            "<|start|>user<|message|>숫자만 답해 줘."
+            if 42 in ids
+            else "숫자만 답해 줘."
+        )
+        vocab = (tokenizer, frozenset([33]))
+        partial = [200008, 200022, 140680, 328, 76976, 200023, 25, 33, 26]
+        g = NumberGrammar.for_prompt(vocab, [1] * 1024 + [42] + partial)
+        self.assertTrue(g.active)
+        self.assertFalse(g.consume(200008))
+        self.assertTrue(g.consume(33))
+        self.assertTrue(g.consume(200008))
+        truncated = [42] + [1] * 512 + partial
+        self.assertIsNone(NumberGrammar.for_prompt(vocab, truncated))
+        self.assertIsNone(NumberGrammar.for_prompt(vocab, [42] + partial + [17]))
+        self.assertIsNone(NumberGrammar.for_prompt(None, [42] + partial))
+
+    def test_numeric_argmax_before_streaming(self):
+        import numpy as np
+
+        from glimmer.number_grammar import NumberGrammar
+
+        g = NumberGrammar(frozenset([33, 738]))
+        for tok in [328, 76976, 200023, 25, 738, 26]:
+            self.assertTrue(g.consume(tok))
+        self.assertFalse(g.consume(200008))
+        self.assertTrue(g.consume(33))
+        self.assertFalse(g.consume(17))
+        self.assertFalse(g.consume(26))
+        scores = np.zeros(202048, dtype=np.float32)
+        scores[17], scores[33], scores[200008] = 100, 70, 60
+        self.assertEqual(g.select(scores), 33)
+        scores[200008] = 90
+        self.assertEqual(g.select(scores), 200008)
+
+    def test_number_grammar_only_in_user_frame(self):
+        from glimmer.number_grammar import NumberGrammar
+
+        g = NumberGrammar(frozenset([33]))
+        for tok in [328, 119, 200023, 17, 328, 76976, 200023, 17]:
+            self.assertTrue(g.consume(tok))
+        self.assertFalse(g.active)
+        for tok in [200007, 200022, 140680, 328, 76976, 200023]:
+            self.assertTrue(g.consume(tok))
+        self.assertTrue(g.active)
+        self.assertFalse(g.consume(17))
+
+    def test_speculative_numeric_rejection(self):
+        import numpy as np
+
+        from glimmer.number_grammar import NumberGrammar
+        from glimmer.nvfp4 import Engine, P
+
+        e = Engine.__new__(Engine)
+        e.g = Mock(allocated=0)
+        e.g.get.return_value = [7]
+        e.ctx = e.chunk = 4096
+        e.native_attention = e.grouped = e.graphs = e.tree = e.prompt_lookup = True
+        e.path = P(1000)
+        e.draft = Mock(excluded=frozenset())
+        e.draft.verify_tree.side_effect = [
+            [76976, 200023, 33, 17, 123, 200008],
+            [33, 200008],
+        ]
+        e.run = Mock(return_value=[328])
+        g = NumberGrammar(frozenset([33]))
+        scores = np.zeros(202048)
+        scores[26] = 100
+        e.numeric_argmax = Mock(side_effect=lambda rule, row: rule.select(scores))
+        frames = []
+        e.clear_prefix()
+        with patch.object(NumberGrammar, "for_prompt", return_value=g):
+            out, stats = e.generate(
+                [10], 12, reuse=True, on_tokens=lambda ids: frames.append(list(ids))
+            )
+        self.assertEqual(out, [328, 76976, 200023, 33, 26, 33, 200008])
+        self.assertTrue(all(17 not in frame and 123 not in frame for frame in frames))
+        self.assertEqual(stats["constrained_steps"], 1)
+        e.numeric_argmax.assert_called_once_with(g, 7)
+        self.assertEqual(e.draft.verify_tree.call_args_list[-1].args[:2], (5, 26))
+        self.assertEqual(e.draft.begin_tree.call_args.args, (7,))
+        self.assertEqual(e.previous, (10, *out[:-1]))
+
+    def test_attention_precision(self):
+        # Exercise the real layer builder without model files or a GPU.
+        from unittest.mock import MagicMock, patch
+
+        from glimmer.nvfp4 import Layer
+
+        engine = MagicMock(ctx=262144, chunk=4608)
+        for native, legacy, index, qkv, output in (
+            (True, False, 0, False, True),
+            (True, False, 3, False, True),
+            (True, False, 4, True, True),
+            (True, False, 51, True, True),
+            (True, True, 0, True, True),
+            (False, False, 4, False, False),
+        ):
+            engine.native_attention = native
+            engine.v160_attention = legacy
+            with (
+                self.subTest(index=index, native=native, legacy=legacy),
+                patch("glimmer.nvfp4.Linear") as linear,
+            ):
+                Layer(engine, MagicMock(), index)
+                q, o, gate_up, down = linear.call_args_list
+                self.assertIs(q.kwargs["residual"], qkv)
+                self.assertIs(o.kwargs["residual"], output)
+                self.assertTrue(q.kwargs["prefill"] and o.kwargs["prefill"])
+                self.assertTrue(gate_up.args[4] and down.args[4])
+
     def test_language_override(self):
         for language in ("en", "ko"):
             with patch.dict(os.environ, QALT_LANG=language):
@@ -31,7 +402,7 @@ class ChatTests(unittest.TestCase):
         )
         calls = []
 
-        def generate(ids, limit, on_tokens, reuse):
+        def generate(ids, limit, on_tokens, reuse, concise=False):
             calls.append(ids)
             out = [11, 12] if len(calls) == 1 else [13, STOP[0]]
             on_tokens(out)
@@ -160,6 +531,14 @@ class ChatTests(unittest.TestCase):
                 self.assertIn('"content": "OK"', data)
                 self.assertIn('"completion_tokens": 2', data)
                 self.assertTrue(data.endswith("data: [DONE]\n\n"))
+                generate = rt.load.return_value.generate
+                self.assertFalse(generate.call_args.kwargs["tools"])
+                self.assertEqual(request({**req, "max_tokens": 192})[0], 200)
+                self.assertTrue(generate.call_args.kwargs["concise"])
+                tool = {"type": "function", "function": {"name": "status"}}
+                self.assertEqual(request({**req, "tools": [tool]})[0], 200)
+                self.assertTrue(generate.call_args.kwargs["tools"])
+                self.assertFalse(generate.call_args.kwargs["concise"])
             finally:
                 srv.shutdown()
                 worker.join()

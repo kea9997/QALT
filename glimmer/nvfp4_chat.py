@@ -3,8 +3,10 @@
 import json
 import locale
 import os
+import re
 import sys
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -16,12 +18,18 @@ def ui(ko, en):
     return ko if lang.lower().startswith("ko") else en
 
 
+@lru_cache(maxsize=2)
+def text_tokenizer(path):
+    # Both the chat renderer and the decoder read the same immutable vocabulary.
+    return Tokenizer.from_file(str(path))
+
+
 class TextTokenizer:
     """Render the supplied Muse chat template, without importing the model stack."""
 
     def __init__(self, path):
         path = Path(path)
-        self.tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
+        self.tokenizer = text_tokenizer(path / "tokenizer.json")
         config = json.loads((path / "tokenizer_config.json").read_text(encoding="utf8"))
         self.special = {k: config[k] for k in ("bos_token", "eos_token")}
         template = (path / "chat_template.jinja").read_text(encoding="utf8")
@@ -62,6 +70,120 @@ class TextTokenizer:
 
     def decode(self, ids, skip_special_tokens=False):
         return self.tokenizer.decode(ids, skip_special_tokens=skip_special_tokens)
+
+
+# The additional instruction is part of the measured input, never a change
+# to the user's message. Respect explicit length and exact-format requests.
+# A restriction on the answer is different from a quantity or attribute
+# in the question ("exactly two", "the only witness").
+_EXPLICIT = re.compile(
+    r"\b(?:verbatim|detailed|comprehensive|in detail|no explanation)\b"
+    r"|\b(?:answer|respond|write|output|return|reply|give|provide|print|say|list)"
+    r"\s+(?:(?:with|in|using|me)\s+)?(?:only|just|exactly)\b"
+    r"|\b(?:only|just|exactly)\s+(?:(?:a|the|one|single)\s+)*"
+    r"(?:digits?|integers?|numbers?|words?|json|csv|answer|result|code)\b"
+    r"|\b(?:only|exactly)[.!\s]*\Z"
+    r"|\d+\s*(?:자|글자|단어|words?\b|characters?\b)"
+    r"|[가-힣]만\s*(?:숫자|답|말해|써|적어|알려|출력|보여|반환|표시|제시|형식|[a-z]{2}:)"
+    r"|자세히|상세히|길게|상세한|그대로",
+    re.IGNORECASE,
+)
+_EXPLAIN = re.compile(
+    r"\b(?:briefly explain|explain briefly|(?:short|brief) explanation)\b"
+    r"|(?:짧게|간단히|간략히)\s*(?:이유|설명|풀이)",
+    re.IGNORECASE,
+)
+_IMPLEMENT = re.compile(
+    r"\b(?:implement|write|build|show|give|create|define|provide)\b|작성|만들|구현|보여",
+    re.IGNORECASE,
+)
+_ABSTRACTION = re.compile(
+    r"(?a:\b(?:iterator|generator|parser|encoder|decoder|serializer|deserializer|"
+    r"class|struct|trait|interface|dataclass|codable|decodable|encodable|record)\b)"
+    r"|클래스|구조체|반복자|이터레이터|생성기|파서|직렬화|역직렬화|인코더|디코더|인터페이스",
+    re.IGNORECASE,
+)
+# Require programming context for overloaded terms such as class and record.
+_PROGRAMMING = re.compile(
+    r"(?a:\b(?:code|coding|function|method|compiler|python|rust|swift|java|kotlin|"
+    r"scala|javascript|typescript|csharp|golang|ruby|php|cpp|json|api|dataclass|"
+    r"iterator|parser|serializer|deserializer|codable|decodable|encodable)\b)"
+    r"|C\+\+|C#|코드|함수|메서드|파이썬|자바|스위프트|직렬화|반복자|구조체",
+    re.IGNORECASE,
+)
+_CODE = (
+    "Produce the shortest correct solution using standard library idioms. Prefer a "
+    "small function returning a composed iterator or expression. Avoid manual loops, "
+    "custom types and boilerplate unless required. Give one minimal code block, "
+    "including any requested assertions or examples."
+)
+_REASON = (
+    "Answer in the user's language in at most two sentences. State the result and "
+    "briefly explain why it follows, including the key calculation. Never give just "
+    "the final answer when asked to explain."
+)
+_BRIEF = (
+    "Write only the requested result in the user's language. Be concise: 50 words "
+    "or 110 Korean characters unless the user specifies a length. Use one short "
+    "phrase per list item. No introductions, extra tips or closing. Honor every "
+    "constraint, count and unit exactly. Do not invent facts, numbers, benefits or "
+    "policies. Keep the requested subject and measure unchanged. For code give a "
+    "single minimal runnable block with any requested tests, stating necessary "
+    "assumptions in comments."
+)
+_DATA = (
+    " For datasets, define fields and suggest checks without assuming they passed. "
+    "Distinguish counting unique entities from summing a metric. Use actual "
+    "calendar dates for calendar logic."
+)
+
+
+def concise_instruction(text):
+    # Inspect the request, not arbitrary rows in the body of a dataset.
+    request = text[-512:]
+    if _EXPLAIN.search(request):
+        return _REASON
+    if (
+        _IMPLEMENT.search(request)
+        and _ABSTRACTION.search(request)
+        and _PROGRAMMING.search(request)
+    ):
+        return _CODE
+    data = (
+        text.count("\n") >= 4 and any(text.count(sep) >= 4 for sep in ("|", "\t", ","))
+    ) or re.search(r"\bsql\w*\b", text, re.IGNORECASE)
+    return _BRIEF + (_DATA if data else "")
+
+
+def prepare_request(
+    tok, messages, effort, limit, *, concise=False, tools=None, ctx=None
+):
+    """Render once for normal requests. Leave custom systems and tools untouched."""
+    short = (
+        concise
+        and not tools
+        and effort == "low"
+        and 128 <= limit <= 256
+        and len(messages) == 1
+        and messages[0]["role"] == "user"
+    )
+    if short:
+        text = messages[0]["content"]
+        short = isinstance(text, str) and not (
+            _EXPLICIT.search(text[:512]) or _EXPLICIT.search(text[-512:])
+        )
+    if short:
+        style = concise_instruction(text)
+        ids = tok.apply_chat_template(
+            [{"role": "system", "content": style}, *messages],
+            reasoning_effort=effort,
+            tokenize=True,
+        )
+        if ctx is None or len(ids) + limit <= ctx:
+            return ids, True
+    return tok.apply_chat_template(
+        messages, tools=tools, reasoning_effort=effort, tokenize=True
+    ), False
 
 
 class VisibleStream:
@@ -133,10 +255,16 @@ def interact(engine, tok, args):
                 )
                 continue
             request, prompt, prefix = pending
+            short = False
         else:
             request = messages + [{"role": "user", "content": text}]
-            prompt = tok.apply_chat_template(
-                request, reasoning_effort=args.effort, tokenize=True
+            prompt, short = prepare_request(
+                tok,
+                request,
+                args.effort,
+                args.limit,
+                concise=getattr(args, "concise", False),
+                ctx=engine.ctx,
             )
             prefix = []
         ids = prompt + prefix
@@ -162,6 +290,7 @@ def interact(engine, tok, args):
             args.limit,
             on_tokens=stream,
             reuse=args.chat,
+            concise=short,
         )
         tokens = prefix + tokens
         print(flush=True)

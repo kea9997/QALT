@@ -6,13 +6,13 @@
 
 [![Glimmer](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml) [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
 
-[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.6.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.6.0)
+[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.7.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.7.0)
 
 ## RTX 5090 Laptop 한 장에서 Muse Glimmer 1.5 30B 실행
 
 Windows에서 VRAM 24GB로 30B 모델을 실행합니다. QALT는 CUDA, NVFP4 가중치, DFlash-2 추측 디코딩을 사용합니다. 터미널에서 바로 대화하거나 [스트리밍 API](docs/G16.md#local-chat-api)로 로컬 클라이언트를 연결하세요. RTX 3090 두 장을 쓴다면 아래의 미스트랄 나노 95B 안내를 참고하세요.
 
-**[Windows 소스 패키지 받기](https://github.com/kea9997/QALT/releases/download/v1.6.0/QALT-Glimmer-v1.6.0-Windows.zip)** · [프롬프트 100개 비교](https://kea9997.github.io/QALT/?lang=ko&suite=glimmer#results) · [내 GPU 실측 공유하기](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
+**[Windows 소스 패키지 받기](https://github.com/kea9997/QALT/releases/download/v1.7.0/QALT-Glimmer-v1.7.0-Windows.zip)** · [프롬프트 100개 비교](https://kea9997.github.io/QALT/?lang=ko&suite=concise#results) · [내 GPU 실측 공유하기](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
 
 ZIP을 풀고 해당 폴더에서 다음 명령을 실행하세요. Windows용 64비트 Python 3.13과 py 실행기, CUDA 13 호환 드라이버, 디스크 여유 공간 약 25GB가 필요합니다. 설치 도구가 GPU를 확인한 뒤 [모델 두 개](docs/G16.md#windows-single-gpu-nvfp4) 약 19.3GB를 받을지 묻습니다. 다음부터는 마지막 명령만 실행하세요.
 
@@ -21,12 +21,16 @@ ZIP을 풀고 해당 폴더에서 다음 명령을 실행하세요. Windows용 6
 .\qalt-glimmer.cmd
 ```
 
-| 같은 프롬프트 100개 · RTX 5090 Laptop 24GB | 전체 생성 속도 | 총 소요 시간 | 정답 검사 |
-|---|---:|---:|---:|
-| QALT · NVFP4 | **117.65 tok/s** | **206.94초** | 18/19 |
-| Basalt v0.10.0 · 같은 가중치 | 97.52 tok/s | 247.26초 | 19/19 |
+**v1.7.0은 기존 192·256토큰 한도에서 100건 모두 이어쓰기 없이 답변을 마쳤습니다.** 정답이 정해진 19건은 모두 일치했습니다. 짧은 답변 모드를 사용하려면 `.\qalt-glimmer.cmd --chat --limit 256`을 실행하고 기본 추론 강도에서 첫 질문을 입력하세요. 일반 실행기의 기본 한도는 1,024토큰입니다.
 
-QALT는 **92개에서 생성 속도가 높았고 95개에서 먼저 끝났습니다**. 예열 후 엔진별로 한 번씩 측정했고 추론 토큰을 포함했습니다. 출력 한도가 192 또는 256토큰인 조건에서 두 엔진 모두 72회 한도에 도달했습니다. 본문이 나오지 않은 사례는 QALT 10개, Basalt 7개였습니다. 대화 모드는 기본 1,024토큰이며 `/continue`로 이어 쓸 수 있습니다. [개별 측정 CSV](docs/glimmer-100.csv) · [측정 조건과 예외](docs/G16.md#streaming-nvfp4-mlp-weights) · [재현 방법](docs/G16.md#run-the-100-prompt-suite)
+| RTX 5090 Laptop 24GB · 100문항 | 전체 생성 속도 | 총 소요 시간 | 자연 종료 | 정답 검사 |
+|---|---:|---:|---:|---:|
+| QALT v1.7.0 · 간결한 답변 | **163.65 tok/s** | **119.20초** | **100/100** | **19/19** |
+| QALT v1.6.0 | 117.65 tok/s | 206.94초 | 28/100 | 18/19 |
+
+사용자 질문은 동일했고 78건에서 시스템 지시문이 달라졌습니다. 추론을 포함한 생성 토큰은 19,138개에서 11,950개로 줄었고 첫 토큰 지연 중앙값은 59.4ms에서 78.9ms로 늘었습니다. 예열 후 버전별로 한 번씩 측정했습니다. 속도 차이에는 답변 길이와 내용의 영향도 포함됩니다. 자연 종료는 모델이 한도 안에 종료 토큰을 생성했다는 뜻입니다. 정확성을 채점한 문항은 19개입니다.
+
+[개별 측정 CSV](docs/glimmer-v170.csv) · [측정 조건과 재현 방법](docs/G16.md#glimmer-v170-results) · [동일 입력으로 진행한 이전 Basalt 비교](docs/G16.md#streaming-nvfp4-mlp-weights)
 
 ## 미스트랄 나노 95B · RTX 3090 두 장에서 256K
 
