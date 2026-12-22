@@ -3,6 +3,11 @@ const get = id => document.getElementById(id);
 const repo = "https://github.com/kea9997/QALT";
 const docs = repo + "/blob/main/";
 const starts = {
+  glimmer: {
+    shell:"POWERSHELL",commands:".\\qalt-glimmer-setup.cmd\n.\\qalt-glimmer.cmd",
+    note:["Windows · Python 3.13 x64 with py · CUDA 13 driver · 24 GB VRAM. Allow 25 GB on disk. Setup checks your GPU before offering the 19.3 GB model download.", "Windows · Python 3.13 x64와 py · CUDA 13 드라이버 · VRAM 24GB. 디스크 25GB를 확보하세요. GPU 확인 후 모델 19.3GB 다운로드를 선택합니다."],
+    url:["docs/G16.md","docs/G16.md"]
+  },
   nano: {
     shell:"BASH", commands:"mkdir -p models\n# Download both GGUF files into models/ first.\npython3 nano/prepare_mtp.py\nQALT_NANO_CONTEXT=262144 bash nano/start.sh",
     note:["Linux · CUDA 13.2 · Python 3.11+. Save both GGUF files in QALT/models/ before preparing MTP. The last command selects the experimental 256K build. Omit QALT_NANO_CONTEXT for 128K.", "리눅스 · CUDA 13.2 · Python 3.11 이상. MTP 준비 전에 GGUF 두 개를 QALT/models/에 저장하세요. 마지막 명령은 실험용 256K 빌드를 선택합니다. QALT_NANO_CONTEXT를 생략하면 기본값은 128K입니다."],
@@ -23,12 +28,15 @@ const starts = {
 };
 let ko = Number(new URL(location.href).searchParams.get("lang")==="ko");
 const query = new URL(location.href).searchParams;
-let target = "nano", metric = query.get("metric")==="prefill"?0:1;
+let metric = query.get("metric")==="prefill"?0:1;
 if (Object.hasOwn(window.results,query.get("tokens"))) get("length").value=query.get("tokens");
 // Links shared before the 256K build carry only the legacy token count.
 const suite = get("suite");
-if (["256k","tasks","legacy"].includes(query.get("suite"))) suite.value=query.get("suite");
+const group = get("group");
+if ([...group.options].some(o=>o.value===query.get("group"))) group.value=query.get("group");
+if (["glimmer","256k","tasks","legacy"].includes(query.get("suite"))) suite.value=query.get("suite");
 else if (Object.hasOwn(window.results,query.get("tokens"))) suite.value="legacy";
+let target=suite.value==="glimmer"?"glimmer":"nano";
 const words = document.querySelectorAll("[data-ko]");
 words.forEach(el=>el.dataset.en=el.textContent);
 function tabs(id,attr,selected){
@@ -60,11 +68,35 @@ function chart(){
   get("bars").classList.toggle("current",!legacy);
   const text=(id,en,kr)=>{ get(id).textContent=ko?kr:en; };
   get("legacyPrompt").hidden=!legacy;
-  get("metric").parentElement.hidden=tasks;
+  const glimmer=suite.value==="glimmer";
+  get("groupLabel").hidden=get("csv").hidden=!glimmer;
+  get("metric").parentElement.hidden=tasks||glimmer;
   get("method").href=docs+(legacy?"docs/NANO_COMPARE.md":"docs/NANO_256K.md");
   tabs("metric","m",metric);
   get("permalink").hidden=true;
   get("share").textContent=ko?"이 그래프 링크 복사":"Copy chart link";
+  if(glimmer){
+    const groups = {
+      all:[97.52,117.65,92,95,100], chat:[86.43,98.65,17,17,20],
+      code:[129.59,153.41,19,19,20], write:[68.20,82.85,20,20,20],
+      task:[165.46,204.14,20,19,20], long:[115.41,155.16,16,20,20],
+      "4k":[125.29,156.30,8,10,10], "16k":[107.50,154.11,8,10,10],
+      holdout:[93.08,110.46,18,18,20]
+    };
+    const [base,current,decode,total,n]=groups[get("group").value];
+    const gain=((current/base-1)*100).toFixed(1);
+    text("protocol","Glimmer 1.5 30B NVFP4 · RTX 5090 Laptop 24 GB · pooled decode including reasoning",
+         "Glimmer 1.5 30B NVFP4 · RTX 5090 Laptop 24GB · 추론 토큰을 포함한 전체 생성 속도");
+    bars(["Basalt v0.10.0","QALT"],[base,current],2);
+    text("difference",`QALT gained ${gain}% in pooled decode. It decoded faster on ${decode}/${n} prompts and finished sooner on ${total}/${n}.`,
+         `QALT의 전체 생성 속도가 ${gain}% 높았습니다. ${n}개 중 ${decode}개에서 생성이 빨랐고 ${total}개에서 먼저 끝났습니다.`);
+    text("sample","Same weights and prompts · one run after warm-up · greedy · no prompt reuse · 192 or 256 output tokens",
+         "동일 가중치와 입력 · 예열 후 1회 · 그리디 생성 · 입력 캐시 미사용 · 출력 한도 192 또는 256토큰");
+    text("fine","Across all 100 prompts each engine hit the cap 72 times. QALT had 10 empty replies and passed 18/19 exact checks. Basalt had 7 empty replies and passed 19/19.",
+         "전체 100개에서 두 엔진 모두 72회 한도에 도달했습니다. 본문이 없는 답변은 QALT 10개, Basalt 7개였고 정답 검사는 각각 18/19, 19/19였습니다.");
+    get("method").href=docs+"docs/G16.md#streaming-nvfp4-mlp-weights";
+    return;
+  }
   if(legacy){
     text("protocol","v1.4.0 · 128K window · identical prompt IDs · 128 forced output tokens",
          "v1.4.0 · 128K 문맥 · 동일한 입력 토큰 · 128토큰 강제 생성");
@@ -113,6 +145,7 @@ function render(){
   words.forEach(el=>el.textContent=ko?el.dataset.ko:el.dataset.en);
   get("lang").textContent=ko?"English":"한국어";
   document.querySelector("[data-doc]").href=ko?docs+"README_KO.md":repo+"#readme";
+  document.querySelector(".version").href="?suite=glimmer"+(ko?"&lang=ko":"")+"#results";
   guide(); chart();
 }
 get("lang").onclick=()=>{
@@ -125,7 +158,8 @@ get("share").onclick=async()=>{
   const url=new URL(location.pathname,location.origin);
   url.searchParams.set("suite",suite.value);
   if(suite.value==="legacy") url.searchParams.set("tokens",get("length").value);
-  if(suite.value!=="tasks") url.searchParams.set("metric",metric?"decode":"prefill");
+  if(suite.value==="glimmer") url.searchParams.set("group",group.value);
+  else if(suite.value!=="tasks") url.searchParams.set("metric",metric?"decode":"prefill");
   if(ko) url.searchParams.set("lang","ko");
   url.hash="results";
   try {
@@ -136,7 +170,7 @@ get("share").onclick=async()=>{
     field.value=url.href;field.hidden=false;field.select();
   }
 };
-suite.onchange=chart;
+suite.onchange=group.onchange=chart;
 get("length").onchange=chart;
 document.querySelectorAll("[data-m]").forEach(el=>el.onclick=()=>{metric=Number(el.dataset.m);chart()});
 document.querySelectorAll("[data-target]").forEach(el=>el.onclick=()=>{target=el.dataset.target;guide()});

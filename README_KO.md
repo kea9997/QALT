@@ -2,13 +2,31 @@
 
 # QALT
 
-[![QALT · Beyond VRAM. Beyond Limits. · Mistral Nano 95B · 256K](docs/assets/banner.svg)](https://kea9997.github.io/QALT/?lang=ko)
+[![QALT · Glimmer 30B on RTX 5090 Laptop · Nano 95B on dual RTX 3090](docs/assets/banner.svg)](https://kea9997.github.io/QALT/?lang=ko)
 
-[![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
+[![Glimmer](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml) [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
 
-[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.5.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.5.0)
+[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.6.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.6.0)
 
-**v1.5.0** · [Hermes 추론 표시](nano/README.md#separate-reasoning-for-hermes) · [Glimmer 30B 실험 엔진](glimmer/README.md) · [RTX 5090 Laptop 개발 가이드](docs/G16.md)
+## RTX 5090 Laptop 한 장에서 Muse Glimmer 1.5 30B 실행
+
+Windows에서 VRAM 24GB로 30B 모델을 실행합니다. QALT는 CUDA, NVFP4 가중치, DFlash-2 추측 디코딩을 사용합니다. 터미널에서 바로 대화하거나 [스트리밍 API](docs/G16.md#local-chat-api)로 로컬 클라이언트를 연결하세요. RTX 3090 두 장을 쓴다면 아래의 미스트랄 나노 95B 안내를 참고하세요.
+
+**[Windows 소스 패키지 받기](https://github.com/kea9997/QALT/releases/download/v1.6.0/QALT-Glimmer-v1.6.0-Windows.zip)** · [프롬프트 100개 비교](https://kea9997.github.io/QALT/?lang=ko&suite=glimmer#results) · [내 GPU 실측 공유하기](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
+
+ZIP을 풀고 해당 폴더에서 다음 명령을 실행하세요. Windows용 64비트 Python 3.13과 py 실행기, CUDA 13 호환 드라이버, 디스크 여유 공간 약 25GB가 필요합니다. 설치 도구가 GPU를 확인한 뒤 [모델 두 개](docs/G16.md#windows-single-gpu-nvfp4) 약 19.3GB를 받을지 묻습니다. 다음부터는 마지막 명령만 실행하세요.
+
+```powershell
+.\qalt-glimmer-setup.cmd
+.\qalt-glimmer.cmd
+```
+
+| 같은 프롬프트 100개 · RTX 5090 Laptop 24GB | 전체 생성 속도 | 총 소요 시간 | 정답 검사 |
+|---|---:|---:|---:|
+| QALT · NVFP4 | **117.65 tok/s** | **206.94초** | 18/19 |
+| Basalt v0.10.0 · 같은 가중치 | 97.52 tok/s | 247.26초 | 19/19 |
+
+QALT는 **92개에서 생성 속도가 높았고 95개에서 먼저 끝났습니다**. 예열 후 엔진별로 한 번씩 측정했고 추론 토큰을 포함했습니다. 출력 한도가 192 또는 256토큰인 조건에서 두 엔진 모두 72회 한도에 도달했습니다. 본문이 나오지 않은 사례는 QALT 10개, Basalt 7개였습니다. 대화 모드는 기본 1,024토큰이며 `/continue`로 이어 쓸 수 있습니다. [개별 측정 CSV](docs/glimmer-100.csv) · [측정 조건과 예외](docs/G16.md#streaming-nvfp4-mlp-weights) · [재현 방법](docs/G16.md#run-the-100-prompt-suite)
 
 ## 미스트랄 나노 95B · RTX 3090 두 장에서 256K
 
@@ -27,7 +45,7 @@ QALT는 NVIDIA GPU에서 로컬 모델을 실행하는 오픈소스 CUDA 추론 
 | 사용 목적 | 실측 환경 | 설치 안내 |
 |---|---|---|
 | **Mistral Nano 95B**로 128K 또는 256K 문맥에서 긴 코드 다루기 | 리눅스 · RTX 3090 24GB 2장 | [Nano 설치](nano/README.md#build-and-run) |
-| **Muse Glimmer 1.5 30B NVFP4**로 로컬 대화하기 · DFlash-2 · 256K | Windows · RTX 5090 Laptop 24GB | [설치와 실행](docs/G16.md#windows-single-gpu-nvfp4) · [바잘트 비교](docs/G16.md#faster-verification-on-the-g16) |
+| **Muse Glimmer 1.5 30B NVFP4**로 로컬 대화하기 · DFlash-2 · 256K | Windows · RTX 5090 Laptop 24GB | [설치와 실행](docs/G16.md#windows-single-gpu-nvfp4) · [바잘트 비교](docs/G16.md#streaming-nvfp4-mlp-weights) |
 | **DeepSeek V4.1 Flash 또는 Qwen3.8 Flash-Next**로 채팅하고 에이전트 연결하기 | Windows · RTX 5090 Laptop 24GB · RAM 64GB · NVMe 2개 | [Windows 설치](#빠른-시작) |
 | **DeepSeek V4.1 Flash 1214**를 두 GPU에서 실행하기 | 리눅스 · RTX 3090 24GB 2장 · RAM 128GB | [DeepSeek 설치](docs/LINUX_MULTIGPU.md#install-or-update) |
 

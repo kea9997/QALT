@@ -2,6 +2,10 @@
 
 Keep a change focused. Describe the behavior you expected, the observed result and how to reproduce it. Include a regression test for a bug. For performance changes, report the model and quantization, GPU, context capacity, cache state, routing preset, prompt and output lengths, and the matching baseline. Separate prefill from decode and check output quality.
 
+## Glimmer on Windows
+
+Run `qalt-glimmer-setup.cmd --prepare` and follow the [Glimmer tests](docs/G16.md#verification). For hardware results, start with the [100-prompt comparison](docs/G16.md#run-the-100-prompt-suite) or share one reproducible example. Report both the decode rate and whether you received a complete answer.
+
 ## Build and check
 
 Follow the [Windows setup](README.md#quick-start). Run from the repository root in an x64 MSVC shell with CUDA 13, cuBLAS and Rust available. Use Python 3.12 with `regex`, `numpy` and `jinja2`.

@@ -949,10 +949,16 @@ def main():
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
-    from .nvfp4_chat import TextTokenizer, interact
+    from .nvfp4_chat import TextTokenizer, interact, ui
 
     if args.chat:
-        print("QALT · 모델을 GPU에 불러오는 중입니다.", flush=True)
+        print(
+            ui(
+                "QALT · 모델을 GPU에 불러오는 중입니다.",
+                "QALT · Loading model on GPU...",
+            ),
+            flush=True,
+        )
     tok = TextTokenizer(args.model)
     ids = encode(tok, args.prompt, args.effort)
     engine = Engine(

@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QALT · Mistral Nano 95B · 256K on two RTX 3090s</title>
-<meta name="description" content="QALT Native runs Mistral Nano 95B on two RTX 3090s with a 256K window. Decode averaged 195.4 tok/s across 12 requests. A separate 16K code prompt reached 4,159 tok/s prefill.">
+<title>QALT · Local CUDA inference for Glimmer 30B and Nano 95B</title>
+<meta name="description" content="Open-source CUDA inference for Muse Glimmer 30B on one RTX 5090 Laptop and Mistral Nano 95B on two RTX 3090s. Compare hardware, download QALT and reproduce the results.">
 <link rel="canonical" href="https://kea9997.github.io/QALT/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://kea9997.github.io/QALT/">
-<meta property="og:title" content="QALT · Mistral Nano 95B · 256K on two RTX 3090s">
-<meta property="og:description" content="QALT Native runs Mistral Nano 95B on two RTX 3090s with a 256K window. Decode averaged 195.4 tok/s across 12 requests. A separate 16K code prompt reached 4,159 tok/s prefill.">
+<meta property="og:title" content="QALT · Local CUDA inference for Glimmer 30B and Nano 95B">
+<meta property="og:description" content="Open-source CUDA inference for Muse Glimmer 30B on one RTX 5090 Laptop and Mistral Nano 95B on two RTX 3090s. Compare hardware, download QALT and reproduce the results.">
 <meta property="og:image" content="https://kea9997.github.io/QALT/assets/share.png?v=256k-8eb65f7">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -20,7 +20,7 @@
 <link rel="icon" href="assets/qalt.svg?v=magenta1" type="image/svg+xml">
 <link rel="stylesheet" href="site.css?v=256k-8eb65f7">
 <script src="results.js?v=256k-8eb65f7" defer></script>
-<script src="site.js?v=256k-8eb65f7" defer></script>
+<script src="site.js?v=160" defer></script>
 </head>
 <body>
 <header><nav class="wrap" aria-label="Main">
@@ -37,14 +37,14 @@
 <main id="home">
 <section class="wrap hero">
 <div>
-<a class="version" href="https://github.com/kea9997/QALT/blob/main/docs/NANO_256K.md"><span>256K</span> <b data-ko="RTX 3090 두 장 실측 보기 ↗">Dual RTX 3090 results ↗</b></a>
+<a class="version" href="?suite=glimmer#results"><span>v1.6.0</span> <b data-ko="RTX 5090 Laptop · 100개 실측 ↗">RTX 5090 Laptop · 100 prompts ↗</b></a>
 <h1 lang="en"><span>Beyond VRAM.</span><br><em>Beyond Limits.</em></h1>
-<p data-ko="RTX 3090 두 장으로 미스트랄 나노 95B를 로컬에서 실행하세요. 오픈소스 CUDA 엔진 QALT를 쓰면 코딩 에이전트가 소스 코드와 도구 호출, 답변에 최대 256K토큰을 쓸 수 있습니다.">Run Mistral Nano 95B locally on two RTX 3090s. QALT’s open-source CUDA engine gives your coding agent up to 256K tokens for source files, tools and replies.</p>
+<p data-ko="Windows RTX 5090 Laptop 한 장에서 Glimmer 30B를, Linux RTX 3090 두 장에서 Nano 95B를 실행하세요. QALT는 로컬 대화와 도구 호출을 지원하는 오픈소스 CUDA 추론 엔진입니다.">Run Glimmer 30B on one RTX 5090 Laptop or Nano 95B on two RTX 3090s. QALT is an open-source CUDA engine for local chat, streaming and tool calls.</p>
 <div class="actions"><a class="cta" href="#setup" data-ko="설치 시작하기 →">Get started →</a><a href="#results" data-ko="성능 비교 ↓">Compare speeds ↓</a></div>
 </div>
 <figure aria-hidden="true">
   <img src="assets/circuit.svg" alt="" width="660" height="430">
-  <figcaption><i></i> CUDA 13 &nbsp; / &nbsp; RTX 3090 × 2</figcaption>
+  <figcaption><i></i> CUDA 13 &nbsp; / &nbsp; WINDOWS + LINUX</figcaption>
 </figure>
 </section>
 <div class="band"><div class="wrap stats">
@@ -52,13 +52,14 @@
 <div><strong>4,159 <small>tok/s</small></strong><span data-ko="프리필 · 16K 코드 입력">Prefill · 16K code prompt</span></div>
 <div><strong>195.4 <small>tok/s</small></strong><span data-ko="평균 생성 · 요청 12개">Mean decode · 12 requests</span></div>
 </div>
-<p class="conditions wrap" data-ko="IQ3_XXS + MTP · RTX 3090 24GB 두 장 · 16K 코드 입력 시 생성 169.2 tok/s · 최고 생성 219.3 tok/s (CSV)">IQ3_XXS + MTP · 2 × RTX 3090 24 GB · 16K code decode 169.2 tok/s · Fastest request 219.3 tok/s (CSV)</p>
+<p class="conditions wrap" data-ko="Nano 95B · IQ3_XXS + MTP · RTX 3090 24GB 두 장 · 16K 코드 입력 시 생성 169.2 tok/s · 최고 생성 219.3 tok/s (CSV)">Nano 95B · IQ3_XXS + MTP · 2 × RTX 3090 24 GB · 16K code decode 169.2 tok/s · Fastest request 219.3 tok/s (CSV)</p>
 </div>
 <section class="wrap block" id="setup">
 <div class="eyebrow" data-ko="01 / 설치">01 / INSTALL</div>
 <h2 data-ko="어떤 환경에서 실행할까요?">Choose your setup.</h2>
 <div class="install">
 <div class="choices" id="pick">
+<button data-target="glimmer" aria-pressed="false"><span>Windows · RTX 5090 Laptop</span>Glimmer 1.5 30B · NVFP4</button>
 <button data-target="nano" aria-pressed="true"><span>Linux · 2 × RTX 3090</span>Mistral Nano 95B · 256K + MTP</button>
 <button data-target="windows" aria-pressed="false"><span>Windows · NVIDIA RTX</span>Qwen &amp; DeepSeek</button>
 <button data-target="deepseek" aria-pressed="false"><span>Linux · 2 × RTX 3090</span>DeepSeek V4.1 Flash</button>
@@ -78,12 +79,25 @@ QALT_NANO_CONTEXT=262144 bash nano/start.sh</code></pre>
 </section>
 <section id="results" class="wrap block">
 <div class="eyebrow" data-ko="02 / 실측 결과">02 / BENCHMARKS</div>
-<h2 data-ko="입력 길이와 작업에 따른 속도">How fast is Nano on your workload?</h2>
+<h2 data-ko="입력 길이와 작업에 따른 속도">Compare inference speeds.</h2>
 <label class="suite"><span data-ko="측정 항목">Benchmark</span>
 <select id="suite">
+<option value="glimmer" data-ko="Glimmer · QALT와 Basalt">Glimmer · QALT vs Basalt</option>
 <option value="256k" data-ko="256K · 코드 입력 길이별">256K · Code by input length</option>
 <option value="tasks" data-ko="256K · 요청 12개">256K · 12 completed requests</option>
 <option value="legacy" data-ko="128K · v1.4.0 엔진 비교">128K · v1.4.0 engine comparison</option>
+</select></label>
+<label class="suite" id="groupLabel" hidden><span data-ko="프롬프트">Prompts</span>
+<select id="group">
+<option value="all" data-ko="전체 100개">All 100</option>
+<option value="chat" data-ko="대화">Chat</option>
+<option value="code" data-ko="코딩">Code</option>
+<option value="write" data-ko="창작">Creative writing</option>
+<option value="task" data-ko="추론과 텍스트">Reasoning and text</option>
+<option value="long" data-ko="장문">Long records</option>
+<option value="4k" data-ko="4K 입력">4K subset</option>
+<option value="16k" data-ko="16K 입력">16K subset</option>
+<option value="holdout" data-ko="튜닝에서 제외한 20개">20 held out from tuning</option>
 </select></label>
 <p id="protocol"></p>
 <div class="controls">
@@ -95,6 +109,7 @@ QALT_NANO_CONTEXT=262144 bash nano/start.sh</code></pre>
 <p id="sample"></p>
 <p class="fine" id="fine"></p>
 <a id="method" class="more" href="https://github.com/kea9997/QALT/blob/main/docs/NANO_256K.md" data-ko="측정 조건과 원본 데이터 ↗">Method &amp; raw results ↗</a>
+<a id="csv" class="more" href="glimmer-100.csv" download hidden data-ko="100건 CSV 받기 ↓">Download CSV ↓</a>
 <button type="button" class="permalink" id="share" data-ko="이 그래프 링크 복사">Copy chart link</button>
 <input id="permalink" aria-label="Chart URL" readonly hidden>
 </section>
@@ -112,7 +127,7 @@ QALT_NANO_CONTEXT=262144 bash nano/start.sh</code></pre>
 </section>
 <div class="band"><section class="wrap join">
 <div><h2 data-ko="같은 입력으로 비교해 보세요.">Try the same prompt.</h2>
-<p data-ko="QALT에 관심이 있다면 GitHub에서 스타를 눌러 주세요. 다른 장비에서 측정한 Nano 결과도 환영합니다.">Star QALT on GitHub to find it again, or share a Nano benchmark from your own machine.</p></div>
+<p data-ko="QALT에 관심이 있다면 GitHub에서 스타를 눌러 주세요. 다른 장비에서 측정한 결과도 환영합니다.">Star QALT on GitHub to find it again, or share a benchmark from your own machine.</p></div>
 <div class="joinlinks">
 <a href="https://github.com/kea9997/QALT" class="cta" data-ko="☆ GitHub에서 보기">☆ Star on GitHub</a>
 <a href="https://github.com/kea9997/QALT/issues/new?template=benchmark.md" data-ko="측정값 공유하기 ↗">Share results ↗</a>
@@ -120,7 +135,7 @@ QALT_NANO_CONTEXT=262144 bash nano/start.sh</code></pre>
 </main>
 <footer><div class="wrap"><a class="brand" href="#home"><img src="assets/qalt.svg?v=magenta1" width="30" height="30" alt=""><span>QALT</span></a>
 <a href="https://github.com/kea9997/QALT/blob/main/LICENSE">MIT</a>
-<a href="https://github.com/kea9997/QALT/releases">v1.5.0 · Releases ↗</a>
+<a href="https://github.com/kea9997/QALT/releases">v1.6.0 · Releases ↗</a>
 <a href="https://github.com/kea9997/QALT/issues">Issues ↗</a>
 </div></footer>
 </body>

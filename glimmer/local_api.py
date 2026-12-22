@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from jinja2 import TemplateError
 
 from .nvfp4 import ASSISTANT, DEFAULT, STOP, Engine
-from .nvfp4_chat import TextTokenizer, prepare_chat
+from .nvfp4_chat import TextTokenizer, prepare_chat, ui
 
 MODEL = "muse-glimmer-1.5-30b-nvfp4"
 MAX_BODY = 8 << 20
@@ -323,7 +323,10 @@ class Handler(BaseHTTPRequestHandler):
         if done and not text and not calls:
             raise ValueError("Missing user response")
         if not done and not text:
-            text = "생성 한도에 도달했습니다. 출력 토큰 한도를 늘리거나 요청을 나눠 주세요."
+            text = ui(
+                "생성 한도에 도달했습니다. 출력 토큰 한도를 늘리거나 요청을 나눠 주세요.",
+                "Output limit reached. Increase the token budget or split the request.",
+            )
         reason = "tool_calls" if calls else ("stop" if done else "length")
         usage = {
             "prompt_tokens": len(ids),

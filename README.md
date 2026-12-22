@@ -2,13 +2,31 @@
 
 # QALT
 
-[![QALT · Beyond VRAM. Beyond Limits. · Mistral Nano 95B · 256K](docs/assets/banner.svg)](https://kea9997.github.io/QALT/)
+[![QALT · Glimmer 30B on RTX 5090 Laptop · Nano 95B on dual RTX 3090](docs/assets/banner.svg)](https://kea9997.github.io/QALT/)
 
-[![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
+[![Glimmer](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml) [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
 
-[Website](https://kea9997.github.io/QALT/) · [Nano 256K results](docs/NANO_256K.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.5.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.5.0)
+[Website](https://kea9997.github.io/QALT/) · [Nano 256K results](docs/NANO_256K.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.6.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.6.0)
 
-**v1.5.0** · [Hermes reasoning](nano/README.md#separate-reasoning-for-hermes) · [Experimental Glimmer 30B](glimmer/README.md) · [RTX 5090 Laptop development](docs/G16.md)
+## Muse Glimmer 1.5 30B on one RTX 5090 Laptop
+
+Run a 30B model locally on Windows with 24 GB of VRAM. QALT uses CUDA, NVFP4 weights and DFlash-2 speculative decoding. Chat in a terminal or connect a local client through the [streaming API](docs/G16.md#local-chat-api). For two RTX 3090s, see [Mistral Nano 95B](#mistral-nano-95b--256k-on-two-rtx-3090s).
+
+**[Download the Windows source kit](https://github.com/kea9997/QALT/releases/download/v1.6.0/QALT-Glimmer-v1.6.0-Windows.zip)** · [Compare the 100 prompts](https://kea9997.github.io/QALT/?suite=glimmer#results) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
+
+Extract the ZIP and run these commands inside the folder. You need 64-bit Python 3.13 with the Windows launcher, a CUDA 13 compatible driver and about 25 GB free on disk. Setup checks the GPU before asking to download the [model pair](docs/G16.md#windows-single-gpu-nvfp4) (~19.3 GB). Run just the last command next time.
+
+```powershell
+.\qalt-glimmer-setup.cmd
+.\qalt-glimmer.cmd
+```
+
+| Same 100 prompts · RTX 5090 Laptop 24 GB | Pooled decode | Total time | Exact checks |
+|---|---:|---:|---:|
+| QALT · NVFP4 | **117.65 tok/s** | **206.94 s** | 18/19 |
+| Basalt v0.10.0 · same weights | 97.52 tok/s | 247.26 s | 19/19 |
+
+QALT decoded faster on **92/100** and finished sooner on **95/100**. One warm run per engine, including reasoning. At 192 or 256 output tokens, both engines hit the cap 72 times. QALT returned no visible answer on 10 prompts and Basalt on 7. The chat launcher allows 1,024 tokens and supports `/continue`. [Per-prompt CSV](docs/glimmer-100.csv) · [Method and exceptions](docs/G16.md#streaming-nvfp4-mlp-weights) · [Reproduce](docs/G16.md#run-the-100-prompt-suite)
 
 ## Mistral Nano 95B · 256K on two RTX 3090s
 
@@ -27,7 +45,7 @@ The table uses separate code prompts, zero prefix reuse and 128 forced output to
 | What do you want to run? | Tested setup | Start here |
 |---|---|---|
 | **Mistral Nano 95B** with MTP · 128K or 256K | Linux · 2 × RTX 3090 24 GB | [Nano setup](nano/README.md#build-and-run) |
-| **Muse Glimmer 1.5 30B NVFP4** with DFlash-2 · 256K | Windows · RTX 5090 Laptop 24 GB | [Run locally](docs/G16.md#windows-single-gpu-nvfp4) · [Basalt comparison](docs/G16.md#faster-verification-on-the-g16) |
+| **Muse Glimmer 1.5 30B NVFP4** with DFlash-2 · 256K | Windows · RTX 5090 Laptop 24 GB | [Run locally](docs/G16.md#windows-single-gpu-nvfp4) · [Basalt comparison](docs/G16.md#streaming-nvfp4-mlp-weights) |
 | **DeepSeek V4.1 Flash or Qwen3.8 Flash-Next** with a local chat UI and agent APIs | Windows · RTX 5090 Laptop 24 GB · 64 GB RAM · 2 NVMe drives | [Windows setup](#quick-start) |
 | **DeepSeek V4.1 Flash 1214** on two GPUs | Linux · 2 × RTX 3090 24 GB · 128 GB RAM | [DeepSeek setup](docs/LINUX_MULTIGPU.md#install-or-update) |
 

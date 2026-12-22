@@ -1,12 +1,19 @@
 """Local text tokenizer and streaming terminal for the Windows Glimmer engine."""
 
 import json
+import locale
+import os
 import sys
 import time
 from pathlib import Path
 
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
+
+
+def ui(ko, en):
+    lang = os.getenv("QALT_LANG") or locale.getlocale()[0] or ""
+    return ko if lang.lower().startswith("ko") else en
 
 
 class TextTokenizer:
@@ -93,13 +100,16 @@ def interact(engine, tok, args):
     pending = None
     if args.chat:
         print(
-            "QALT 준비 완료 · /continue 이어쓰기 · /reset 새 대화 · /exit 종료",
+            ui(
+                "QALT 준비 완료 · /continue 이어쓰기 · /reset 새 대화 · /exit 종료",
+                "Ready · /continue resume · /reset new chat · /exit quit",
+            ),
             flush=True,
         )
     while True:
         if args.chat:
             try:
-                text = input("\n나 > ").strip()
+                text = input(ui("\n나 > ", "\nYou > ")).strip()
             except EOFError:
                 return
             if text == "/exit":
@@ -115,7 +125,12 @@ def interact(engine, tok, args):
             text = args.prompt
         if args.chat and text == "/continue":
             if pending is None:
-                print("이어서 생성할 답변이 없습니다.")
+                print(
+                    ui(
+                        "이어서 생성할 답변이 없습니다.",
+                        "No unfinished answer to continue.",
+                    )
+                )
                 continue
             request, prompt, prefix = pending
         else:
@@ -128,7 +143,12 @@ def interact(engine, tok, args):
         if len(ids) + args.limit > engine.ctx:
             if not args.chat:
                 raise ValueError("Prompt and generation exceed --ctx")
-            print("문맥 한도를 넘었습니다. /reset 으로 새 대화를 시작하세요.")
+            print(
+                ui(
+                    "문맥 한도를 넘었습니다. /reset 으로 새 대화를 시작하세요.",
+                    "Context full. Use /reset to start a new chat.",
+                )
+            )
             continue
         if args.chat:
             print("QALT > ", end="", flush=True)
@@ -151,16 +171,28 @@ def interact(engine, tok, args):
             if args.chat:
                 pending = request, prompt, tokens
                 print(
-                    "생성 한도에 도달했습니다. /continue 로 이어서 받을 수 있습니다.",
+                    ui(
+                        "생성 한도에 도달했습니다. /continue 로 이어서 받을 수 있습니다.",
+                        "Output limit reached. Type /continue to resume.",
+                    ),
                     file=sys.stderr,
                 )
             else:
                 print(
-                    "답변이 끝나기 전에 생성 한도에 도달했습니다. --limit 값을 늘려 주세요.",
+                    ui(
+                        "답변이 끝나기 전에 생성 한도에 도달했습니다. --limit 값을 늘려 주세요.",
+                        "Output limit reached. Increase --limit.",
+                    ),
                     file=sys.stderr,
                 )
         elif not visible:
-            print("표시할 답변을 생성하지 못했습니다.", file=sys.stderr)
+            print(
+                ui(
+                    "표시할 답변을 생성하지 못했습니다.",
+                    "The model returned no visible answer.",
+                ),
+                file=sys.stderr,
+            )
         elif args.chat:
             messages = request + [{"role": "assistant", "content": visible}]
         if args.stats:

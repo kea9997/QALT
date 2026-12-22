@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -12,10 +13,15 @@ from unittest.mock import Mock, patch
 from glimmer.__main__ import answer
 from glimmer.local_api import MODEL, Handler, LocalServer, normalize, response_parts
 from glimmer.nvfp4 import STOP
-from glimmer.nvfp4_chat import interact, prepare_chat
+from glimmer.nvfp4_chat import interact, prepare_chat, ui
 
 
 class ChatTests(unittest.TestCase):
+    def test_language_override(self):
+        for language in ("en", "ko"):
+            with patch.dict(os.environ, QALT_LANG=language):
+                self.assertEqual(ui("ko", "en"), language)
+
     def test_continue(self):
         engine = Mock(ctx=2000, previous=())
         tok = Mock()

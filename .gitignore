@@ -124,8 +124,10 @@ __pycache__/
 !/docs/.nojekyll
 !/.github/workflows/
 !/.github/workflows/nano.yml
+!/.github/workflows/glimmer.yml
 !/docs/results.js
 !/docs/nano-256k.json
+!/docs/glimmer-100.csv
 !/docs/assets/share.png
 
 # Glimmer text backend (source only)
