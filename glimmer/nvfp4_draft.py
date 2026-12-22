@@ -341,7 +341,7 @@ class Draft:
         else:
             build()
 
-    def forward(self, native_head, compact=False):
+    def forward(self, native_head, compact=False, *, fused_mlp=False):
         e = self.e
         launch, emb = e.g.launch, e.embedding
         launch("embed", 16, 256, emb.w, emb.ws, emb.mult, e.ids, e.r, P(), P())
@@ -369,6 +369,37 @@ class Draft:
                     )
                     e.attention(16, l, True)
                     l.o(e.a, e.y, 16)
+                elif fused_mlp and l.gu.residual and l.down.residual:
+                    q, s = e.g.repack
+                    packed, scales = e.gu, at(e.gu, FF * 16)
+                    launch("residual_pack", D // 128, 128, e.h, q, s, D, 0, 16)
+                    launch(
+                        "draft_swiglu_pack",
+                        FF // 64,
+                        128,
+                        l.gu.w,
+                        l.gu.ws,
+                        q,
+                        s,
+                        l.gu.mult,
+                        packed,
+                        scales,
+                        FF,
+                        D,
+                    )
+                    launch(
+                        "residual4_4",
+                        D // 32,
+                        256,
+                        l.down.w,
+                        l.down.ws,
+                        packed,
+                        scales,
+                        l.down.mult,
+                        e.y,
+                        D,
+                        FF,
+                    )
                 else:
                     l.gu(e.h, e.gu, 16)
                     if l.down.residual:
@@ -443,10 +474,25 @@ class Draft:
         self.initial[:] = (remaining, 4 * 256)
         self.e.g.upload(self.initial, self.control)
 
-    def verify_tree(self, pos, anchor, candidate=None, tail=None, *, compact=False):
+    def verify_tree(
+        self,
+        pos,
+        anchor,
+        candidate=None,
+        tail=None,
+        *,
+        compact=False,
+        width=16,
+        options,
+    ):
         """Select, compact and commit the greedy path before one host sync."""
         e = self.e
         g = e.g
+        if width not in (8, 12, 16):
+            raise ValueError("Invalid verification width")
+        share = options.shared_kv and pos >= 4096
+        native = options.native_lookup and self.head is not None
+        calibration = options.calibration
         if tail is not None:
             self.prompt_ids[0], self.prompt_ids[1] = pos, anchor
             self.prompt_ids[17:] = tail
@@ -461,21 +507,28 @@ class Draft:
         def execute():
             if tail is not None:
                 g.upload(self.prompt_ids, e.start)
-                self.forward(False)
+                self.forward(native, compact, fused_mlp=options.fused_mlp)
                 g.launch(
                     "prompt_tree", 1, 32, self.edges, e.ids, e.layout, self.lookup_index
                 )
             elif candidate is None:
                 g.upload(self.ids, e.start)
-                self.forward(True, compact)
+                self.forward(True, compact, fused_mlp=options.fused_mlp)
                 g.launch(
-                    "proposal_tree", 1, 16, self.edges, e.ids, e.layout, self.control
+                    "proposal_tree" if calibration == 100 else "calibrated_tree",
+                    1,
+                    16,
+                    self.edges,
+                    e.ids,
+                    e.layout,
+                    self.control,
+                    *((calibration,) if calibration != 100 else ()),
                 )
             else:
                 g.upload(e.inputs[:289], e.start)
-            e.forward(16, 16, e.layout)
+            e.forward(width, width, e.layout, share=share)
             g.launch(
-                "accept_tree",
+                "accept_tree" if width == 16 else "accept_narrow",
                 1,
                 16,
                 e.ids,
@@ -484,6 +537,7 @@ class Draft:
                 e.path,
                 self.packet,
                 self.control,
+                *((width,) if width != 16 else ()),
             )
             # Strictly increasing path indices permit in-place compaction.
             # The FC layer gathers the five taps separately in its input pack.
@@ -502,10 +556,23 @@ class Draft:
             self.commit(16, path=e.path)
             g.download(self.packet, self.host_packet)
 
-        g.replay(("verify_tree", candidate is None, tail is not None, compact), execute)
+        g.replay(
+            (
+                "verify_tree",
+                candidate is None,
+                tail is not None,
+                compact,
+                width,
+                share,
+                native,
+                options.fused_mlp,
+                calibration,
+            ),
+            execute,
+        )
         g.sync()
         count = int(self.host_packet[0])
-        if not 1 <= count <= 16:
+        if not 1 <= count <= width:
             raise RuntimeError("Invalid verified token count")
         return self.host_packet[1 : 1 + count].tolist()
 
@@ -518,14 +585,16 @@ class Draft:
 
         def execute():
             e.g.upload(self.ids, e.start)
-            self.forward(native_head)
+            self.forward(native_head, fused_mlp=e.decode_options.fused_mlp)
             if e.tree:
                 e.g.download(self.edges, self.scores)
             else:
                 e.g.download(e.next, e.predictions)
 
         if e.graphs:
-            e.g.replay(("draft", 16, e.tree, native_head), execute)
+            e.g.replay(
+                ("draft", 16, e.tree, native_head, e.decode_options.fused_mlp), execute
+            )
         else:
             execute()
         e.g.sync()

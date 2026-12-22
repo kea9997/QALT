@@ -11,12 +11,66 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from glimmer.__main__ import answer
-from glimmer.local_api import MODEL, Handler, LocalServer, normalize, response_parts
+from glimmer.local_api import (
+    MODEL,
+    Handler,
+    InvalidToolCall,
+    LocalServer,
+    MissingAnswer,
+    StreamText,
+    generation_error,
+    normalize,
+    response_parts,
+)
 from glimmer.nvfp4 import STOP
 from glimmer.nvfp4_chat import interact, prepare_chat, ui
 
 
 class ChatTests(unittest.TestCase):
+    def test_stream_utf8_and_private_tool_frames(self):
+        tok = Mock()
+        tok.decode.side_effect = lambda ids: bytes(ids).decode("utf8", "replace")
+        output = StreamText(tok)
+        encoded = (
+            " to=self<|message|>private to=user<|message|>hidden<|eom|>"
+            "<|start|>assistant to=tool<|message|>secret<|eom|>"
+            "<|start|>assistant to=user<|message|>한글 🏠"
+        ).encode()
+        for i in range(1, len(encoded) + 1):
+            visible = output.visible(encoded[:i])
+            if visible:
+                self.assertTrue("한글 🏠".startswith(visible))
+        self.assertEqual(visible, "한글 🏠")
+        self.assertLess(
+            sum(len(c.args[0]) for c in tok.decode.call_args_list), 2 * len(encoded)
+        )
+
+    def test_generation_errors_do_not_trigger_context_recovery(self):
+        for exc, code in (
+            (InvalidToolCall("SECRET"), "invalid_tool_call"),
+            (MissingAnswer("SECRET"), "missing_answer"),
+            (ValueError("SECRET"), "invalid_generation"),
+            (MemoryError("SECRET"), "allocation_failed"),
+            (RuntimeError("SECRET"), "engine_error"),
+        ):
+            error = generation_error(exc)["error"]
+            self.assertEqual(error["code"], code)
+            self.assertNotRegex(
+                error["message"], r"SECRET|token limit|context length|max_tokens"
+            )
+
+    def test_opt_in_summary_only(self):
+        original = "Target ~14000 tokens. Be CONCRETE"
+        msgs = [{"role": role, "content": original} for role in ("system", "user")]
+        req = {"messages": msgs, "qalt_task": "compression", "reasoning_effort": "low"}
+        changed, _, _, limit, effort = normalize(req)
+        self.assertEqual((limit, effort), (8192, "low"))
+        self.assertEqual(changed[0]["content"], "Target ~4096 tokens. Be CONCRETE")
+        self.assertEqual(changed[1]["content"], original)
+        self.assertEqual(msgs[0]["content"], original)
+        self.assertEqual(normalize({"messages": msgs})[0], msgs)
+        self.assertEqual(normalize({**req, "messages": msgs[1:]})[0], msgs[1:])
+
     def test_api_number_grammar_option(self):
         from glimmer.local_api import Runtime
 
@@ -189,6 +243,41 @@ class ChatTests(unittest.TestCase):
         for text in ("Briefly explain why.", "간단히 이유를 알려 줘."):
             self.assertEqual(concise_instruction(text), _REASON)
 
+    def test_short_structured_replies(self):
+        from glimmer.nvfp4_chat import (
+            _BRIEF,
+            _PARAGRAPHS,
+            _REASON,
+            _RECORD_CODE,
+            _RECORD_JSON,
+            _SENSORY,
+            _SHORT_SCENE,
+            _SNIPPET,
+            _STANZAS,
+            _WEB,
+            concise_instruction,
+        )
+
+        rows = "sample 3 | name green | weight 25\n" * 6
+        for request, style in (
+            ("Python으로 큐 클래스를 구현해 줘.", _SNIPPET),
+            ("Show a responsive HTML navigation bar.", _WEB),
+            ("간단히 CSS 선택자의 차이를 설명해 줘.", _BRIEF),
+            ("Briefly explain CSS selectors.", _REASON),
+            ("비 오는 날을 소재로 짧은 콩트를 써 줘.", _SHORT_SCENE),
+            ("Compose a five-stanza ode to a river.", _STANZAS),
+            ("달리기 여행기 두 문단을 써 줘.", _PARAGRAPHS),
+            ("Describe the texture of wet sand.", _SENSORY),
+            ("Describe the taste of coffee in six sentences.", _BRIEF),
+            ("Write two paragraphs with four sentences each.", _BRIEF),
+            ("Explain how to write stanzas.", _BRIEF),
+            (rows + "Return these rows as JSON.", _RECORD_JSON),
+            (rows + "Write a JavaScript function to sum weights.", _RECORD_CODE),
+            ("Explain JSON arrays.", _BRIEF),
+        ):
+            with self.subTest(request=request):
+                self.assertEqual(concise_instruction(request), style)
+
     def test_concise_prompt_and_fallback(self):
         from glimmer.nvfp4_chat import prepare_request
 
@@ -207,6 +296,53 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(ids, [1])
         self.assertFalse(short)
         self.assertEqual(tok.apply_chat_template.call_args.args[0], request)
+
+    def test_short_format_respects_constraints(self):
+        from glimmer.nvfp4_chat import _WEB, prepare_request
+
+        tok = Mock()
+        tok.apply_chat_template.return_value = [1]
+        msg = {"role": "user", "content": "Create an accessible HTML form."}
+        for effort, limit, tools, expected in (
+            ("low", 128, None, True),
+            ("low", 256, None, True),
+            ("low", 257, None, False),
+            ("xhigh", 192, None, False),
+            ("low", 192, [{"type": "function"}], False),
+        ):
+            _, short = prepare_request(
+                tok, [msg], effort, limit, tools=tools, concise=True
+            )
+            self.assertEqual(short, expected)
+            sent = tok.apply_chat_template.call_args.args[0]
+            self.assertEqual(sent[-1], msg)
+            self.assertEqual(sent[0]["content"] == _WEB, expected)
+        _, short = prepare_request(
+            tok, [msg], "low", 192, concise=True, compact_formats=False
+        )
+        self.assertTrue(short)
+        self.assertNotEqual(
+            tok.apply_chat_template.call_args.args[0][0]["content"], _WEB
+        )
+
+    def test_strict_inputs_are_unchanged_by_format_hints(self):
+        from glimmer.fresh100 import requests
+        from glimmer.nvfp4_chat import prepare_request
+
+        tok = Mock()
+        tok.apply_chat_template.side_effect = lambda messages, **kw: messages
+        checked = 0
+        for label, text, expected, cap in requests():
+            if expected is None:
+                continue
+            messages = [{"role": "user", "content": text}]
+            previous = prepare_request(
+                tok, messages, "low", cap, concise=True, compact_formats=False
+            )
+            updated = prepare_request(tok, messages, "low", cap, concise=True)
+            self.assertEqual(updated, previous, label)
+            checked += 1
+        self.assertEqual(checked, 19)
 
     def test_concise_preserves_user_formats_and_system(self):
         from glimmer.nvfp4_chat import prepare_request
@@ -518,7 +654,21 @@ class ChatTests(unittest.TestCase):
                     "messages": [{"role": "user", "content": "Hello"}],
                 }
                 self.assertEqual(request(req, "bad")[0], 401)
-                self.assertEqual(request({**req, "max_tokens": 2048})[0], 400)
+                status, data = request({**req, "max_tokens": 2048})
+                self.assertEqual(status, 400)
+                self.assertEqual(
+                    json.loads(data)["error"]["code"], "context_length_exceeded"
+                )
+                self.assertIn("2048 tokens", data)
+                for key, value, code in (
+                    ("max_tokens", 8193, "invalid_output_budget"),
+                    ("max_completion_tokens", 0, "invalid_output_budget"),
+                    ("reasoning_effort", "wrong", "invalid_request"),
+                ):
+                    status, data = request({**req, key: value})
+                    self.assertEqual(status, 400)
+                    self.assertEqual(json.loads(data)["error"]["code"], code)
+                    self.assertNotIn("context length", data)
                 rt.load.assert_not_called()
                 status, data = request(req)
                 self.assertEqual(status, 200)
@@ -534,11 +684,28 @@ class ChatTests(unittest.TestCase):
                 generate = rt.load.return_value.generate
                 self.assertFalse(generate.call_args.kwargs["tools"])
                 self.assertEqual(request({**req, "max_tokens": 192})[0], 200)
+                self.assertFalse(generate.call_args.kwargs["concise"])
+                self.assertEqual(
+                    request({**req, "max_tokens": 192, "reasoning_effort": "low"})[0],
+                    200,
+                )
                 self.assertTrue(generate.call_args.kwargs["concise"])
                 tool = {"type": "function", "function": {"name": "status"}}
                 self.assertEqual(request({**req, "tools": [tool]})[0], 200)
                 self.assertTrue(generate.call_args.kwargs["tools"])
                 self.assertFalse(generate.call_args.kwargs["concise"])
+                rt.tok.decode.return_value = " to=self<|message|>PRIVATE<|eot|>"
+                status, data = request(req)
+                self.assertEqual(status, 500)
+                self.assertEqual(json.loads(data)["error"]["code"], "missing_answer")
+                self.assertNotIn("PRIVATE", data)
+                rt.tok.decode.return_value = " to=status<|message|>INCOMPLETE<|eot|>"
+                status, data = request({**req, "tools": [tool], "stream": True})
+                self.assertEqual(status, 200)
+                self.assertIn("invalid_tool_call", data)
+                self.assertIn("[DONE]", data)
+                self.assertNotIn("INCOMPLETE", data)
+                rt.unload.assert_not_called()
             finally:
                 srv.shutdown()
                 worker.join()

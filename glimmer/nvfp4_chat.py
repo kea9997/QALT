@@ -12,6 +12,8 @@ from pathlib import Path
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
+from .host_prefix import MIN_TOKENS
+
 
 def ui(ko, en):
     lang = os.getenv("QALT_LANG") or locale.getlocale()[0] or ""
@@ -111,6 +113,52 @@ _PROGRAMMING = re.compile(
     r"|C\+\+|C#|코드|함수|메서드|파이썬|자바|스위프트|직렬화|반복자|구조체",
     re.IGNORECASE,
 )
+_CLASS_REQUEST = re.compile(r"(?a:\bclass\b)|클래스", re.IGNORECASE)
+_WEB_SNIPPET = re.compile(r"(?a:\b(?:css|html)\b)", re.IGNORECASE)
+_JSON_EXPORT = re.compile(r"(?a:\bjson\b)", re.IGNORECASE)
+_SKETCH = re.compile(
+    r"짧은\s*(?:콩트|희극|극본|대본|연극|상황극)|\bshort (?:skit|sketch)\b",
+    re.IGNORECASE,
+)
+_SNIPPET = (
+    "Give a compact idiomatic implementation as a single code block. Avoid type "
+    "annotations unless required. Use the fewest methods needed. Include examples "
+    "or tests only when requested."
+)
+_WEB = (
+    "Give one minimal working HTML/CSS fragment. Include only the necessary styles "
+    "and one representative item unless more are requested. Omit document boilerplate "
+    "and explanation. Preserve accessibility."
+)
+_RECORD_CODE = (
+    "Give only a short complete function taking the supplied lines as input. "
+    "Parse the actual format. Prefer a single pass, short variable names and "
+    "standard library operations. No setup, example data, comments or explanation."
+)
+_RECORD_JSON = (
+    "Output only the requested valid minified JSON. Preserve all requested records, "
+    "field names, values, numeric types and order. No whitespace outside strings, "
+    "no markdown or explanation."
+)
+_STANZAS = (
+    "Write only the poem, in the requested language. Use vivid, spare lines with "
+    "no title or explanation. Unless the user specifies otherwise, use two short "
+    "lines per stanza, up to five words per line. Respect all counts and forbidden words."
+)
+_PARAGRAPHS = (
+    "Write exactly the requested number of paragraphs in the user's language. "
+    "Separate them with blank lines. One short sentence each, no headings or commentary."
+)
+_SENSORY = (
+    "Write a single vivid sentence in the user's language, using only the requested "
+    "senses. Use concrete details, no labels, no list and no explanation. Respect "
+    "explicit lengths."
+)
+_SHORT_SCENE = (
+    "Give only a short comic scene, in the user's language and cultural context. "
+    "Keep the requested period and place. Use at most four lines of dialogue "
+    "ending with a surprising and funny misunderstanding."
+)
 _CODE = (
     "Produce the shortest correct solution using standard library idioms. Prefer a "
     "small function returning a composed iterator or expression. Avoid manual loops, "
@@ -138,25 +186,117 @@ _DATA = (
 )
 
 
-def concise_instruction(text):
-    # Inspect the request, not arbitrary rows in the body of a dataset.
+def _compact_format(request, records):
+    """Reserve space for the requested artifact without dropping requirements."""
+    if re.search(
+        r"\b(?:explain|tutorial|compare|discuss|why|troubleshoot)\b|설명|비교|이유|해설",
+        request,
+        re.IGNORECASE,
+    ):
+        return None
+    writing = re.search(
+        r"써|작성|만들|지어|\b(?:write|create|compose|give|draft)\b",
+        request,
+        re.IGNORECASE,
+    )
+    if writing and re.search(
+        r"\bstanzas?\b|(?:\d+|두|세|네|다섯)\s*연(?:짜리|으로|의)\s*시",
+        request,
+        re.IGNORECASE,
+    ):
+        return _STANZAS
+    if (
+        writing
+        and re.search(
+            r"(?:\d+|한|두|세|네|다섯|여섯)\s*문단|\b(?:\d+|one|two|three|four|five|six)[ -]paragraphs?\b",
+            request,
+            re.IGNORECASE,
+        )
+        and not re.search(r"문장|\bsentences?\b", request, re.IGNORECASE)
+    ):
+        return _PARAGRAPHS
+    if (
+        re.search(r"묘사|\bdescribe\b", request, re.IGNORECASE)
+        and re.search(
+            r"촉감|후각|청각|미각|시각적|냄새|소리만|\b(?:smells?|sounds?|touch|taste|texture)\b",
+            request,
+            re.IGNORECASE,
+        )
+        and not re.search(
+            r"문장|문단|\b(?:sentences?|paragraphs?)\b", request, re.IGNORECASE
+        )
+    ):
+        return _SENSORY
+    if writing and _SKETCH.search(request):
+        return _SHORT_SCENE
+    if _WEB_SNIPPET.search(request) and re.search(
+        r"\b(?:make|create|use|build|show|write|provide)\b|만들|작성|구현|보여",
+        request,
+        re.IGNORECASE,
+    ):
+        return _WEB
+    if records:
+        task = request
+        if (
+            _JSON_EXPORT.search(task)
+            and re.search(
+                r"\b(?:convert|return|export|format|output)\b|변환|출력|바꿔",
+                task,
+                re.IGNORECASE,
+            )
+            and not _IMPLEMENT.search(task)
+        ):
+            return _RECORD_JSON
+        if (
+            _IMPLEMENT.search(task)
+            and _PROGRAMMING.search(task)
+            and not _ABSTRACTION.search(task)
+        ):
+            return _RECORD_CODE
+    if (
+        _CLASS_REQUEST.search(request)
+        and _IMPLEMENT.search(request)
+        and _PROGRAMMING.search(request)
+        and not re.search(r"\bdata\s+class\b", request, re.IGNORECASE)
+    ):
+        return _SNIPPET
+    return None
+
+
+def concise_instruction(text, *, compact_formats=True):
+    # Inspect the instruction after tabular records, not arbitrary field values.
     request = text[-512:]
     if _EXPLAIN.search(request):
         return _REASON
+    records = text.count("\n") >= 4 and any(
+        text.count(sep) >= 4 for sep in ("|", "\t", ",")
+    )
+    if compact_formats:
+        hint = _compact_format(
+            request.rstrip().split("\n")[-1] if records else request, records
+        )
+        if hint:
+            return hint
     if (
         _IMPLEMENT.search(request)
         and _ABSTRACTION.search(request)
         and _PROGRAMMING.search(request)
     ):
         return _CODE
-    data = (
-        text.count("\n") >= 4 and any(text.count(sep) >= 4 for sep in ("|", "\t", ","))
-    ) or re.search(r"\bsql\w*\b", text, re.IGNORECASE)
+    data = records or re.search(r"\bsql\w*\b", text, re.IGNORECASE)
     return _BRIEF + (_DATA if data else "")
 
 
 def prepare_request(
-    tok, messages, effort, limit, *, concise=False, tools=None, ctx=None
+    tok,
+    messages,
+    effort,
+    limit,
+    *,
+    concise=False,
+    tools=None,
+    ctx=None,
+    compact_formats=True,
 ):
     """Render once for normal requests. Leave custom systems and tools untouched."""
     short = (
@@ -173,7 +313,7 @@ def prepare_request(
             _EXPLICIT.search(text[:512]) or _EXPLICIT.search(text[-512:])
         )
     if short:
-        style = concise_instruction(text)
+        style = concise_instruction(text, compact_formats=compact_formats)
         ids = tok.apply_chat_template(
             [{"role": "system", "content": style}, *messages],
             reasoning_effort=effort,
@@ -210,7 +350,10 @@ def prepare_chat(engine, ids):
     # For short follow-ups, keep the wider (>64 rows) projection path.
     # Retain the earlier KV and let prefix_length check equality and coverage.
     # Raw token continuations deliberately bypass this limit.
-    if len(ids) <= 512:
+    if len(ids) <= 512 and not (
+        getattr(engine, "host_prefix", None) is not None
+        and len(engine.previous) >= MIN_TOKENS
+    ):
         engine.previous = engine.previous[: max(0, len(ids) - 65)]
 
 

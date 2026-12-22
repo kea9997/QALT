@@ -20,7 +20,7 @@
 <link rel="icon" href="assets/qalt.svg?v=magenta1" type="image/svg+xml">
 <link rel="stylesheet" href="site.css?v=256k-8eb65f7">
 <script src="results.js?v=256k-8eb65f7" defer></script>
-<script src="site.js?v=170" defer></script>
+<script src="site.js?v=180" defer></script>
 </head>
 <body>
 <header><nav class="wrap" aria-label="Main">
@@ -37,7 +37,7 @@
 <main id="home">
 <section class="wrap hero">
 <div>
-<a class="version" href="?suite=concise#results"><span>v1.7.0</span> <b data-ko="RTX 5090 Laptop · 100개 실측 ↗">RTX 5090 Laptop · 100 prompts ↗</b></a>
+<a class="version" href="?suite=v180#results"><span>v1.8.0</span> <b data-ko="RTX 5090 Laptop · 100개 실측 ↗">RTX 5090 Laptop · 100 prompts ↗</b></a>
 <h1 lang="en"><span>Beyond VRAM.</span><br><em>Beyond Limits.</em></h1>
 <p data-ko="Windows RTX 5090 Laptop 한 장에서 Glimmer 30B를, Linux RTX 3090 두 장에서 Nano 95B를 실행하세요. QALT는 로컬 대화와 도구 호출을 지원하는 오픈소스 CUDA 추론 엔진입니다.">Run Glimmer 30B on one RTX 5090 Laptop or Nano 95B on two RTX 3090s. QALT is an open-source CUDA engine for local chat, streaming and tool calls.</p>
 <div class="actions"><a class="cta" href="#setup" data-ko="설치 시작하기 →">Get started →</a><a href="#results" data-ko="성능 비교 ↓">Compare speeds ↓</a></div>
@@ -82,6 +82,7 @@ QALT_NANO_CONTEXT=262144 bash nano/start.sh</code></pre>
 <h2 data-ko="입력 길이와 작업에 따른 속도">Compare inference speeds.</h2>
 <label class="suite"><span data-ko="측정 항목">Benchmark</span>
 <select id="suite">
+<option value="v180" data-ko="Glimmer · v1.8.0 간결 모드 비교">Glimmer · v1.8.0 answer formats</option>
 <option value="concise" data-ko="Glimmer · v1.7.0과 v1.6.0">Glimmer · v1.7.0 vs v1.6.0</option>
 <option value="glimmer" data-ko="Glimmer · v1.6.0과 Basalt">Glimmer · v1.6.0 vs Basalt</option>
 <option value="256k" data-ko="256K · 코드 입력 길이별">256K · Code by input length</option>
@@ -100,6 +101,8 @@ QALT_NANO_CONTEXT=262144 bash nano/start.sh</code></pre>
 <option value="16k" data-ko="16K 입력">16K subset</option>
 <option value="holdout" data-ko="기존 검증용 20개">Original 20-case subset</option>
 </select></label>
+<label class="suite" id="prefixLabel" hidden><span data-ko="누적 요청 수">Cumulative requests</span>
+<select id="prefix"><option value="10">10</option><option value="20">20</option><option value="30">30</option><option value="40">40</option><option value="50">50</option><option value="60">60</option><option value="70">70</option><option value="80">80</option><option value="90">90</option><option value="100" selected>100</option></select></label>
 <p id="protocol"></p>
 <div class="controls">
 <div class="switch" id="metric"><button data-m="1" aria-pressed="true" data-ko="생성">Decode</button><button data-m="0" aria-pressed="false" data-ko="프리필">Prefill</button></div>
@@ -110,7 +113,7 @@ QALT_NANO_CONTEXT=262144 bash nano/start.sh</code></pre>
 <p id="sample"></p>
 <p class="fine" id="fine"></p>
 <a id="method" class="more" href="https://github.com/kea9997/QALT/blob/main/docs/NANO_256K.md" data-ko="측정 조건과 원본 데이터 ↗">Method &amp; raw results ↗</a>
-<a id="csv" class="more" href="glimmer-100.csv" download hidden data-ko="100건 CSV 받기 ↓">Download CSV ↓</a>
+<a id="csv" class="more" href="glimmer-100.csv" download hidden data-ko="측정 CSV 받기 ↓">Download CSV ↓</a>
 <button type="button" class="permalink" id="share" data-ko="이 그래프 링크 복사">Copy chart link</button>
 <input id="permalink" aria-label="Chart URL" readonly hidden>
 </section>
@@ -136,7 +139,7 @@ QALT_NANO_CONTEXT=262144 bash nano/start.sh</code></pre>
 </main>
 <footer><div class="wrap"><a class="brand" href="#home"><img src="assets/qalt.svg?v=magenta1" width="30" height="30" alt=""><span>QALT</span></a>
 <a href="https://github.com/kea9997/QALT/blob/main/LICENSE">MIT</a>
-<a href="https://github.com/kea9997/QALT/releases">v1.7.0 · Releases ↗</a>
+<a href="https://github.com/kea9997/QALT/releases">v1.8.0 · Releases ↗</a>
 <a href="https://github.com/kea9997/QALT/issues">Issues ↗</a>
 </div></footer>
 </body>

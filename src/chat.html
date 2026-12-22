@@ -460,6 +460,121 @@ body[data-state=prefilling] #state { color:var(--cyan); background:#0a2834 }
   #tier { display:none }
   #arch { font-size:11px }
 }
+body.glimmer :is(#policy,#temp,#slotRow,#experts,#expertBar,#standbyChoice),
+body.glimmer .row:has(>#total),
+body.glimmer #spec .barlabel:has(>#expertHit),
+body.glimmer #spec .track:has(>#expertHitBar) { display:none }
+body.glimmer #modelChoice { appearance:none; border:none; background:none; opacity:1; cursor:default }
+body.glimmer #tier { color:var(--cyan) }
+body.glimmer #arch { white-space:nowrap }
+body.glimmer #automation { gap:12px }
+body.glimmer #automation label:has(#autoWake) { display:none }
+body.glimmer #endpoint { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+@media(max-width:800px) {
+  body.glimmer #arch { display:none }
+  body.glimmer #model { grid-column:1/3 }
+  body.glimmer #tier { display:inline-block; font-size:10px }
+  body.glimmer #modelChoice { font-size:11px; padding:0 }
+  body.glimmer #automation { width:auto; order:0; margin-left:auto }
+  body.glimmer #endpoint { display:none }
+  body.glimmer #automation select { padding-inline:2px }
+  body.glimmer #workspace>.sectionHead { justify-content:space-between }
+  body.glimmer #workspace:has(#unload:not([hidden])) #automation { margin-left:0 }
+}
+/* Glimmer performance view. The same live card can move into the dialog. */
+#speedOpen { color:var(--mint); gap:5px; border-color:#246452 }
+#speedOpen svg { width:17px; height:17px; stroke:currentColor; stroke-width:2; fill:none }
+#speedDialog { padding:0; border:0; border-radius:12px; color:var(--ink); background:var(--card);
+  width:min(980px,96vw); max-width:none; max-height:94dvh; box-shadow:0 20px 100px #000b }
+#speedDialog::backdrop { background:#06030bd9; backdrop-filter:blur(5px) }
+.glimmer #speedCard { padding:13px; margin-bottom:10px; border-color:#753158; overflow:hidden }
+#speedCard #mode { margin-left:auto; margin-right:9px; font-size:12px }
+#speedExpand,.trendTools button { font:600 12px "Segoe UI","Malgun Gothic",sans-serif; padding:3px 9px; min-height:28px; border-radius:5px }
+#speedExpand { color:var(--hot) }
+.glimmer #speedCard .kpis { grid-template-columns:1.2fr 1.1fr 1fr; margin:9px 0; gap:0 }
+.glimmer #speedCard .kpis>div+div { padding-left:10px }
+.glimmer #speedCard .kpis output { font-size:23px; line-height:1.2; letter-spacing:-.045em }
+.glimmer #speedCard .averages output { font-size:19px }
+#avgPP { color:var(--cyan) }
+#avgTG { color:var(--mint) }
+.speedSummary { padding-top:10px; border-top:1px solid #493053 }
+#speedCount,#speedTotals { color:#c9bad9; font-size:12px; font-variant-numeric:tabular-nums }
+#speedTotals { line-height:1.55 }
+.trendTools { margin-top:13px }
+.trendTools>div { display:flex; gap:4px }
+.trendTools button { background:transparent; color:var(--muted); border:1px solid transparent }
+#trendTG[aria-pressed=true] { background:#11372f; color:var(--mint) }
+#trendPP[aria-pressed=true] { background:#0b3144; color:var(--cyan) }
+#speedDelta { font-size:12px }
+#speedDelta b { font:600 14px var(--mono); margin-left:6px }
+#speedPlot { position:relative; margin:6px 0 4px; height:74px; color:var(--mint); background:repeating-linear-gradient(to bottom,#b381d523 0 1px,transparent 1px 25%); cursor:crosshair; touch-action:pan-y }
+#speedPlot svg { width:100%; height:100%; display:block }
+#speedPlot path { vector-effect:non-scaling-stroke }
+#speedPlot[data-kind=pp] { color:var(--cyan) }
+#speedTip { position:absolute; top:0; transform:translateX(-50%); pointer-events:none; background:#100c1cf7; padding:5px 8px; border-radius:5px; font:12px var(--mono); border:1px solid currentColor; white-space:nowrap }
+#speedTip:empty { display:none }
+.trendLabels { color:var(--muted); font-size:11px }
+.trendLabels span+span { color:#ffcc67 }
+.speedList { margin:14px 0 5px }
+.glimmer #speedCard #recent { margin:0; max-height:349px; overflow:auto; scrollbar-gutter:stable; font-size:13px }
+#speedCard table { width:100%; border-collapse:separate; border-spacing:0; font:inherit; white-space:nowrap; line-height:1.3; font-variant-numeric:tabular-nums }
+#speedCard :is(th,td) { min-width:0; text-align:right; border:0 }
+#speedCard .sourceCell { text-align:center }
+#speedCard th { position:sticky; top:0; background:#2b1937; color:#deceed; font:600 12px "Segoe UI","Malgun Gothic",sans-serif; height:29px; padding:0 3px }
+#speedCard td { padding:0 3px; height:32px; border-bottom:1px solid #362440; color:#e1d6eb }
+#speedCard :is(td,th):first-child { text-align:left }
+#speedCard td:first-child { color:#c4afcf; font-size:12px }
+#speedCard td:nth-last-child(3) { color:var(--cyan) }
+#speedCard td:nth-last-child(2) { color:var(--mint); font-weight:700; background:linear-gradient(90deg,#22f59e20 var(--rate),transparent var(--rate)) }
+#speedCard tr:first-child td { background-color:#382141 }
+#speedCard tbody tr:hover td { background-color:#42244c }
+#speedCard .source { font-size:11px; padding:2px 3px }
+#speedNote { color:var(--muted); font-size:12px; margin-top:10px; line-height:1.55 }
+aside .wideSpeed,aside #speedNote { display:none }
+.glimmer #speedDialog #speedCard { margin:0; padding:18px 24px; border-radius:12px; overflow:visible }
+#speedDialog #speedCard>.row:first-child { position:sticky; top:0; background:var(--card); z-index:2 }
+#speedDialog #speedCard h3 { font-size:17px }
+#speedDialog #speedCard .kpis output { font-size:30px }
+#speedDialog #speedCard .averages output { font-size:23px }
+#speedDialog #speedCard .kpis>div+div { padding-left:20px }
+#speedDialog #speedPlot { height:clamp(85px,14dvh,160px) }
+#speedDialog #speedCard #recent { max-height:clamp(200px,100dvh - 590px,520px); font-size:15px }
+#speedDialog #speedCard :is(th,td) { padding-inline:7px }
+#speedDialog :is(#speedCount,#speedTotals,#speedDelta,.label,th,td:first-child,.trendLabels) { font-size:14px }
+#speedDialog #speedCard td { height:37px }
+#speedDialog #speedCard .source { font-size:12px }
+#speedDialog #speedExpand { min-width:64px; min-height:34px }
+@media(max-width:800px) {
+  #speedOpen { padding:0 6px }
+  #speedOpen span { display:none }
+  body.glimmer .tools { gap:5px }
+  body.glimmer .tools select { flex:1; min-width:0 }
+  .wideSpeed { display:none }
+  .glimmer #speedDialog #speedCard { padding:12px 10px; border-radius:0 }
+  #speedDialog { width:100vw; max-height:100dvh; border-radius:0 }
+  #speedDialog #speedCard #recent { max-height:calc(100dvh - 485px); min-height:180px }
+  #speedDialog #speedCard :is(th,td) { padding-inline:2px }
+  #speedDialog #speedPlot { height:80px }
+  #speedDialog #speedCard .kpis output { font-size:23px }
+  #speedDialog #speedCard .averages output { font-size:20px }
+  #speedDialog #speedCard .kpis>div+div { padding-left:9px }
+  #speedDialog :is(#speedCount,#speedTotals,#speedDelta,.label,th,td:first-child,.trendLabels) { font-size:12px }
+  #speedDialog #speedCard #recent { font-size:13px }
+}
+@media(max-width:440px) {
+  .glimmer #speedCard { padding:10px 7px }
+  .glimmer #speedCard :is(th,td) { padding-inline:2px }
+  .glimmer #speedCard .kpis .label { font-size:11px }
+  .glimmer #speedCard #recent, #speedDialog #speedCard #recent { font-size:12px; scrollbar-gutter:auto }
+  .glimmer #speedCard #mode { font-size:11px }
+}
+@media(max-width:370px) {
+  #speedCard .sourceCell { display:none }
+  .glimmer #speedCard :is(th,td), #speedDialog #speedCard :is(th,td) { padding-inline:1px }
+  #speedCard th,#speedDialog #speedCard th { font-size:11px }
+  .glimmer #speedCard .kpis output,#speedDialog #speedCard .kpis output { font-size:18px }
+  .glimmer #speedCard .kpis .label { font-size:10px }
+}
 </style>
 </head>
 <body>
@@ -497,6 +612,7 @@ body[data-state=prefilling] #state { color:var(--cyan); background:#0a2834 }
     <select id="effort" aria-label="추론 깊이" data-en-aria-label="Reasoning depth"><option value="none" data-en="Reasoning off">추론: 끄기</option><option value="low" selected data-en="Reasoning low">추론: 낮음</option><option value="high" data-en="Reasoning high">추론: 높음</option></select>
     <select id="temp" aria-label="샘플링 온도" data-en-aria-label="Temperature"><option value="0" data-en="Temp 0.0">온도 0.0</option><option value=".3" data-en="Temp 0.3">온도 0.3</option><option value=".6" selected data-en="Temp 0.6">온도 0.6</option><option value="1" data-en="Temp 1.0">온도 1.0</option></select>
     <select id="maxTok" aria-label="최대 출력 토큰" data-en-aria-label="Max output tokens"><option value="2048" data-en="Max 2K">최대 2K</option><option value="4096" data-en="Max 4K">최대 4K</option><option value="8192" selected data-en="Max 8K">최대 8K</option><option value="16384" data-en="Max 16K">최대 16K</option><option value="32768" data-en="Max 32K">최대 32K</option></select>
+    <button id="speedOpen" hidden aria-haspopup="dialog" aria-label="처리 성능 크게 보기" data-en-aria-label="Open performance view"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M6 15l5-6 4 3 6-8"/></svg><span data-en="Speed">속도</span></button>
     <button id="sysBtn" aria-label="시스템 프롬프트" data-en-aria-label="System prompt" title="시스템 프롬프트" data-en-title="System prompt" aria-controls="system" aria-expanded="false"><svg><use href="#doc"/></svg><span><span data-en="System prompt">시스템 프롬프트</span></span></button>
     <button id="clear" disabled title="웹 대화만 새로 시작" data-en-title="Start a new web chat only"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span data-en="New chat">새 대화</span></button>
     <button id="toggle" title="대시보드 패널" data-en-title="Dashboard panel" aria-label="대시보드 패널" data-en-aria-label="Dashboard panel" aria-controls="panel" aria-expanded="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M10 4v16"/></svg></button>
@@ -579,16 +695,41 @@ body[data-state=prefilling] #state { color:var(--cyan); background:#0a2834 }
       </div>
       <div id="resetStatus" role="status" class="sub"></div>
     </section>
-    <section class="card">
-      <div class="row"><h3><svg viewBox="0 0 24 24"><path d="M3 18a10 10 0 1 1 18 0H3zm9-4 5-5M6 12h1m5-5v1m5 4h1"/></svg><span data-en="Throughput">처리 성능</span></h3><small id="mode">요청 대기</small></div>
+    <section class="card" id="speedCard">
+      <div class="row"><h3><svg viewBox="0 0 24 24"><path d="M3 18a10 10 0 1 1 18 0H3zm9-4 5-5M6 12h1m5-5v1m5 4h1"/></svg><span id="speedTitle" data-en="Throughput">처리 성능</span></h3><small id="mode">요청 대기</small><button id="speedExpand" hidden data-en="Expand">크게 보기</button></div>
       <div class="kpis">
         <div><span class="label"><span data-en="Prefill · tok/s">프리필 · 토큰/초</span></span><output id="prefill">—</output></div>
         <div><span class="label"><span data-en="Decode · tok/s">디코드 · 토큰/초</span></span><output class="mint" id="decode">—</output></div>
         <div><span class="label"><span data-en="TTFT · s">첫 토큰 · 초</span></span><output id="ttft">—</output></div>
       </div>
       <div id="live" hidden></div>
-      <div class="row split"><h3><span data-en="Recent requests">최근 요청</span></h3><small><span data-en="Input → output · decode">입력 → 출력 · 디코드</span></small></div>
+      <div id="speedStats" hidden>
+        <div class="row speedSummary"><h3 data-en="Load average">로드 후 누적 평균</h3><small id="speedCount"></small></div>
+        <div class="kpis averages">
+          <div><span class="label" data-en="Prefill · tok/s">프리필 · 토큰/초</span><output id="avgPP"></output></div>
+          <div><span class="label" data-en="Decode · tok/s">디코드 · 토큰/초</span><output id="avgTG"></output></div>
+          <div><span class="label" data-en="TTFT · s">첫 토큰 · 초</span><output id="avgTT"></output></div>
+        </div>
+        <div id="speedTotals"></div>
+        <div class="row trendTools">
+          <div><button id="trendTG" aria-pressed="true" data-en="Decode">디코드</button><button id="trendPP" aria-pressed="false" data-en="Prefill">프리필</button></div>
+          <small id="speedDelta"></small>
+        </div>
+        <div id="speedPlot">
+          <svg preserveAspectRatio="none" viewBox="0 0 600 94" aria-hidden="true">
+            <defs><linearGradient id="speedGradient" x1="0" x2="0" y1="0" y2="1"><stop stop-color="currentColor" stop-opacity=".28"/><stop offset="1" stop-color="currentColor" stop-opacity=".01"/></linearGradient></defs>
+            <path id="speedFill" fill="url(#speedGradient)" stroke="none"/>
+            <path id="speedMean" stroke-dasharray="4 4" stroke="var(--gold)"/>
+            <path id="speedLine" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/>
+          </svg>
+          <div id="speedTip"></div>
+        </div>
+        <div class="row trendLabels"><span id="speedRange"></span><span data-en="Dashed · session avg">점선 · 누적 평균</span></div>
+        <div class="row speedList"><h3 id="recentCount"></h3><small data-en="Latest first · tok/s">최신순 · 토큰/초</small></div>
+      </div>
+      <div class="row split" id="legacyHead"><h3><span data-en="Recent requests">최근 요청</span></h3><small><span data-en="Input → output · decode">입력 → 출력 · 디코드</span></small></div>
       <div id="recent"></div>
+      <div id="speedNote" hidden data-en="Rates use total tokens divided by active time. Prefill excludes cached inputs. Decode excludes the first token. TTFT excludes model loading.">누적 속도는 처리한 토큰 수를 실제 처리 시간으로 나눕니다. 프리필은 캐시 적중분, 디코드는 첫 토큰을 제외합니다. 첫 토큰 시간에는 모델 로드 시간이 포함되지 않습니다.</div>
     </section>
   </aside>
   <section id="workspace" aria-label="채팅 콘솔" data-en-aria-label="Chat console">
@@ -658,6 +799,7 @@ body[data-state=prefilling] #state { color:var(--cyan); background:#0a2834 }
     </footer>
   </section>
 </main>
+<dialog id="speedDialog" aria-labelledby="speedTitle"></dialog>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
@@ -680,6 +822,8 @@ let controller = null, ready = false, resetting = false, messages = [], model, l
 let lang = 'ko', latest, phase = 'connecting', draftPolicy = false;
 try { if (localStorage.getItem('qalt.lang')==='en') lang='en' } catch {}
 const tr = (ko,en) => lang==='ko' ? ko : en;
+const glimmer = () => latest?.engine.arch==='glimmer';
+const chatReady = () => ready || (glimmer() && phase==='standby' && latest.engine.auto_load);
 function bilingual(el,ko,en) {
   el.dataset.ko=ko;
   el.dataset.en=en;
@@ -759,9 +903,11 @@ async function control(path,body) {
     if (!r.ok) throw Error(String(r.status));
     if (path==='model/load') {
       draftPolicy=false;
-      confirmAction('모델 로드를 시작했습니다.','Model load started.');
+      if (glimmer()) confirmAction('Glimmer 모델을 로드했습니다.','Glimmer loaded.');
+      else confirmAction('모델 로드를 시작했습니다.','Model load started.');
     } else if (path==='model/unload') {
-      confirmAction('모델을 해제했습니다. 디스크 스냅샷은 유지됩니다.','Model unloaded. Disk snapshots retained.');
+      if (glimmer()) confirmAction('모델을 해제했습니다.','Model unloaded.');
+      else confirmAction('모델을 해제했습니다. 디스크 스냅샷은 유지됩니다.','Model unloaded. Disk snapshots retained.');
     } else if (data.tokens) confirmAction(n(data.tokens)+'토큰을 저장했습니다.',n(data.tokens)+' tokens saved to disk.');
     else confirmAction('설정을 적용했습니다.','Settings applied.');
   } catch (err) {
@@ -789,6 +935,7 @@ $('preset').onchange = $('prefillMode').onchange = event => {
   controls();
 };
 const modelName = id => ({
+  'muse-glimmer-1.5-30b-nvfp4':'Muse Glimmer 1.5 · 30B',
   'deepseek-v4.1-flash-iq2-xs':'DeepSeek V4.1 Flash · IQ2_XS',
   'qwen3.8-flash-next-iq3-xxs':'Qwen3.8 Flash Next · IQ3_XXS'
 })[id] || id;
@@ -844,7 +991,12 @@ function controls() {
   $('unload').disabled = pending || (!ready && phase!=='error');
   $('saveKV').disabled = busy || !canSave;
   $('send').hidden = !!controller;
-  $('send').disabled = busy || !input.value.trim();
+  $('send').disabled = pending || !chatReady() || !input.value.trim();
+  if (glimmer()) {
+    $('autoWake').disabled = $('modelChoice').disabled = true;
+    $('autoSleep').disabled = pending || !chatReady();
+    $('clear').disabled = pending || !chatReady();
+  }
   $('stop').hidden = !controller;
 }
 function notice(ko,en=ko) {
@@ -879,8 +1031,8 @@ function renderSpec(turn) {
     width($(id+'Bar'),value);
   }
   put('draftCount',drafts ?? '—');
-  put('mtpCalls',mtp ?? '—');
-  put('lookupCount',lookup ?? '—');
+  put('mtpCalls',(glimmer() ? turn?.fused_steps : mtp) ?? '—');
+  put('lookupCount',(glimmer() ? turn?.lookup_steps : lookup) ?? '—');
 }
 function graph(samples, field, id, scale=100) {
   const points = samples.map((s,i) => s[field] == null ? null :
@@ -928,7 +1080,12 @@ function state(name) {
     offline:[tr('서버 연결이 끊겼습니다','Server disconnected'),tr('서버가 다시 실행되면 자동으로 연결합니다.','Reconnecting automatically when the server returns.')],
     connecting:[tr('엔진에 연결하고 있습니다','Connecting to the engine'),tr('모델 상태를 확인하고 있습니다.','Checking model status.')]
   }[name];
-  $('welcome').hidden = !status && !!chat.querySelector('.msg');
+  if (glimmer()) {
+    if (name==='standby') status[1]=tr('메시지를 보내면 Glimmer가 자동으로 로드됩니다.','Send a message to load Glimmer automatically.');
+    if (name==='loading') status[1]=tr('Glimmer 가중치를 GPU에 적재하고 있습니다.','Loading Glimmer weights onto the GPU.');
+    if (name==='unloading') status[1]=tr('GPU 메모리를 반환하고 있습니다.','Releasing GPU memory.');
+  }
+  $('welcome').hidden = (!status || (glimmer() && !!controller)) && !!chat.querySelector('.msg');
   $('tests').hidden = !!status;
   put('intro',status?.[0] ?? tr('어떤 작업을 시작할까요?','What would you like to try?'));
   put('description',status?.[1] ?? tr('질문을 입력하거나 테스트 프롬프트를 선택하세요.','Type a question or choose a sample prompt.'));
@@ -984,7 +1141,137 @@ function renderDisks(nvme, series) {
   }
 }
 let previousModelTurn;
+let trendKind='tg', speedCache='', points=[];
+const stamp=ts=>new Date(ts*1000).toTimeString().slice(0,8);
+const day=ts=>new Date(ts*1000).toLocaleDateString(lang==='ko'?'ko-KR':'en-US',{month:'short',day:'numeric'});
+const metricRate=(t,key)=>key==='tg' ? (t.completion_tokens>1?t.decode_tok_s:null) : (t.new_tokens>0?t.prefill_tok_s:null);
+function plotRates(turns,totals) {
+  const plot=$('speedPlot'),tg=trendKind==='tg';
+  plot.dataset.kind=trendKind;
+  $('trendTG').setAttribute('aria-pressed',tg);
+  $('trendPP').setAttribute('aria-pressed',!tg);
+  const avg=tg?totals.decode_tok_s:totals.prefill_tok_s;
+  points=turns.map(t=>({ts:t.ts,v:metricRate(t,trendKind)})).filter(p=>Number.isFinite(p.v));
+  const peak=Math.max(1,avg || 0,...points.map(p=>p.v));
+  const y=v=>(90-84*v/peak).toFixed(2);
+  const line=points.map(({v},i)=>(i?'L':'M')+(points.length===1?0:600*i/(points.length-1)).toFixed(1)+' '+y(v)).join(' ')+(points.length===1?' H600':'');
+  $('speedLine').setAttribute('d',line);
+  $('speedFill').setAttribute('d',line?line+' V94 H0 Z':'');
+  $('speedMean').setAttribute('d',avg!=null?'M0 '+y(avg)+' H600':'');
+  put('speedTip','');
+  const last=metricRate(turns.at(-1)||{},trendKind);
+  const pct=avg>0 && Number.isFinite(last) ? (last/avg-1)*100:null;
+  const diff=make('b',pct==null?'—':(pct>0?'+':'')+fixed(pct)+'%');
+  diff.style.color=pct==null?'var(--muted)':pct<0?'var(--hot)':'var(--mint)';
+  $('speedDelta').replaceChildren(tr('누적 평균 대비','Last vs avg'),diff);
+  put('speedRange',points.length?tr('최고 ','Peak ')+fixed(Math.max(...points.map(p=>p.v)))+tr(' 토큰/초',' tok/s'):tr('측정 대기','Awaiting data'));
+}
+function showSpeed(turns,totals) {
+  const marker=lang+'-'+trendKind+'-'+turns.at(-1)?.ts+'-'+totals.count;
+  if(marker===speedCache) return;
+  speedCache=marker;
+  put('avgPP',fixed(totals.prefill_tok_s));
+  put('avgTG',fixed(totals.decode_tok_s));
+  put('avgTT',fixed(totals.avg_ttft_s,2));
+  put('speedCount',(totals.since? stamp(totals.since)+tr('부터 · ',' onward · '):'')+n(totals.count)+tr('건',' requests'));
+  put('speedTotals',tr('신규 입력 ','New input ')+n(totals.prefill_tokens)+tr(' · 출력 ',' · Output ')+n(totals.output)+tr(' 토큰',' tokens'));
+  put('recentCount',tr('최근 ','Last ')+n(turns.length)+tr('건',' requests'));
+  plotRates(turns,totals);
+  const list=$('recent'), oldTop=list.scrollTop;
+  if(!turns.length) {
+    list.replaceChildren(make('small',tr('모델 언로드 시 측정 기록이 초기화됩니다.','Measurements reset when the model unloads.')));
+    return;
+  }
+  const table=make('table'),head=table.createTHead().insertRow(),body=table.createTBody();
+  const headers=[['시각','Time'],['출처','Via'],['추론','Effort'],['전체 입력','Input'],['캐시','Cache'],['신규','New'],['출력','Out'],['프리필','Prefill'],['디코드','Decode'],['첫 토큰(초)','TTFT (s)']];
+  const types=['','sourceCell','wideSpeed','wideSpeed','wideSpeed','','','','',''];
+  headers.forEach(([ko,en],i)=>head.append(make('th',tr(ko,en),types[i])));
+  const peak=Math.max(1,...turns.map(t=>t.decode_tok_s||0));
+  for (const t of [...turns].reverse()) {
+    const row=body.insertRow();
+    const tag=make('span',t.source==='web'?tr('웹','Web'):'API','source '+(t.source==='web'?'web':'openai'));
+    const values=[stamp(t.ts),tag,t.reasoning_effort||'—',n(t.prompt_tokens),n(t.cached_tokens),n(t.new_tokens),n(t.completion_tokens),
+                  fixed(metricRate(t,'pp')),fixed(metricRate(t,'tg')),fixed(t.ttft_s,2)];
+    values.forEach((v,i)=>{
+      const cell=row.insertCell();
+      cell.className=types[i];
+      if(i===0) cell.append(make('span',day(t.ts)+' ','wideSpeed'));
+      cell.append(v);
+    });
+    row.style.setProperty('--rate',(100*(t.decode_tok_s||0)/peak).toFixed(1)+'%');
+    row.title=day(t.ts)+' '+stamp(t.ts)+tr(' · 입력 ',' · Input ')+n(t.prompt_tokens)+tr(' · 캐시 ',' · Cached ')+n(t.cached_tokens);
+    if(t.verify_widths && t.fused_steps) {
+      row.title+=tr(' · 검증 폭별 횟수 ',' · Verification passes by width ')+
+        [16,12,8].map(w=>w+' × '+n(t.verify_widths[w]||0)).join(', ');
+    }
+    if(t.host_action) {
+      const restored=t.host_action==='restore'||t.host_action==='edit';
+      const label=t.host_action==='edit'?tr('편집 복원','Edit restore'):restored?tr('RAM 복원','RAM restore'):tr('RAM 보관','RAM save');
+      row.title+=' · '+label+' '+fixed(t.host_bytes/1048576,1)+' MiB · '+fixed(t.host_ms,1)+' ms';
+      row.cells[4].append(make('small',' '+(t.host_action==='edit'?tr('편집','Edit'):restored?'RAM ↑':'RAM ↓')));
+    }
+  }
+  list.replaceChildren(table);
+  list.scrollTop=oldTop;
+}
+function speedControls() {
+  const card=$('speedCard'),dialog=$('speedDialog'),expand=$('speedExpand');
+  const dock=()=>$('panel').querySelector('.sectionHead').after(card);
+  dock();
+  for(const id of ['speedOpen','speedExpand','speedStats','speedNote']) $(id).hidden=false;
+  $('legacyHead').hidden=true;
+  dialog.onclose=()=>{
+    dock();
+    bilingual(expand,'크게 보기','Expand');
+  };
+  $('speedOpen').onclick=expand.onclick=()=>{
+    if(dialog.open) return dialog.close();
+    dialog.append(card);
+    bilingual(expand,'닫기','Close');
+    dialog.showModal();
+    dialog.scrollTop=$('recent').scrollTop=0;
+  };
+  for(const [id,kind] of [['trendTG','tg'],['trendPP','pp']]) $(id).onclick=()=>{
+    trendKind=kind;
+    if(latest?.cumulative) showSpeed(latest.recent_turns,latest.cumulative);
+  };
+  const plot=$('speedPlot'), tip=$('speedTip');
+  plot.onpointerdown=plot.onpointermove=e=>{
+    if(!points.length) return;
+    const box=plot.getBoundingClientRect(),pos=Math.min(1,Math.max(0,(e.clientX-box.left)/box.width));
+    const p=points[Math.round(pos*(points.length-1))];
+    tip.textContent=stamp(p.ts)+' · '+fixed(p.v)+tr(' 토큰/초',' tok/s');
+    const half=tip.offsetWidth/2;
+    tip.style.left=Math.max(half,Math.min(box.width-half,pos*box.width))+'px';
+  };
+  plot.onpointerleave=()=>tip.textContent='';
+}
+function setupGlimmer() {
+  document.body.classList.add('glimmer');
+  if (latest.cumulative) speedControls();
+  bilingual(document.querySelector('title'),'QALT · Glimmer 256K 콘솔','QALT · Glimmer 256K Console');
+  const effortLabels={low:['Low · 빠른 응답','Low · fast'],medium:['Medium · 일반','Medium · general'],high:['High · 코딩·도구','High · coding'],xhigh:['XHigh · 권장 기본','XHigh · default']};
+  $('effort').replaceChildren(...(latest.engine.reasoning_efforts||Object.keys(effortLabels)).map(key=>{
+    const opt=new Option('',key);
+    bilingual(opt,...effortLabels[key]);
+    return opt;
+  }));
+  $('effort').value=latest.engine.default_effort||'xhigh';
+  $('effort').title=tr('Meta 기본값은 xhigh입니다. 복잡한 문제·코딩·에이전트 작업에는 high 또는 xhigh를 권장합니다.','Meta defaults to xhigh and recommends high or xhigh for complex problems, coding and agents.');
+  for (const opt of [...$('maxTok').options]) if (+opt.value>8192) opt.remove();
+  $('temp').value='0';
+  for (const [id,ko,en] of [['mtpCalls','통합 단계','Fused steps'],['lookupCount','검색 단계','Lookup steps']]) {
+    const el=$(id).parentElement, label=make('span');
+    el.removeAttribute('data-en-title');
+    el.removeAttribute('title');
+    bilingual(label,ko,en);
+    el.replaceChildren(label,$(id));
+  }
+  $('draftRate').removeAttribute('data-en-title');
+  $('draftRate').removeAttribute('title');
+}
 function render({engine:e,active:a,gpu:g,host:h,nvme,series,recent_turns:turns,kv_slots:slots=[],snapshot_count:count=0}) {
+  if (glimmer() && !document.body.classList.contains('glimmer')) setupGlimmer();
   renderDisks(nvme,series);
   // The server retains turn history across unloads and model changes.
   const last = turns.at(-1);
@@ -1032,10 +1319,10 @@ function render({engine:e,active:a,gpu:g,host:h,nvme,series,recent_turns:turns,k
     make('i',null,s.tokens?(s.active?'gpuSlot':'ramSlot'):'')));
   put('diskCount',tr('저장 ','Snapshots ')+count+'/8');
   state(e.state);
-  put('arch',e.model_arches?.[selection] || e.arch || 'deepseek41');
-  put('tier',policyText()+(e.tc_prefill && !fullPrefill()?' · TC':''));
+  put('arch',glimmer() ? 'NVFP4' : e.model_arches?.[selection] || e.arch || 'deepseek41');
+  put('tier',glimmer() ? '256K · '+(location.protocol==='https:'?'TAILNET':'LOCAL') : policyText()+(e.tc_prefill && !fullPrefill()?' · TC':''));
   put('uptime',tr('가동 ','UP ')+duration(e.uptime_s));
-  $('uptime').title = tr('RAM 예열 ','RAM prewarm ')+fixed(e.prewarm_s,2)+seconds();
+  $('uptime').title = glimmer() ? 'QALT · Glimmer' : tr('RAM 예열 ','RAM prewarm ')+fixed(e.prewarm_s,2)+seconds();
   put('gpuName',g.name || 'GPU');
   function metric(id,value,unit) {
     const out = $(id);
@@ -1057,26 +1344,38 @@ function render({engine:e,active:a,gpu:g,host:h,nvme,series,recent_turns:turns,k
     $('experts').children[i].querySelector('b').textContent = n(count);
   });
   put('kv',n(e.cached_tokens)+' / '+n(e.ctx)+tok());
-  $('kv').title = fixed(e.ctx_used_pct,2)+'% · '+fixed(e.timeline_mib)+' MiB';
+  $('kv').title = fixed(e.ctx_used_pct,2)+'%'+(glimmer()?'':' · '+fixed(e.timeline_mib)+' MiB');
   width($('kvBar'),e.ctx_used_pct);
   put('hit',tr('이전 적중률 ','Last hit rate ')+(last?.prompt_tokens>0 && Number.isFinite(last.cached_tokens)
     ? fixed(100*last.cached_tokens/last.prompt_tokens)+'%' : '—'));
+  if(glimmer() && last?.host_action) {
+    const action=last.host_action==='edit'?tr('편집 복원','Edit restore'):last.host_action==='restore'?tr('RAM 복원','RAM restore'):tr('RAM 보관','RAM save');
+    put('hit',$('hit').textContent+' · '+action+' '+fixed(last.host_ms,1)+' ms');
+  }
   put('mode',a ? sourceLabel(a.source)+' · '+phaseText(a.phase) : last?tr('최근 완료','Last request'):tr('요청 대기','Waiting'));
+  if (glimmer() && (a||last)?.reasoning_effort)
+    put('mode',(a?phaseText(a.phase):tr('최근 완료','Last request'))+' · '+(a||last).reasoning_effort);
   put('prefill',fixed(a ? (a.ttft_s ? a.new_tokens/a.ttft_s : null) : last?.prefill_tok_s));
-  put('decode',fixed(a ? (a.generated_tokens>1?a.live_decode_tok_s:null) : last?.decode_tok_s));
+  put('decode',fixed(a ? (a.generated_tokens>1?a.live_decode_tok_s:null) : glimmer() && last ? metricRate(last,'tg') : last?.decode_tok_s));
   put('ttft',fixed((a||last)?.ttft_s,2));
   $('live').hidden = !a;
   if (a) put('live',fixed(a.elapsed_s)+seconds()+tr(' · 캐시 ',' · Cached ')+n(a.cached_tokens)+tr(' · 신규 ',' · New ')+n(a.new_tokens)+tr(' · 생성 ',' · Generated ')+n(a.generated_tokens));
-  feed(turns);
+  if (glimmer() && latest.cumulative) {
+    if ($('speedOpen').hidden) speedControls();
+    showSpeed(turns,latest.cumulative);
+  } else feed(turns);
 }
 let pollId = 0, timer;
 async function refresh() {
   const id = ++pollId;
   clearTimeout(timer);
   try {
-    const response = await fetch('/api/status',{cache:'no-store',signal:AbortSignal.timeout(3500)});
+    const prior=latest;
+    const suffix=prior?.revision?'?since='+encodeURIComponent(prior.revision):'';
+    const response = await fetch('/api/status'+suffix,{cache:'no-store',signal:AbortSignal.timeout(3500)});
     if (!response.ok) throw Error('status');
     const data = await response.json();
+    if (!data.recent_turns && prior?.revision===data.revision) data.recent_turns=prior.recent_turns;
     if (pollId===id) render(latest=data);
   } catch {
     if (pollId===id) disconnected();
@@ -1237,7 +1536,7 @@ $('send').onclick=send;
 $('stop').onclick=()=>controller?.abort();
 async function send() {
   const text=input.value.trim();
-  if (!text || controller || !ready || resetting || applying) return;
+  if (!text || controller || !chatReady() || resetting || applying) return;
   controller=new AbortController();
   notice('');
   bilingual($('resetStatus'),'','');
@@ -1252,7 +1551,7 @@ async function send() {
   bilingual(metrics,'프리필 중…','Prefilling…');
   think.hidden=true;
   think.append(summary,thought);
-  group.append(make('strong',latest?.engine.arch==='qwen_moe'?'Qwen':'DeepSeek'),think,body,metrics);
+  group.append(make('strong',glimmer()?'Glimmer':latest?.engine.arch==='qwen_moe'?'Qwen':'DeepSeek'),think,body,metrics);
   chat.append(make('div',text,'msg user'),group);
   chat.scrollTop=chat.scrollHeight;
   let started,ended,stats,done=false,finish;
@@ -1272,6 +1571,7 @@ async function send() {
     });
     if (!response.ok) {
       const {error}=await response.json();
+      if (error?.code==='insufficient_vram') vramWarning(error.message);
       throw Error(error?.message || error || response.status);
     }
     const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -1334,13 +1634,14 @@ async function send() {
     if (rate) item(rate+' 토큰/단계',rate+' tok/step','specBadge rate','stepRate');
     if (acceptance!=null) {
       const pct=fixed(acceptance)+'%';
-      const lookupOnly=stats.mtp_calls===0;
+      const lookupOnly=glimmer() || stats.mtp_calls===0;
       item((lookupOnly?'채택률 ':'MTP ')+pct,(lookupOnly?'Spec ':'MTP ')+pct,'specBadge','draftRate');
     }
     renderSpec(stats);
     if (finish==='length') item('토큰 한도 도달','Token limit reached','gold');
   } catch (e) {
     if (e.name==='AbortError') bilingual(metrics,'생성을 중지했습니다.','Generation stopped.');
+    else if (e.message==='Busy' || e.message==='State changed') bilingual(metrics,'다른 요청이 끝나면 다시 전송하세요.','Engine busy. Retry after the current request.');
     else if (e.message.includes('maximum context')) bilingual(metrics,'컨텍스트 한도 초과 · 새 대화를 시작하세요.','Context limit exceeded. Start a new chat.');
     else if (e.message==='incomplete') bilingual(metrics,'응답 도중 연결이 끊겼습니다.','Response interrupted.');
     else bilingual(metrics,'요청 실패 · 엔진 상태를 확인하세요.','Request failed. Check engine status.');

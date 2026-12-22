@@ -9,7 +9,7 @@ if not exist ".venv\Scripts\python.exe" (
   exit /b 1
 )
 if "%~1"=="" (
-  ".venv\Scripts\python.exe" -X utf8 -m glimmer.nvfp4 --assistant --ctx 262144 --chat --limit 1024
+  ".venv\Scripts\python.exe" -X utf8 -m glimmer.nvfp4 --assistant --ctx 262144 --chat
 ) else (
   ".venv\Scripts\python.exe" -X utf8 -m glimmer.nvfp4 --assistant --ctx 262144 %*
 )

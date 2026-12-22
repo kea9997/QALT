@@ -33,10 +33,12 @@ if (Object.hasOwn(window.results,query.get("tokens"))) get("length").value=query
 // Links shared before the 256K build carry only the legacy token count.
 const suite = get("suite");
 const group = get("group");
+const prefix = get("prefix");
+if ([...prefix.options].some(o=>o.value===query.get("count"))) prefix.value=query.get("count");
 if ([...group.options].some(o=>o.value===query.get("group"))) group.value=query.get("group");
-if (["concise","glimmer","256k","tasks","legacy"].includes(query.get("suite"))) suite.value=query.get("suite");
+if (["v180","concise","glimmer","256k","tasks","legacy"].includes(query.get("suite"))) suite.value=query.get("suite");
 else if (Object.hasOwn(window.results,query.get("tokens"))) suite.value="legacy";
-let target=["concise","glimmer"].includes(suite.value)?"glimmer":"nano";
+let target=["v180","concise","glimmer"].includes(suite.value)?"glimmer":"nano";
 const words = document.querySelectorAll("[data-ko]");
 words.forEach(el=>el.dataset.en=el.textContent);
 function tabs(id,attr,selected){
@@ -77,6 +79,39 @@ function chart(){
   tabs("metric","m",metric);
   get("permalink").hidden=true;
   get("share").textContent=ko?"이 그래프 링크 복사":"Copy chart link";
+  const update=suite.value==="v180";
+  get("prefixLabel").hidden=!update;
+  if(update){
+    // Cumulative counts in fresh100 order, matching glimmer-v180.csv.
+    const groups={
+      10:[161.55,166.41,12.36,11.85,9,3,9],
+      20:[151.52,163.60,25.80,23.51,19,5,17],
+      30:[158.61,166.02,36.67,34.74,29,8,27],
+      40:[164.38,169.99,48.45,46.45,38,11,36],
+      50:[166.11,170.50,59.31,57.35,48,13,46],
+      60:[164.74,169.59,70.64,68.03,57,15,55],
+      70:[167.84,172.70,81.77,79.07,67,15,65],
+      80:[166.83,170.65,95.20,92.04,76,16,74],
+      90:[166.96,170.23,107.96,104.59,85,18,83],
+      100:[165.56,169.09,119.83,116.06,95,19,91]
+    };
+    const n=Number(prefix.value);
+    const [before,after,oldTime,newTime,oldStops,graded,same]=groups[n];
+    get("csv").hidden=false;
+    get("csv").href="glimmer-v180.csv";
+    get("metric").parentElement.hidden=true;
+    get("method").href=docs+"docs/G16.md#glimmer-v180-results";
+    text("protocol","Glimmer 30B · RTX 5090 Laptop · pooled decode including reasoning",
+         "Glimmer 30B · RTX 5090 Laptop · 추론을 포함한 종합 디코드");
+    bars(ko?["기존 지시","새 지시"]:["Previous","Updated"],[before,after],2);
+    text("difference",`Natural stops: ${oldStops}/${n} → ${n}/${n}. Total time: ${oldTime.toFixed(2)} → ${newTime.toFixed(2)} s.`,
+         `자연 종료 ${oldStops}/${n} → ${n}/${n} · 총 시간 ${oldTime.toFixed(2)}초 → ${newTime.toFixed(2)}초`);
+    text("sample",`First ${n} requests · ${graded}/${graded} exact checks in both runs · ${same} identical token sequences`,
+         `처음 ${n}건 누적 · 두 설정 모두 정답 ${graded}/${graded} · ${same}건의 출력 토큰 일치`);
+    text("fine",`Dec 23, 2026 · One interleaved run, same decoder and caps. System instructions changed for ${n-same} requests. Speed includes changes in answer length and content.`,
+         `2026년 12월 23일 · 같은 디코더와 출력 한도로 교차 측정 1회. ${n-same}건의 시스템 지시가 달라져 답변 길이와 내용도 속도에 영향을 줬습니다.`);
+    return;
+  }
   if(concise){
     // v1.6 and v1.7 decode, total time, prior stops, requests, styled requests.
     const groups = {
@@ -169,7 +204,7 @@ function render(){
   words.forEach(el=>el.textContent=ko?el.dataset.ko:el.dataset.en);
   get("lang").textContent=ko?"English":"한국어";
   document.querySelector("[data-doc]").href=ko?docs+"README_KO.md":repo+"#readme";
-  document.querySelector(".version").href="?suite=concise"+(ko?"&lang=ko":"")+"#results";
+  document.querySelector(".version").href="?suite=v180"+(ko?"&lang=ko":"")+"#results";
   guide(); chart();
 }
 get("lang").onclick=()=>{
@@ -182,7 +217,8 @@ get("share").onclick=async()=>{
   const url=new URL(location.pathname,location.origin);
   url.searchParams.set("suite",suite.value);
   if(suite.value==="legacy") url.searchParams.set("tokens",get("length").value);
-  if(["concise","glimmer"].includes(suite.value)) url.searchParams.set("group",group.value);
+  if(suite.value==="v180") url.searchParams.set("count",prefix.value);
+  else if(["concise","glimmer"].includes(suite.value)) url.searchParams.set("group",group.value);
   else if(suite.value!=="tasks") url.searchParams.set("metric",metric?"decode":"prefill");
   if(ko) url.searchParams.set("lang","ko");
   url.hash="results";
@@ -194,7 +230,7 @@ get("share").onclick=async()=>{
     field.value=url.href;field.hidden=false;field.select();
   }
 };
-suite.onchange=group.onchange=chart;
+suite.onchange=group.onchange=prefix.onchange=chart;
 get("length").onchange=chart;
 document.querySelectorAll("[data-m]").forEach(el=>el.onclick=()=>{metric=Number(el.dataset.m);chart()});
 document.querySelectorAll("[data-target]").forEach(el=>el.onclick=()=>{target=el.dataset.target;guide()});

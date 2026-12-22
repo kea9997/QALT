@@ -632,16 +632,19 @@ class DiskCounters:
 
 class Telemetry:
     """Publish small snapshots. Never wait on CUDA or a sensor in a status handler."""
-    def __init__(self, a, env):
+    def init_monitor(self, auto_load, idle_unload_min):
         self.lock = threading.Lock()
         self.started = clock()
         self.last_activity_ts = self.started
         self.last_unload_reason = None
-        self.power = dict(auto_load=a.auto_load, idle_unload_min=a.idle_unload_min)
+        self.power = dict(auto_load=auto_load, idle_unload_min=idle_unload_min)
         self.gpu, self.host = dict.fromkeys(GPU_KEYS), dict.fromkeys(HOST_KEYS)
         self.series, self.turns = deque(maxlen=60), deque(maxlen=20)
         self.active = None
         self.slots, self.snapshots = [], []
+
+    def __init__(self, a, env):
+        self.init_monitor(a.auto_load, a.idle_unload_min)
         if a.arch != "deepseek41":
             paths = qalt_index.shards(a.models[a.model_id])
             weights = {}

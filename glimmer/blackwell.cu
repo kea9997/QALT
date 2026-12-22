@@ -740,7 +740,7 @@ __device__ __forceinline__ int continuation(const int* index, const int* end) {
 // one extra rank for a copy missing from the assistant's top sixteen.
 template<bool Copy>
 __device__ __forceinline__ void rank_tree(const float* lattice, int* ids, int* layout,
-                                          const int* control, const int* index) {
+                                          const int* control, const int* index, int calibration=100) {
     constexpr unsigned mask=Copy ? 0xffffffffu : 0xffffu;
     constexpr int width=Copy ? 32 : 16;
     __shared__ int tail[32], extra[16];
@@ -763,6 +763,8 @@ __device__ __forceinline__ void rank_tree(const float* lattice, int* ids, int* l
         #pragma unroll
         for(int b=8;b;b>>=1) top=fmax(top,__shfl_xor_sync(mask,top,b,16));
         double temp=Copy ? 1.4 : (rank ? 2.2 : (depth ? 1.4 : 1.6));
+        int scale=calibration==0 ? (average<=1152 ? 90 : 100) : calibration;
+        if(scale!=100) temp*=scale*0.01;
         double p=exp((score-top)/temp);
         double total=p;
         #pragma unroll
@@ -819,6 +821,9 @@ __device__ __forceinline__ void rank_tree(const float* lattice, int* ids, int* l
 extern "C" __global__ void proposal_tree(const float* lattice,int* ids,int* layout,const int* control) {
     rank_tree<false>(lattice,ids,layout,control,nullptr);
 }
+extern "C" __global__ void calibrated_tree(const float* lattice,int* ids,int* layout,const int* control,int calibration) {
+    rank_tree<false>(lattice,ids,layout,control,nullptr,calibration);
+}
 extern "C" __global__ void prompt_tree(const float* lattice,int* ids,int* layout,const int* index) {
     rank_tree<true>(lattice,ids,layout,nullptr,index);
 }
@@ -826,14 +831,14 @@ extern "C" __global__ void prompt_tree(const float* lattice,int* ids,int* layout
 // Each lane holds one tree node. Return the target predictions, including
 // the final bonus token. Cache rows correspond to inputs, not predictions.
 // control holds remaining budget and a Q8 moving average of tokens per pass.
-extern "C" __global__ void accept_tree(const int* ids, const int* layout,
-                                      const int* pred, int* path, int* packet, int* control) {
+__device__ __forceinline__ void accept_nodes(const int* ids, const int* layout,
+                                      const int* pred, int* path, int* packet, int* control,int width) {
     constexpr unsigned mask=0xffffu;
     int lane=threadIdx.x;
     int depth=layout[lane];
     int parent=lane ? layout[16+lane*16+depth-1] : -1;
-    int candidate=ids[lane], prediction=pred[lane];
-    int limit=min(16, __shfl_sync(mask, lane ? 0 : control[0], 0, 16));
+    int candidate=ids[lane], prediction=lane<width ? pred[lane] : 0;
+    int limit=min(width, __shfl_sync(mask, lane ? 0 : control[0], 0, 16));
     int node=0, count=0;
     while(count<limit) {
         int token=__shfl_sync(mask,prediction,node,16);
@@ -843,7 +848,7 @@ extern "C" __global__ void accept_tree(const int* ids, const int* layout,
         }
         ++count;
         if(token==200001 || token==200008) break;
-        unsigned children=__ballot_sync(mask,parent==node && candidate==token);
+        unsigned children=__ballot_sync(mask,lane<width && parent==node && candidate==token);
         if(!children) break;
         node=__ffs(children)-1;
     }
@@ -853,6 +858,14 @@ extern "C" __global__ void accept_tree(const int* ids, const int* layout,
         control[0]-=count;
         control[1]=(3*control[1]+256*count+2)/4;
     }
+}
+extern "C" __global__ void accept_tree(const int* ids,const int* layout,const int* pred,
+                                      int* path,int* packet,int* control) {
+    accept_nodes(ids,layout,pred,path,packet,control,16);
+}
+extern "C" __global__ void accept_narrow(const int* ids,const int* layout,const int* pred,
+                                       int* path,int* packet,int* control,int width) {
+    accept_nodes(ids,layout,pred,path,packet,control,width);
 }
 
 // Every thread owns one column. Strictly increasing source rows make
@@ -959,18 +972,7 @@ TILE4(128,128)
 // A second FP4 value approximates the activation rounding error. Both
 // products share one weight read. Replicate the last input row for a partial
 // tile, including single-token greedy decoding without the assistant.
-extern "C" __global__ void residual_pack(const uint4* x, unsigned* q, u8* scales,int k,int gated,int rows){
-    int i=blockIdx.x*blockDim.x+threadIdx.x, groups=k/16;
-    int r=i/groups,j=i%groups;
-    int start=2*(min(r,rows-1)*groups*(gated+1)+j);
-    uint4 data[2]={x[start],x[start+1]},up[2];
-    if(gated){up[0]=x[start+groups*2];up[1]=x[start+groups*2+1];}
-    float v[16];
-    #pragma unroll
-    for(int a=0;a<16;a++){
-        float u=bf(((u16*)data)[a]);
-        v[a]=gated ? u*bf(((u16*)up)[a])/(1.f+__expf(-u)) : u;
-    }
+__device__ __forceinline__ void pack_residual(float* v, unsigned* q, u8* scales, int k, int r, int j) {
     #pragma unroll
     for(int b=0;b<2;b++){
         float m=0;
@@ -990,6 +992,65 @@ extern "C" __global__ void residual_pack(const uint4* x, unsigned* q, u8* scales
         }
         int pos=tile*128+r%8*16+j%2*8+r/8*2+j%4/2;
         q[pos]=unsigned(packed);q[pos+4]=unsigned(packed>>32);
+    }
+}
+
+extern "C" __global__ void residual_pack(const uint4* x, unsigned* q, u8* scales,int k,int gated,int rows){
+    int i=blockIdx.x*blockDim.x+threadIdx.x, groups=k/16;
+    int r=i/groups,j=i%groups;
+    int start=2*(min(r,rows-1)*groups*(gated+1)+j);
+    uint4 data[2]={x[start],x[start+1]},up[2];
+    if(gated){up[0]=x[start+groups*2];up[1]=x[start+groups*2+1];}
+    float v[16];
+    #pragma unroll
+    for(int a=0;a<16;a++){
+        float u=bf(((u16*)data)[a]);
+        v[a]=gated ? u*bf(((u16*)up)[a])/(1.f+__expf(-u)) : u;
+    }
+    pack_residual(v,q,scales,k,r,j);
+}
+
+// Each warp owns paired gate/up output tiles. Keep both BF16 rounding
+// boundaries, then write the down projection's two FP4 planes directly.
+extern "C" __global__ void draft_swiglu_pack(const uint4* w,const unsigned* ws,
+        const uint4* x,const uint2* xs,const float* mult,unsigned* out,u8* scales,int ff,int k){
+    int warp=threadIdx.x/32,lane=threadIdx.x%32,g=lane/4,t=lane%4;
+    int group=blockIdx.x*(blockDim.x/32)+warp,nk=k/64;
+    float c[2][2][8]={};
+    #pragma unroll 2
+    for(int i=0;i<nk;i++){
+        #pragma unroll
+        for(int p=0;p<2;p++){
+            int tile=(group+p*(ff/16))*nk+i;
+            auto a=__ldcs(w+tile*32+lane);
+            unsigned sa=__ldcs(ws+tile*16+g*2+(t&1));
+            #pragma unroll
+            for(int b=0;b<2;b++){
+                auto u=x[(b*nk+i)*32+lane];
+                auto s=xs[(b*nk+i)*8+g];
+                block4(c[p][b],a,u.x,u.y,sa,s.x);
+                block4(c[p][b]+4,a,u.z,u.w,sa,s.y);
+            }
+        }
+    }
+    __shared__ float activated[4][16][17];
+    #pragma unroll
+    for(int i=0;i<8;i++){
+        int r=2*t+(i&1)+(i/4)*8,j=g+(i&2)*4;
+        float uv[2];
+        #pragma unroll
+        for(int p=0;p<2;p++){
+            float z=(c[p][0][i]+c[p][1][i]*0.125f)*0.125f;
+            uv[p]=bf(rb(z*mult[group*16+j+p*ff]));
+        }
+        activated[warp][r][j]=uv[0]*uv[1]/(1.f+__expf(-uv[0]));
+    }
+    __syncwarp();
+    if(lane<16){
+        float v[16];
+        #pragma unroll
+        for(int j=0;j<16;j++) v[j]=activated[warp][lane][j];
+        pack_residual(v,out,scales,ff,lane,group);
     }
 }
 
@@ -1171,7 +1232,7 @@ __device__ __forceinline__ void mac16(float *c,uint4 a,uint2 b) {
 // Grouped decode packs the 16 query heads of one KV group together.
 // Each tree node sees exactly the same logical key order as standalone
 // greedy decoding, even when several siblings share a rotary position.
-template<bool Local, bool Draft, bool Grouped=false>
+template<bool Local, bool Draft, bool Grouped=false,bool Share=false>
 __device__ __forceinline__ void stripes(const unsigned* q,const u8* kv,float* tmp,
                                     const int* start,int cap,int rows,int splits,
                                     const int* tree=nullptr) {
@@ -1179,7 +1240,8 @@ __device__ __forceinline__ void stripes(const unsigned* q,const u8* kv,float* tm
     int h=blockIdx.x, r0=blockIdx.y*16, part=blockIdx.z*4+threadIdx.x/32;
     int beg=*start+r0, end=min(*start+rows,beg+16);
     if constexpr(Grouped) {
-        r0=blockIdx.y;
+        r0=Share ? blockIdx.y*4+threadIdx.x/32 : blockIdx.y;
+        if constexpr(Share) part=blockIdx.z;
         h*=16;
         beg=*start+(tree ? tree[r0] : r0);
         end=beg+1;
@@ -1196,10 +1258,44 @@ __device__ __forceinline__ void stripes(const unsigned* q,const u8* kv,float* tm
         } else query[i]=make_uint4(p[qr*2048],p[qs*2048],p[qr*2048+4],p[qs*2048+4]);
     }
     __shared__ __align__(16) unsigned sh[4][16][72];
+    __shared__ __align__(16) unsigned common[Share?2:1][Share?16:1][Share?72:1];
     auto sm=sh[threadIdx.x/32];
     float acc[16][4]={}, high[2]={-1.e30f,-1.e30f}, denom[2]={};
     for(int base=(first/16+part)*16;base<end;base+=16*splits) {
         float score[2][4]={};
+        // Only full tiles before the root are common to all four rows.
+        // Their iteration counts are identical even for different tree depths.
+        bool shared_tile=Share && base+16<=*start;
+        if constexpr(Share) {
+            if(shared_tile){
+                __syncthreads();
+                int next=base+16*splits;
+                if(next+16<=*start && threadIdx.x<80){
+                    int tid=threadIdx.x;
+                    const u8* address=tid<64 ? kv+(next+tid/4)*256+h*4+(tid%2)*32+(tid%4)/2*128
+                                            : kv+cap*256+(next+tid-64)*32;
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(address));
+                }
+                #pragma unroll
+                for(int half=0;half<2;half++){
+                    int row=half*8+g;
+                    #pragma unroll
+                    for(int j=threadIdx.x/32;j<8;j+=4){
+                        int off=((base+row)*4+h/16)*128+j*16+2*t;
+                        auto scales=kv+cap*256;
+                        #pragma unroll
+                        for(int p=0;p<2;p++){
+                            int elem=off+p*256;
+                            float s=e4(scales[elem/16]);
+                            auto a=kv+elem/2;
+                            common[p][row][j*8+t]=nativepair(a[0],s);
+                            common[p][row][j*8+t+4]=nativepair(a[4],s);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
         #pragma unroll
         for(int half=0;half<2;half++){
             int pos=base+half*8+g;
@@ -1219,6 +1315,11 @@ __device__ __forceinline__ void stripes(const unsigned* q,const u8* kv,float* tm
                     int i=(off+k)/2,u=(voff+k)/2;
                     b=make_uint2(a[i],a[i+4]);
                     v=make_uint2(a[u],a[u+4]);
+                } else if(shared_tile){
+                    auto a=common[0][half*8+g]+j*8+t;
+                    auto d=common[1][half*8+g]+j*8+t;
+                    b=make_uint2(a[0],a[4]);
+                    v=make_uint2(d[0],d[4]);
                 } else {
                     auto scales=kv+cap*256;
                     float sk=e4(scales[(off+k)/16]),sv=e4(scales[(voff+k)/16]);
@@ -1303,6 +1404,10 @@ STRIPES(draft16,true,true)
 #define GROUPED(NAME,L) extern "C" __global__ void NAME(const unsigned* q,const u8* kv,float* tmp,const int* start,int cap,int rows,int splits,const int* tree){stripes<L,false,true>(q,kv,tmp,start,cap,rows,splits,tree);}
 GROUPED(grouped_local,true)
 GROUPED(grouped_global,false)
+extern "C" __global__ void shared_global(const unsigned* q,const u8* kv,float* tmp,
+        const int* start,int cap,int rows,int splits,const int* tree){
+    stripes<false,false,true,true>(q,kv,tmp,start,cap,rows,splits,tree);
+}
 
 template<int S>
 __device__ __forceinline__ void merge_stripes(const float* tmp,const u16* z,u16* out,

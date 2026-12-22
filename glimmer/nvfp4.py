@@ -8,13 +8,16 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 from safetensors import safe_open
 
 from .__main__ import answer, encode  # noqa: F401 - keep the public encode helper
 from .download_nvfp4 import REPOS, ROOT
+from .host_prefix import reusable
 from .number_grammar import NumberGrammar, load_vocabulary
+from .reasoning import DEFAULT_EFFORT, DEFAULT_LIMIT, EFFORTS
 from .sm120 import GPU, P
 
 DEFAULT, ASSISTANT = [ROOT / repo.split("/")[1] for repo in REPOS]
@@ -24,6 +27,31 @@ STOP = (200001, 200008)
 PREFIX = "model.language_model."
 # Four warps per CTA. Twenty stripes give 160 CTAs for a 16-node pass.
 DECODE_SPLITS = 20
+
+
+class DecodeOptions(NamedTuple):
+    adaptive: bool = False
+    fused_mlp: bool = False
+    shared_kv: bool = False
+    native_lookup: bool = False
+    calibration: int = 100
+
+
+def verify_width(position, remaining, recent):
+    """Do not shrink short requests just to pad a 16-row matrix tile."""
+    if position < 32768:
+        return 16
+    if remaining <= 8:
+        return 8
+    if remaining <= 12:
+        return 12
+    if len(recent) >= 6:
+        total = sum(recent[-6:])
+        if total <= 12:
+            return 8
+        if total <= 18:
+            return 12
+    return 16
 
 
 # Pinned Muse framing IDs. Only interrupt the initial private self frame.
@@ -404,6 +432,10 @@ class Layer:
 
 
 class Engine:
+    decode_options = DecodeOptions(
+        adaptive=True, fused_mlp=True, shared_kv=True, native_lookup=True, calibration=0
+    )
+    edit_cache = None
     number_vocab = None
     answer_budget = True
 
@@ -574,6 +606,13 @@ class Engine:
         self.clear_prefix()
 
     def clear_prefix(self):
+        if self.edit_cache is not None:
+            self.edit_cache.windows.clear()
+        if getattr(self, "host_prefix", None) is not None:
+            self.host_prefix.saved = None
+        self._clear_active()
+
+    def _clear_active(self):
         self.previous = ()
         self.previous_draft = None
         self.written = 0
@@ -582,19 +621,9 @@ class Engine:
     def prefix_length(self, prompt):
         if self.previous_draft is not self.draft:
             return 0
-        count = 0
-        for a, b in zip(self.previous, prompt):
-            if a != b:
-                break
-            count += 1
-        count = min(count, len(prompt) - 1)
-        # Speculation can overwrite up to 15 rejected rows beyond the
-        # accepted prefix. Only reuse when every required local KV survives.
-        if max(self.written - self.layers[0].cap, self.draft_floor) > max(
-            0, count - 2047
-        ):
-            return 0
-        return count
+        return reusable(
+            self.previous, prompt, self.written, self.layers[0].cap, self.draft_floor
+        )
 
     def attention(self, n, l, draft, gain=None):
         gain = gain or P()
@@ -645,7 +674,7 @@ class Engine:
             gain,
         )
 
-    def forward(self, n, scores, tree):
+    def forward(self, n, scores, tree, *, share=False):
         call, emb = self.g.launch, self.embedding
         call(
             "embed",
@@ -679,9 +708,14 @@ class Engine:
                 self.attention(n, l, False, gain)
             elif self.grouped:
                 splits = DECODE_SPLITS
+                shared = share and not l.local and n % 4 == 0
                 call(
-                    "grouped_local" if l.local else "grouped_global",
-                    (2, n, splits // 4),
+                    "shared_global"
+                    if shared
+                    else "grouped_local"
+                    if l.local
+                    else "grouped_global",
+                    (2, n // 4, splits) if shared else (2, n, splits // 4),
                     128,
                     self.q,
                     l.kv,
@@ -787,7 +821,15 @@ class Engine:
         return grammar.select(logits)
 
     def generate(
-        self, prompt, limit, *, on_tokens=None, reuse=False, tools=False, concise=False
+        self,
+        prompt,
+        limit,
+        *,
+        on_tokens=None,
+        on_prefix=None,
+        reuse=False,
+        tools=False,
+        concise=False,
     ):
         if not prompt or limit <= 0 or len(prompt) + limit > self.ctx:
             raise ValueError("Prompt and generation must fit --ctx")
@@ -803,13 +845,38 @@ class Engine:
         ):
             budget = AnswerBudget(limit, grammar is not None, concise)
         cached = self.prefix_length(prompt) if reuse else 0
+        host_action, host_bytes, host_ms = None, 0, 0
+        edits = self.edit_cache
+        if reuse and edits is not None and not cached:
+            before = time.perf_counter()
+            cached, host_bytes = edits.restore(self, prompt)
+            if cached:
+                host_action = "edit"
+                host_ms = round((time.perf_counter() - before) * 1000, 2)
+        if reuse and not host_action and getattr(self, "host_prefix", None) is not None:
+            before = time.perf_counter()
+            cached, host_action, host_bytes = self.host_prefix.swap(
+                self, prompt, cached
+            )
+            if host_action:
+                host_ms = round((time.perf_counter() - before) * 1000, 2)
+        if on_prefix is not None:
+            on_prefix(cached)
         floor = self.draft_floor if cached else 0
-        self.clear_prefix()
+        self._clear_active()
+        checkpoints = ()
+        if edits is not None:
+            if reuse:
+                checkpoints = edits.plan(cached, len(prompt), self.chunk)
+            else:
+                edits.windows.clear()
         written = len(prompt)
         for i in range(cached, len(prompt), self.chunk):
             ids = prompt[i : i + self.chunk]
             last = i + len(ids) == len(prompt)
             pred = self.run(ids, i, int(last))
+            if i + len(ids) in checkpoints:
+                edits.capture(self, i + len(ids))
             if self.draft:
                 # The assistant only sees the trailing sliding window.
                 skip = min(len(ids), max(0, len(prompt) - 2048 - i))
@@ -827,10 +894,15 @@ class Engine:
         native_head = self.draft is not None and self.draft.head is not None
         fused = bool(self.draft and self.tree and self.graphs and self.grouped)
         device_steps = fused_steps = lookup_steps = tail_steps = compact_steps = 0
+        widths = {8: 0, 12: 0, 16: 0}
+        recent = []
+        # The fused projection and alternate proposal ranks did not improve
+        # short, budgeted replies. Keep this choice local to the request.
+        options = DecodeOptions() if concise and pos <= 2048 else self.decode_options
         compact = bool(
             fused
             and native_head
-            and pos <= 2048
+            and (pos <= 2048 or options.native_lookup)
             and self.draft.excluded
             and self.draft.excluded.isdisjoint(prompt)
             and out[0] not in self.draft.excluded
@@ -901,10 +973,25 @@ class Engine:
                         candidate = self.draft.propose(
                             pos, out[-1], lookup, out[-17:-1]
                         )
-                    use_compact = compact and on_device
-                    emitted = self.draft.verify_tree(
-                        pos, out[-1], candidate, tail, compact=use_compact
+                    use_compact = compact and (
+                        on_device or (copy_tree and options.native_lookup)
                     )
+                    width = (
+                        verify_width(pos, limit - len(out), recent)
+                        if options.adaptive
+                        else 16
+                    )
+                    widths[width] += 1
+                    emitted = self.draft.verify_tree(
+                        pos,
+                        out[-1],
+                        candidate,
+                        tail,
+                        compact=use_compact,
+                        width=width,
+                        options=options,
+                    )
+                    recent.append(len(emitted))
                     if (
                         budget
                         and not budget.done
@@ -929,11 +1016,11 @@ class Engine:
                     if use_compact:
                         compact_steps += 1
                         compact = self.draft.excluded.isdisjoint(emitted)
-                    written = max(written, pos + 16)
+                    written = max(written, pos + width)
                     steps += 1
                     fused_steps += 1
                     device_steps += int(on_device)
-                    proposed += 15
+                    proposed += width - 1
                     accepted += len(emitted) - 1
                     out.extend(emitted)
                     pos += len(emitted)
@@ -1003,7 +1090,12 @@ class Engine:
             "proposed": proposed,
             "accepted": accepted,
             "ttft": round(first - start, 4),
+            "prefill_s": first - start,
+            "decode_s": end - first,
             "cached": cached,
+            "host_action": host_action,
+            "host_bytes": host_bytes,
+            "host_ms": host_ms,
             "pp": round((len(prompt) - cached) / (first - start), 2),
             "tg": round((len(out) - 1) / max(end - first, 1.0e-6), 2),
             "allocated_gib": round(self.g.allocated / 2**30, 3),
@@ -1018,6 +1110,7 @@ class Engine:
             "lookup_steps": lookup_steps,
             "tail_steps": tail_steps,
             "compact_steps": compact_steps,
+            "verify_widths": widths,
             "number_grammar": grammar is not None,
             "constrained_steps": grammar.reselections if grammar else 0,
             "answer_transition": transition,
@@ -1031,13 +1124,11 @@ def main():
     parser.add_argument("--assistant", type=Path, nargs="?", const=ASSISTANT)
     parser.add_argument("--ctx", type=int, default=4096)
     parser.add_argument("--chunk", type=int, default=None)
-    parser.add_argument("--limit", type=int, default=256)
+    parser.add_argument("--limit", type=int)
     parser.add_argument(
         "--prompt", default="Calculate 39+52. Reply only with the number."
     )
-    parser.add_argument(
-        "--effort", choices=["low", "medium", "high", "xhigh"], default="low"
-    )
+    parser.add_argument("--effort", choices=EFFORTS, default=DEFAULT_EFFORT)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--no-graphs", action="store_true")
     parser.add_argument(
@@ -1107,6 +1198,8 @@ def main():
         "--linear", action="store_true", help="Use the original linear DFlash proposals"
     )
     args = parser.parse_args()
+    if args.limit is None:
+        args.limit = min(DEFAULT_LIMIT, args.ctx // 2)
     if args.repeat < 1:
         parser.error("--repeat must be positive")
     from .nvfp4_chat import TextTokenizer, interact, prepare_request, ui

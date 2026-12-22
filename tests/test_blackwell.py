@@ -114,6 +114,25 @@ class LookupTests(unittest.TestCase):
                 modes,
             )
 
+    def test_short_profile_does_not_leak_to_the_next_turn(self):
+        from unittest.mock import Mock
+
+        from glimmer.nvfp4 import DecodeOptions, Engine
+
+        e = Engine.__new__(Engine)
+        e.g = Mock(allocated=0)
+        e.ctx = e.chunk = 4096
+        e.native_attention = e.grouped = e.graphs = e.tree = e.prompt_lookup = True
+        e.draft = Mock(excluded=frozenset())
+        e.draft.verify_tree.return_value = [2, 3]
+        e.run = Mock(return_value=[1])
+        for brief, expected in (
+            (True, DecodeOptions()),
+            (False, Engine.decode_options),
+        ):
+            e.generate([1, 2], 3, concise=brief)
+            self.assertEqual(e.draft.verify_tree.call_args.kwargs["options"], expected)
+
     def test_final_single_token_with_reuse(self):
         from unittest.mock import Mock, call
 
@@ -123,7 +142,7 @@ class LookupTests(unittest.TestCase):
         e.g = Mock(allocated=0)
         e.ctx = e.chunk = 4096
         e.native_attention = e.grouped = e.graphs = e.tree = e.prompt_lookup = True
-        e.draft = Mock()
+        e.draft = Mock(excluded=frozenset({3000}))
         prompt = list(range(2050))
         for limit in (2, 4):
             e.clear_prefix()
@@ -143,7 +162,13 @@ class LookupTests(unittest.TestCase):
             else:
                 e.draft.begin_tree.assert_called_once_with(3, prompt)
                 e.draft.verify_tree.assert_called_once_with(
-                    2050, 100, None, prompt[-16:], compact=False
+                    2050,
+                    100,
+                    None,
+                    prompt[-16:],
+                    compact=True,
+                    width=16,
+                    options=e.decode_options,
                 )
 
     def test_head_switch_has_separate_graphs(self):
@@ -163,7 +188,13 @@ class LookupTests(unittest.TestCase):
         gpu.replay.side_effect = replay
         draft = Draft.__new__(Draft)
         draft.e = SimpleNamespace(
-            g=gpu, tree=True, graphs=True, grouped=True, residual_draft=True, start=None
+            g=gpu,
+            tree=True,
+            graphs=True,
+            grouped=True,
+            residual_draft=True,
+            start=None,
+            decode_options=SimpleNamespace(fused_mlp=True),
         )
         draft.head = object()
         draft.temperature = 1.4
@@ -175,10 +206,13 @@ class LookupTests(unittest.TestCase):
             draft.propose(200, 3)
             draft.propose(4096, 3, PromptLookup([1, 2, 3, 4]))
             draft.propose(250, 3)
+            draft.e.decode_options.fused_mlp = False
+            draft.propose(250, 3)
         self.assertEqual(
-            [call.args for call in draft.forward.call_args_list], [(True,), (False,)]
+            [call.args for call in draft.forward.call_args_list],
+            [(True,), (False,), (True,)],
         )
-        self.assertEqual(len(captured), 2)
+        self.assertEqual(len(captured), 3)
 
     def test_copy_mass(self):
         from glimmer.nvfp4_draft import PromptLookup, branches
@@ -748,6 +782,26 @@ class Blackwell(unittest.TestCase):
                     ancestors,
                 )
                 g.launch("merge16", 32 * rows, 128, tmp, zp, out, sp, P())
+                if not local and rows == 16:
+                    baseline = g.get(out, (16, 4096), np.uint16)
+                    for width in (8, 12, 16):
+                        g.launch(
+                            "shared_global",
+                            (2, width // 4, sp),
+                            128,
+                            qp,
+                            cache,
+                            tmp,
+                            at,
+                            cap,
+                            width,
+                            sp,
+                            ancestors,
+                        )
+                        g.launch("merge16", 32 * width, 128, tmp, zp, out, sp, P())
+                        np.testing.assert_array_equal(
+                            g.get(out, (width, 4096), np.uint16), baseline[:width]
+                        )
                 return g.get(out, (rows, 4096), np.uint16)
 
             slots = np.arange(cap)
@@ -1030,6 +1084,29 @@ class Blackwell(unittest.TestCase):
                 padded = np.pad(src, ((0, 16 - rows), (0, 0)), mode="edge")
                 for a, b in zip(pack(src, gated), pack(padded, gated)):
                     np.testing.assert_array_equal(a, b)
+
+    def test_draft_fused_pack(self):
+        g = self.g
+        rng = np.random.default_rng(975)
+        n, k = 512, 1024
+        w = rng.integers(0, 256, (n, k // 2), np.uint8)
+        s = rng.integers(32, 72, (n, k // 16), np.uint8)
+        m = g.put(np.linspace(0.0005, 0.002, n, dtype=np.float32))
+        pw, ps = g.alloc(w.nbytes), g.alloc(s.nbytes)
+        g.launch("reorder4", n * k // 4096, 128, g.put(w), g.put(s), pw, ps, k)
+        x = g.put(bf(rng.normal(size=(16, k))))
+        q, sc, y = g.alloc(16 * k), g.alloc(2 * k), g.alloc(32 * n)
+        g.launch("residual_pack", k // 128, 128, x, q, sc, k, 0, 16)
+        g.launch("residual4_1", n // 64, 128, pw, ps, q, sc, m, y, n, k)
+        ref, rs, out, os = [g.alloc(size) for size in (8 * n, n, 8 * n, n)]
+        g.launch("residual_pack", n // 256, 128, y, ref, rs, n // 2, 1, 16)
+        g.launch(
+            "draft_swiglu_pack", n // 128, 128, pw, ps, q, sc, m, out, os, n // 2, k
+        )
+        for a, b, size in ((ref, out, 8 * n), (rs, os, n)):
+            np.testing.assert_array_equal(
+                g.get(a, size, np.uint8), g.get(b, size, np.uint8)
+            )
 
     def test_draft_residual(self):
         g = self.g
@@ -1322,6 +1399,24 @@ class Blackwell(unittest.TestCase):
         )
         np.testing.assert_array_equal(g.get(path, 17, np.int32), np.arange(17))
         np.testing.assert_array_equal(g.get(state, 2, np.int32), [6, 1792])
+        for width in (8, 12):
+            state = g.put(np.array([22, 1024], np.int32))
+            g.launch(
+                "accept_narrow",
+                1,
+                16,
+                g.put(ids),
+                g.put(layout),
+                g.put(ids + 1),
+                path,
+                packet,
+                state,
+                width,
+            )
+            np.testing.assert_array_equal(
+                g.get(packet, width + 1, np.int32), [width, *range(101, 101 + width)]
+            )
+            self.assertEqual(g.get(path, 17, np.int32)[16], width)
 
     def test_device_commit_and_tap_gather(self):
         g = self.g

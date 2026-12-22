@@ -4,6 +4,8 @@ import argparse
 import sys
 from pathlib import Path
 
+from .reasoning import DEFAULT_EFFORT, EFFORTS
+
 
 def encode(tokenizer, text, effort):
     chat = tokenizer.apply_chat_template(
@@ -77,9 +79,7 @@ def main():
     )
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--limit", type=int, default=2048)
-    ap.add_argument(
-        "--effort", default="low", choices=["low", "medium", "high", "xhigh"]
-    )
+    ap.add_argument("--effort", default=DEFAULT_EFFORT, choices=EFFORTS)
     ap.add_argument(
         "--stage-only",
         action="store_true",
