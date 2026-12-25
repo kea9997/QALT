@@ -13,9 +13,11 @@ from glimmer.nvfp4_chat import prepare_chat
 class HostTests(unittest.TestCase):
     def test_width_policy(self):
         self.assertEqual(verify_width(503, 5, [1] * 6), 16)
-        self.assertEqual(verify_width(50000, 400, [1] * 6), 8)
-        self.assertEqual(verify_width(50000, 400, [3] * 6), 12)
+        self.assertEqual(verify_width(50000, 400, [1] * 6), 16)
+        self.assertEqual(verify_width(50000, 400, [3] * 6), 16)
         self.assertEqual(verify_width(50000, 400, [6] * 6), 16)
+        self.assertEqual(verify_width(50000, 8, [6] * 6), 8)
+        self.assertEqual(verify_width(50000, 12, [6] * 6), 12)
 
     def test_edit_rebuilds_draft_and_restores_wrapped_ring(self):
         e = self.e

@@ -484,12 +484,31 @@ class Draft:
         compact=False,
         width=16,
         options,
+        sampling=None,
+        recent=(),
     ):
-        """Select, compact and commit the greedy path before one host sync."""
+        """Select, compact and commit the greedy or GPU-sampled path before one host sync."""
         e = self.e
         g = e.g
         if width not in (8, 12, 16):
             raise ValueError("Invalid verification width")
+        use_sample = sampling is not None
+        use_rep = bool(use_sample and sampling.repetition_penalty > 1.0 and recent)
+        if use_sample:
+            seed = int(sampling.gpu_seed)
+            rec_len = min(128, len(recent)) if use_rep else 0
+            e.sample_cfg_host[0] = seed & 0xFFFFFFFF
+            e.sample_cfg_host[1] = (seed >> 32) & 0xFFFFFFFF
+            e.sample_cfg_host[2] = sampling.next_step()
+            e.sample_cfg_host[3] = int(sampling.top_k)
+            e.sample_cfg_host[4] = int(np.float32(sampling.temperature).view(np.uint32))
+            e.sample_cfg_host[5] = int(np.float32(sampling.top_p).view(np.uint32))
+            e.sample_cfg_host[6] = int(
+                np.float32(sampling.repetition_penalty).view(np.uint32)
+            )
+            e.sample_cfg_host[7] = rec_len
+            if rec_len:
+                e.sample_recent_host[:rec_len] = recent[-rec_len:]
         share = options.shared_kv and pos >= 4096
         native = options.native_lookup and self.head is not None
         calibration = options.calibration
@@ -526,7 +545,11 @@ class Draft:
                 )
             else:
                 g.upload(e.inputs[:289], e.start)
-            e.forward(width, width, e.layout, share=share)
+            if use_sample:
+                g.upload(e.sample_cfg_host, e.sample_cfg)
+                if use_rep:
+                    g.upload(e.sample_recent_host, e.sample_recent)
+            e.forward(width, width, e.layout, share=share, sample_mode=use_sample)
             g.launch(
                 "accept_tree" if width == 16 else "accept_narrow",
                 1,
@@ -555,6 +578,8 @@ class Draft:
             )
             self.commit(16, path=e.path)
             g.download(self.packet, self.host_packet)
+            if use_sample:
+                g.download(e.sample_status, e.sample_status_host)
 
         g.replay(
             (
@@ -567,10 +592,20 @@ class Draft:
                 native,
                 options.fused_mlp,
                 calibration,
+                use_sample,
+                use_rep,
             ),
             execute,
         )
         g.sync()
+        if use_sample:
+            st = e.sample_status_host[:width]
+            if int(np.any(st == 1)):
+                from .guards import NonFiniteLogits
+
+                raise NonFiniteLogits("GPU sampler detected non-finite logits")
+            if int(np.any(st == 2)):
+                return None
         count = int(self.host_packet[0])
         if not 1 <= count <= width:
             raise RuntimeError("Invalid verified token count")

@@ -3,6 +3,7 @@
 import argparse
 import ctypes as C
 import json
+import os
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -14,19 +15,130 @@ import numpy as np
 from safetensors import safe_open
 
 from .__main__ import answer, encode  # noqa: F401 - keep the public encode helper
+from .block_kv import ComputeSegment, CopySegment
 from .download_nvfp4 import REPOS, ROOT
+from .guards import (
+    PhraseLoopGuard,
+    RepeatTokenGuard,
+    check_finite_logits,
+    max_repeat_token_limit,
+)
 from .host_prefix import reusable
 from .number_grammar import NumberGrammar, load_vocabulary
 from .reasoning import DEFAULT_EFFORT, DEFAULT_LIMIT, EFFORTS
+from .selective_prefill import select_prompt_tokens
 from .sm120 import GPU, P
+from .vision import IMAGE_TOKEN_ID, TEXT_DIM, VisionEncoder
+
+
+def find_image_spans(prompt, token_id=IMAGE_TOKEN_ID):
+    """Locate contiguous (start, end) runs of image placeholder tokens."""
+    spans = []
+    i = 0
+    n = len(prompt)
+    while i < n:
+        if prompt[i] == token_id:
+            j = i + 1
+            while j < n and prompt[j] == token_id:
+                j += 1
+            spans.append((i, j))
+            i = j
+        else:
+            i += 1
+    return spans
+
+
+def build_cache_prompt(prompt, spans, images):
+    """Replace image placeholder IDs with per-image content-digest sentinels."""
+    if len(spans) != len(images):
+        raise ValueError("Image span count mismatch")
+    if [e - s for s, e in spans] != [img.num_tokens for img in images]:
+        raise ValueError("Image token count mismatch")
+    cache_prompt = list(prompt)
+    for (s, e), img in zip(spans, images):
+        sentinel = -1 - (int.from_bytes(img.digest[:4], "little") & 0x3FFFFFFF)
+        cache_prompt[s:e] = [sentinel] * (e - s)
+    return cache_prompt
+
 
 DEFAULT, ASSISTANT = [ROOT / repo.split("/")[1] for repo in REPOS]
 D, FF, VOCAB = 6656, 19968, 202048
+OUTPUT_MULTIPLIER = 0.19611613513818404
+LOGIT_SOFTCAP = 20.0
 TAPS = (1, 13, 25, 37, 49)
 STOP = (200001, 200008)
 PREFIX = "model.language_model."
 # Four warps per CTA. Twenty stripes give 160 CTAs for a 16-node pass.
 DECODE_SPLITS = 20
+
+
+class Sampler:
+    """Muse Glimmer softcapped top-k / top-p sampling with optional repetition penalty."""
+
+    def __init__(
+        self,
+        temperature=0.6,
+        top_p=0.95,
+        top_k=64,
+        repetition_penalty=1.05,
+        seed=None,
+        *,
+        output_multiplier=OUTPUT_MULTIPLIER,
+        softcap=LOGIT_SOFTCAP,
+    ):
+        self.temperature = float(temperature)
+        self.top_p = float(top_p)
+        self.top_k = int(top_k)
+        self.repetition_penalty = float(repetition_penalty)
+        self.output_multiplier = float(output_multiplier)
+        self.softcap = float(softcap)
+        self.rng = np.random.default_rng(seed)
+        self.gpu_seed = int(
+            np.random.default_rng(seed).integers(0, 1 << 63, dtype=np.uint64)
+        )
+        self.gpu_step = 0
+
+    def next_step(self):
+        step = self.gpu_step & 0xFFFFFFFF
+        self.gpu_step += 1
+        return step
+
+    def select(self, raw_logits, recent=()):
+        check_finite_logits(raw_logits, "sampler")
+        k = min(VOCAB, max(self.top_k, 1))
+        pool = (
+            min(VOCAB, max(k, 256)) if self.repetition_penalty > 1.0 and recent else k
+        )
+        if pool < VOCAB:
+            idx = np.argpartition(raw_logits, -pool)[-pool:]
+        else:
+            idx = np.arange(VOCAB, dtype=np.intp)
+        vals = raw_logits[idx].astype(np.float64) * self.output_multiplier
+        if self.softcap > 0:
+            vals = self.softcap * np.tanh(vals / self.softcap)
+        if self.repetition_penalty > 1.0 and recent:
+            seen = set(recent)
+            rp = self.repetition_penalty
+            for i, tok_id in enumerate(idx):
+                if int(tok_id) in seen:
+                    vals[i] = vals[i] / rp if vals[i] > 0 else vals[i] * rp
+        if len(idx) > k:
+            order = np.argpartition(vals, -k)[-k:]
+            idx = idx[order]
+            vals = vals[order]
+        order = np.argsort(vals)[::-1]
+        idx = idx[order]
+        vals = vals[order]
+        scaled = (vals - vals[0]) / self.temperature
+        probs = np.exp(scaled)
+        probs /= probs.sum()
+        if self.top_p < 1.0:
+            cdf = np.cumsum(probs)
+            cutoff = min(len(probs), int(np.searchsorted(cdf, self.top_p)) + 1)
+            idx = idx[:cutoff]
+            probs = probs[:cutoff]
+            probs /= probs.sum()
+        return int(self.rng.choice(idx, p=probs))
 
 
 class DecodeOptions(NamedTuple):
@@ -38,19 +150,13 @@ class DecodeOptions(NamedTuple):
 
 
 def verify_width(position, remaining, recent):
-    """Do not shrink short requests just to pad a 16-row matrix tile."""
+    """Keep full 16-node speculative tree width unless budget is nearly exhausted."""
     if position < 32768:
         return 16
     if remaining <= 8:
         return 8
     if remaining <= 12:
         return 12
-    if len(recent) >= 6:
-        total = sum(recent[-6:])
-        if total <= 12:
-            return 8
-        if total <= 18:
-            return 12
     return 16
 
 
@@ -64,9 +170,18 @@ class AnswerBudget:
     """Reserve space for user text without changing the total token limit."""
 
     def __init__(self, limit, numeric, concise=False):
-        # Keep most of a short budget for reasoning. When both phases can
-        # get at least 128 positions, reserve a full 128 for the reply.
-        reserve = 128 if limit >= 256 else max(16, limit // 4)
+        # Reserve enough final-answer space for long coding/math replies while
+        # preserving small-budget behavior for short requests.
+        if limit >= 32768:
+            reserve = 4096
+        elif limit >= 16384:
+            reserve = 2048
+        elif limit >= 4096:
+            reserve = 1024
+        elif limit >= 256:
+            reserve = 128
+        else:
+            reserve = max(16, limit // 4)
         if numeric:
             reserve = 12
         self.hard = 56 if concise and not numeric and limit >= 128 else limit - reserve
@@ -107,7 +222,11 @@ def local_capacity(ctx, chunk):
 
 
 def memory(ctx, chunk):
-    return 39 * local_capacity(ctx, chunk) * 1024 + 13 * ctx * 288
+    return (
+        39 * local_capacity(ctx, chunk) * 1024
+        + 13 * ctx * 288
+        + 13 * ((ctx + 63) // 64) * 1024
+    )
 
 
 class Shards:
@@ -391,6 +510,7 @@ class Layer:
             local_capacity(engine.ctx, engine.chunk) if self.local else engine.ctx
         )
         self.kv = g.alloc(self.cap * (1024 if self.local else 288))
+        self.bounds = None if self.local else g.alloc(((self.cap + 63) // 64) * 1024)
         p = PREFIX + f"layers.{i}."
         a, m = p + "self_attn.", p + "mlp."
         # The optional BF16-first mode preserves QKV/gate inputs through one attention
@@ -452,9 +572,12 @@ class Engine:
         residual_draft=True,
         compact_draft=True,
         native_attention=True,
-        v160_attention=True,
+        v160_attention=False,
         number_grammar=True,
         answer_budget=True,
+        sparse_global=None,
+        sparse_k_mid=128,
+        sparse_rad_alpha=0.25,
     ):
         auto = chunk is None
         if auto:
@@ -467,6 +590,7 @@ class Engine:
         self.residual_draft = grouped and residual_draft
         self.answer_budget = answer_budget
         self.number_vocab = load_vocabulary(model) if number_grammar else None
+        self.vision = VisionEncoder(model)
         f = Shards(model)
         c = f.config["text_config"]
         if (
@@ -515,6 +639,13 @@ class Engine:
         # cuBLASLt prefill. Without Lt, keep the BF16 projection layout.
         self.native_attention = bool(grouped and native_attention and g.lt)
         self.v160_attention = v160_attention
+        if sparse_global is None:
+            raw_sp = os.environ.get("QALT_SPARSE_GLOBAL", "0").strip().lower()
+            sparse_global = raw_sp not in ("0", "false", "off", "no")
+        self.sparse_global = bool(sparse_global and grouped)
+        self.sparse_k_mid = int(sparse_k_mid)
+        self.sparse_rad_alpha = float(sparse_rad_alpha)
+        self.bounds_end = 0
         # Scale panels require complete groups of 128 rows even on the tail.
         chunk = (chunk + 127) // 128 * 128 if chunk > 512 else chunk
         g.panel_bytes = min((ctx + 15) // 16 * 16, 262144) * 1024 if chunk > 512 else 0
@@ -550,6 +681,14 @@ class Engine:
                 g.alloc(chunk * 4),
             )
         self.logits = g.alloc(16 * VOCAB * 4)
+        self.sample_cfg_host = g.pinned(8, np.uint32)
+        self.sample_recent_host = g.pinned(128, np.int32)
+        self.sample_status_host = g.pinned(16, np.int32)
+        self.sample_cfg = g.alloc(8 * 4)
+        self.sample_recent = g.alloc(128 * 4)
+        self.sample_status = g.alloc(16 * 4)
+        self.keep = g.alloc(2 * 256 * 4)
+        self.screen_tmp = g.alloc(2 * 16 * 16 * 16 * 8)
         split_rows = chunk if ctx > 262144 else min(chunk, 512)
         self.attn = g.alloc(max(split_rows * 4, 16 * DECODE_SPLITS) * 32 * 132 * 4)
         self.trig = g.alloc(ctx * 512)
@@ -610,6 +749,8 @@ class Engine:
             self.edit_cache.windows.clear()
         if getattr(self, "host_prefix", None) is not None:
             self.host_prefix.saved = None
+        if getattr(self, "block_kv", None) is not None:
+            self.block_kv.clear()
         self._clear_active()
 
     def _clear_active(self):
@@ -617,6 +758,28 @@ class Engine:
         self.previous_draft = None
         self.written = 0
         self.draft_floor = 0
+        self.bounds_end = 0
+
+    def sync_global_bounds(self, pos):
+        if not getattr(self, "sparse_global", False):
+            return
+        blk_hi = pos // 64
+        blk_lo = getattr(self, "bounds_end", 0)
+        if blk_hi <= blk_lo:
+            return
+        for l in self.layers:
+            if not l.local and getattr(l, "bounds", None) is not None:
+                self.g.launch(
+                    "update_global_bounds",
+                    (2, blk_hi - blk_lo, 1),
+                    128,
+                    l.kv,
+                    l.bounds,
+                    l.cap,
+                    blk_lo,
+                    blk_hi,
+                )
+        self.bounds_end = blk_hi
 
     def prefix_length(self, prompt):
         if self.previous_draft is not self.draft:
@@ -674,7 +837,18 @@ class Engine:
             gain,
         )
 
-    def forward(self, n, scores, tree, *, share=False):
+    def forward(
+        self,
+        n,
+        scores,
+        tree,
+        *,
+        share=False,
+        sample_mode=False,
+        vis_rows=None,
+        vis_embeds=None,
+        vis_count=0,
+    ):
         call, emb = self.g.launch, self.embedding
         call(
             "embed",
@@ -688,6 +862,17 @@ class Engine:
             self.x,
             self.layers[0].pre,
         )
+        if vis_count > 0:
+            call(
+                "scatter_vision_embed",
+                vis_count,
+                256,
+                vis_embeds,
+                vis_rows,
+                self.r,
+                self.x,
+                self.layers[0].pre,
+            )
         for i, l in enumerate(self.layers):
             gain = l.qkv(self.x, self.z, n) or P()
             call(
@@ -709,23 +894,64 @@ class Engine:
             elif self.grouped:
                 splits = DECODE_SPLITS
                 shared = share and not l.local and n % 4 == 0
-                call(
-                    "shared_global"
-                    if shared
-                    else "grouped_local"
-                    if l.local
-                    else "grouped_global",
-                    (2, n // 4, splits) if shared else (2, n, splits // 4),
-                    128,
-                    self.q,
-                    l.kv,
-                    self.attn,
-                    self.start,
-                    l.cap,
-                    n,
-                    splits,
-                    tree,
+                use_sparse = (
+                    shared
+                    and getattr(self, "sparse_global", False)
+                    and getattr(l, "bounds", None) is not None
                 )
+                if use_sparse:
+                    call(
+                        "screen_global_part",
+                        (2, 16, 1),
+                        512,
+                        self.q,
+                        l.bounds,
+                        self.screen_tmp,
+                        self.start,
+                        self.sparse_k_mid,
+                        round(self.sparse_rad_alpha * 1000),
+                    )
+                    call(
+                        "screen_global_merge",
+                        (2, 1, 1),
+                        512,
+                        self.screen_tmp,
+                        self.keep,
+                        self.start,
+                        self.sparse_k_mid,
+                    )
+                    call(
+                        "sparse_global",
+                        (2, n // 4, splits),
+                        128,
+                        self.q,
+                        l.kv,
+                        self.attn,
+                        self.start,
+                        l.cap,
+                        n,
+                        splits,
+                        tree,
+                        self.keep,
+                    )
+                else:
+                    call(
+                        "shared_global"
+                        if shared
+                        else "grouped_local"
+                        if l.local
+                        else "grouped_global",
+                        (2, n // 4, splits) if shared else (2, n, splits // 4),
+                        128,
+                        self.q,
+                        l.kv,
+                        self.attn,
+                        self.start,
+                        l.cap,
+                        n,
+                        splits,
+                        tree,
+                    )
                 call("merge16", 32 * n, 128, self.attn, self.z, self.a, splits, P())
             else:
                 kv = l.kv
@@ -774,11 +1000,23 @@ class Engine:
             self.head(
                 at(self.x, (n - scores) * D * 2), self.logits, scores, scores=True
             )
-            parts = self.g.repack[0]
-            call("greedy_parts", (64, scores, 1), 256, self.logits, parts)
-            call("greedy", scores, 32, parts, self.next)
+            if sample_mode:
+                call(
+                    "sample_rows",
+                    scores,
+                    512,
+                    self.logits,
+                    self.sample_cfg,
+                    self.sample_recent,
+                    self.next,
+                    self.sample_status,
+                )
+            else:
+                parts = self.g.repack[0]
+                call("greedy_parts", (64, scores, 1), 256, self.logits, parts)
+                call("greedy", scores, 32, parts, self.next)
 
-    def run(self, ids, offset, scores, layout=None):
+    def run(self, ids, offset, scores, layout=None, vis_rows=None, vis_embeds=None):
         n = len(ids)
         if (
             not 0 < n <= self.chunk
@@ -797,6 +1035,37 @@ class Engine:
                 raise ValueError("Expected a 16-node tree")
             self.inputs[17 : 17 + 272] = layout
             tree = self.layout
+
+        if vis_embeds is not None:
+            rows_arr = np.ascontiguousarray(vis_rows, dtype=np.int32)
+            emb_arr = np.ascontiguousarray(vis_embeds, dtype=np.uint16)
+            vis_count = int(rows_arr.shape[0])
+            if vis_count <= 0 or emb_arr.shape != (vis_count, TEXT_DIM):
+                raise ValueError("Invalid vision scatter payload")
+            rows_d = g.alloc_temp(rows_arr.nbytes)
+            emb_d = g.alloc_temp(emb_arr.nbytes)
+            try:
+                g.put(rows_arr, rows_d)
+                g.put(emb_arr, emb_d)
+                g.upload(self.inputs[: n + 1], self.start)
+                self.forward(
+                    n,
+                    scores,
+                    tree,
+                    vis_rows=rows_d,
+                    vis_embeds=emb_d,
+                    vis_count=vis_count,
+                )
+                if scores:
+                    g.download(self.next, self.predictions[:scores])
+                g.sync()
+                return self.predictions[:scores].tolist()
+            finally:
+                try:
+                    g.sync()
+                finally:
+                    g.free_temp(emb_d)
+                    g.free_temp(rows_d)
 
         # The graph owns both transfers. Always fence before reusing host
         # arrays, including prompt passes with no logits.
@@ -818,7 +1087,12 @@ class Engine:
 
     def numeric_argmax(self, grammar, row):
         logits = self.g.get(at(self.logits, row * VOCAB * 4), VOCAB, np.float32)
+        check_finite_logits(logits, "numeric_argmax")
         return grammar.select(logits)
+
+    def sample_row(self, sampler, row, recent=()):
+        logits = self.g.get(at(self.logits, row * VOCAB * 4), VOCAB, np.float32)
+        return sampler.select(logits, recent)
 
     def generate(
         self,
@@ -827,13 +1101,38 @@ class Engine:
         *,
         on_tokens=None,
         on_prefix=None,
+        stop_when=None,
+        sampling=None,
+        selective_prefill=None,
+        max_repeat_token=None,
         reuse=False,
         tools=False,
         concise=False,
+        images=None,
     ):
+        selective_applied = False
+        has_images = bool(images)
+        if (
+            not has_images
+            and selective_prefill is not None
+            and selective_prefill.enabled
+        ):
+            sel = select_prompt_tokens(prompt, selective_prefill)
+            if sel.applied:
+                prompt = sel.tokens
+                selective_applied = True
         if not prompt or limit <= 0 or len(prompt) + limit > self.ctx:
             raise ValueError("Prompt and generation must fit --ctx")
+        image_spans = find_image_spans(prompt) if has_images else ()
+        cache_prompt = (
+            build_cache_prompt(prompt, image_spans, images) if has_images else prompt
+        )
         start = time.perf_counter()
+        repeat_guard = RepeatTokenGuard(
+            max_repeat_token_limit() if max_repeat_token is None else max_repeat_token
+        )
+        phrase_guard = PhraseLoopGuard()
+        phrase_recovered = False
         grammar = NumberGrammar.for_prompt(self.number_vocab, prompt)
         budget = None
         transition = 0
@@ -844,19 +1143,19 @@ class Engine:
             and tuple(prompt[-3:]) == (200008, 200022, 140680)
         ):
             budget = AnswerBudget(limit, grammar is not None, concise)
-        cached = self.prefix_length(prompt) if reuse else 0
+        cached = self.prefix_length(cache_prompt) if reuse else 0
         host_action, host_bytes, host_ms = None, 0, 0
         edits = self.edit_cache
         if reuse and edits is not None and not cached:
             before = time.perf_counter()
-            cached, host_bytes = edits.restore(self, prompt)
+            cached, host_bytes = edits.restore(self, cache_prompt)
             if cached:
                 host_action = "edit"
                 host_ms = round((time.perf_counter() - before) * 1000, 2)
         if reuse and not host_action and getattr(self, "host_prefix", None) is not None:
             before = time.perf_counter()
             cached, host_action, host_bytes = self.host_prefix.swap(
-                self, prompt, cached
+                self, cache_prompt, cached
             )
             if host_action:
                 host_ms = round((time.perf_counter() - before) * 1000, 2)
@@ -871,23 +1170,111 @@ class Engine:
             else:
                 edits.windows.clear()
         written = len(prompt)
-        for i in range(cached, len(prompt), self.chunk):
-            ids = prompt[i : i + self.chunk]
-            last = i + len(ids) == len(prompt)
-            pred = self.run(ids, i, int(last))
-            if i + len(ids) in checkpoints:
-                edits.capture(self, i + len(ids))
-            if self.draft:
-                # The assistant only sees the trailing sliding window.
-                skip = min(len(ids), max(0, len(prompt) - 2048 - i))
-                if skip:
-                    floor = max(floor, i + skip)
-                if skip < len(ids):
-                    self.draft.commit(len(ids) - skip, skip)
+        block_kv = None if has_images else getattr(self, "block_kv", None)
+        assembled = False
+        vis_pos_map = None
+        vis_encoded = None
+        if has_images:
+            needed = [
+                (span, img)
+                for span, img in zip(image_spans, images)
+                if span[1] > cached
+            ]
+            if needed:
+                if self.g.lt is None:
+                    raise RuntimeError("cuBLASLt is required for vision encoding")
+                vis_encoded = self.vision.encode(
+                    self.g, self.g.lt, [img for _, img in needed]
+                )
+                vis_pos_map = []
+                cursor = 0
+                for (s, e), img in needed:
+                    vis_pos_map.append((s, e, cursor))
+                    cursor += img.num_tokens
+        if (
+            reuse
+            and not cached
+            and block_kv is not None
+            and block_kv.enabled
+            and len(prompt) > 2048 + block_kv.cfg.block_tokens
+        ):
+            usable_end = len(prompt) - 2048
+            plan = block_kv.plan_assembly(prompt[:usable_end])
+            if plan.copy_tokens > 0:
+                assembled = True
+                cached = plan.copy_tokens
+                floor = usable_end
+                if on_prefix is not None:
+                    on_prefix(cached)
+                segs = list(plan.segments)
+                if (
+                    segs
+                    and isinstance(segs[-1], ComputeSegment)
+                    and segs[-1].end == usable_end
+                ):
+                    segs[-1] = ComputeSegment(segs[-1].start, len(prompt))
+                else:
+                    segs.append(ComputeSegment(usable_end, len(prompt)))
+                for seg in segs:
+                    if isinstance(seg, CopySegment):
+                        block_kv.copy_segment_to_engine(self, seg)
+                    else:
+                        for i in range(seg.start, seg.end, self.chunk):
+                            ids = prompt[i : min(i + self.chunk, seg.end)]
+                            last = i + len(ids) == len(prompt)
+                            pred = self.run(ids, i, int(last))
+                            if self.draft:
+                                skip = min(len(ids), max(0, len(prompt) - 2048 - i))
+                                if skip:
+                                    floor = max(floor, i + skip)
+                                if skip < len(ids):
+                                    self.draft.commit(len(ids) - skip, skip)
+        if not assembled:
+            for i in range(cached, len(prompt), self.chunk):
+                ids = prompt[i : i + self.chunk]
+                last = i + len(ids) == len(prompt)
+                c_end = i + len(ids)
+                chunk_rows = chunk_embs = None
+                if vis_pos_map is not None:
+                    rows_parts = []
+                    embs_parts = []
+                    for s, e, base_idx in vis_pos_map:
+                        lo = max(s, i)
+                        hi = min(e, c_end)
+                        if lo < hi:
+                            rows_parts.append(np.arange(lo - i, hi - i, dtype=np.int32))
+                            embs_parts.append(
+                                vis_encoded[base_idx + (lo - s) : base_idx + (hi - s)]
+                            )
+                    if rows_parts:
+                        chunk_rows = np.concatenate(rows_parts, axis=0)
+                        chunk_embs = np.concatenate(embs_parts, axis=0)
+                if chunk_embs is not None:
+                    pred = self.run(
+                        ids, i, int(last), vis_rows=chunk_rows, vis_embeds=chunk_embs
+                    )
+                else:
+                    pred = self.run(ids, i, int(last))
+                if i + len(ids) in checkpoints:
+                    edits.capture(self, i + len(ids))
+                if self.draft:
+                    # The assistant only sees the trailing sliding window.
+                    skip = min(len(ids), max(0, len(prompt) - 2048 - i))
+                    if skip:
+                        floor = max(floor, i + skip)
+                    if skip < len(ids):
+                        self.draft.commit(len(ids) - skip, skip)
+        if reuse and block_kv is not None and block_kv.enabled:
+            block_kv.capture_from_engine(self, prompt)
+        if sampling is not None and pred[0] not in STOP:
+            pred[0] = self.sample_row(sampling, 0, ())
         if grammar and not grammar.consume(pred[0]):
             pred[0] = self.numeric_argmax(grammar, 0)
+        repeat_guard.observe(pred[0])
+        phrase_guard.observe(pred[0])
         first = time.perf_counter()
         out, pos, steps, proposed, accepted = [pred[0]], len(prompt), 0, 0, 0
+        self.sync_global_bounds(pos)
         if on_tokens:
             on_tokens(out)
         lookup = None
@@ -902,7 +1289,6 @@ class Engine:
         compact = bool(
             fused
             and native_head
-            and (pos <= 2048 or options.native_lookup)
             and self.draft.excluded
             and self.draft.excluded.isdisjoint(prompt)
             and out[0] not in self.draft.excluded
@@ -915,13 +1301,25 @@ class Engine:
         )
         if fused and limit > 2 and out[-1] not in STOP and pos + 16 <= self.ctx:
             self.draft.begin_tree(limit - 1, prompt if copy_tree else None)
-        while len(out) < limit and out[-1] not in STOP:
+        while (
+            len(out) < limit
+            and out[-1] not in STOP
+            and not repeat_guard.tripped
+            and not phrase_guard.tripped
+        ):
+            self.sync_global_bounds(pos)
+            # Stop between committed blocks so prefix reuse and accounting
+            # follow the normal completion path.
+            if stop_when is not None and stop_when(out):
+                break
             if budget and budget.pending:
                 # Re-evaluate the last anchor and overwrite any discarded KV
                 # suffix. Score the first real user token after all six markers.
                 transition = len(out)
                 batch = [out[-1], *_FINAL]
                 first_user = self.run(batch, pos, 1)[0]
+                if sampling is not None and first_user not in STOP:
+                    first_user = self.sample_row(sampling, 0, out[-128:])
                 if self.draft:
                     self.draft.commit(len(batch))
                 if grammar:
@@ -961,7 +1359,7 @@ class Engine:
 
                     lookup = PromptLookup(prompt)
                 if fused:
-                    on_device = native_head and pos <= 2048
+                    on_device = native_head and not copy_tree and lookup is None
                     candidate = tail = None
                     if copy_tree:
                         # Pass exactly 16 committed IDs before the anchor.
@@ -982,15 +1380,62 @@ class Engine:
                         else 16
                     )
                     widths[width] += 1
+                    gpu_sample = bool(
+                        sampling is not None
+                        and getattr(self, "sample_cfg", None) is not None
+                        and sampling.top_k <= 256
+                    )
+                    step_options = (
+                        options._replace(calibration=120)
+                        if sampling is not None
+                        and options.calibration == 0
+                        and 0.35 <= sampling.temperature <= 0.75
+                        else options
+                    )
+                    verify_kwargs = {
+                        "compact": use_compact,
+                        "width": width,
+                        "options": step_options,
+                    }
+                    if gpu_sample:
+                        verify_kwargs["sampling"] = sampling
+                        if sampling.repetition_penalty > 1.0:
+                            verify_kwargs["recent"] = out[-128:]
                     emitted = self.draft.verify_tree(
                         pos,
                         out[-1],
                         candidate,
                         tail,
-                        compact=use_compact,
-                        width=width,
-                        options=options,
+                        **verify_kwargs,
                     )
+                    if gpu_sample and emitted is None:
+                        # Rare degenerate flat-logit fallback: sample row 0 on CPU
+                        # and restart the speculative tree from that token.
+                        chosen = self.sample_row(sampling, 0, out[-128:])
+                        emitted = [chosen]
+                        remaining = limit - len(out) - len(emitted)
+                        if remaining and chosen not in STOP:
+                            self.draft.begin_tree(remaining)
+                    elif sampling is not None and not gpu_sample:
+                        # Speculative sampling over the verified tree path.
+                        # Matching samples keep full tree speed; a divergence
+                        # trims the speculative suffix just like grammar masking.
+                        tree_rows = self.g.get(self.path, len(emitted), np.int32)
+                        recent_window = list(out[-128:])
+                        for j, token in enumerate(emitted):
+                            chosen = self.sample_row(
+                                sampling, int(tree_rows[j]), recent_window[-128:]
+                            )
+                            if chosen != token:
+                                emitted = emitted[:j] + [chosen]
+                                remaining = limit - len(out) - len(emitted)
+                                if remaining and chosen not in STOP:
+                                    self.draft.begin_tree(remaining)
+                                break
+                            if chosen in STOP:
+                                emitted = emitted[: j + 1]
+                                break
+                            recent_window.append(chosen)
                     recent.append(len(emitted))
                     if (
                         budget
@@ -1022,6 +1467,22 @@ class Engine:
                     device_steps += int(on_device)
                     proposed += width - 1
                     accepted += len(emitted) - 1
+                    for j, token in enumerate(emitted):
+                        hit = repeat_guard.observe(token) or phrase_guard.observe(token)
+                        if hit:
+                            emitted = emitted[: j + 1]
+                            if (
+                                budget is not None
+                                and not budget.done
+                                and tuple((out + emitted)[:3]) == _SELF
+                                and 200007 not in out
+                                and 200007 not in emitted
+                            ):
+                                budget.done = budget.pending = True
+                                phrase_guard.reset()
+                                repeat_guard.reset()
+                                phrase_recovered = True
+                            break
                     out.extend(emitted)
                     pos += len(emitted)
                     if on_tokens:
@@ -1038,13 +1499,34 @@ class Engine:
             node = 0
             while node is not None:
                 path.append(node)
-                token = predictions[node]
+                token = (
+                    self.sample_row(sampling, node, out[-128:])
+                    if sampling is not None
+                    else predictions[node]
+                )
                 if grammar and not grammar.consume(token):
                     token = self.numeric_argmax(grammar, node)
                 if budget and not budget.done and len(out) + 1 >= budget.soft:
                     budget.clip(out, [token])
                 out.append(token)
-                if token in STOP or len(out) == limit or (budget and budget.pending):
+                hit = repeat_guard.observe(token) or phrase_guard.observe(token)
+                if hit and (
+                    budget is not None
+                    and not budget.done
+                    and tuple(out[:3]) == _SELF
+                    and 200007 not in out
+                ):
+                    budget.done = budget.pending = True
+                    phrase_guard.reset()
+                    repeat_guard.reset()
+                    phrase_recovered = True
+                    break
+                if (
+                    hit
+                    or token in STOP
+                    or len(out) == limit
+                    or (budget and budget.pending)
+                ):
                     break
                 if edges is not None:
                     node = edges.get((node, token))
@@ -1078,7 +1560,7 @@ class Engine:
                 on_tokens(out)
         self.g.sync()
         if reuse:
-            self.previous = tuple(prompt) + tuple(out[:-1])
+            self.previous = tuple(cache_prompt) + tuple(out[:-1])
             self.previous_draft = self.draft
             self.written = written
             self.draft_floor = floor
@@ -1115,6 +1597,11 @@ class Engine:
             "constrained_steps": grammar.reselections if grammar else 0,
             "answer_transition": transition,
             "concise": concise,
+            "repeat_breaker": repeat_guard.tripped or phrase_guard.tripped,
+            "phrase_recovered": phrase_recovered,
+            "sparse_global": bool(getattr(self, "sparse_global", False)),
+            "block_kv_assembled": assembled,
+            "selective_prefill": selective_applied,
         }
 
 

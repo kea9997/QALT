@@ -389,6 +389,255 @@ extern "C" __global__ void greedy(const u64* parts,int* ids){
     if(!threadIdx.x) ids[blockIdx.x]=key ? int(0xffffffffu-unsigned(key)) : 0;
 }
 
+__device__ __forceinline__ float glimmer_softcap(float x) {
+    constexpr float kMult = 0.19611613513818404f;
+    constexpr float kCap = 20.0f;
+    return kCap * tanhf((x * kMult) / kCap);
+}
+
+__device__ __forceinline__ u64 splitmix64(u64 x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+__device__ __forceinline__ void bitonic_sort_512_desc(u64* data, int t) {
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            int ixj = t ^ j;
+            if (ixj > t) {
+                bool desc = ((t & k) == 0);
+                u64 a = data[t], b = data[ixj];
+                if (desc ? (a < b) : (a > b)) {
+                    data[t] = b;
+                    data[ixj] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__device__ __forceinline__ unsigned float_order(float x) {
+    unsigned b = (x == 0.f) ? 0u : __float_as_uint(x);
+    return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+}
+
+// GPU softcapped top-k / top-p sampler with optional repetition penalty.
+// Exact 4-pass 8-bit MSB radix select handles arbitrary finite FP32 logits
+// (including sharp peaks, huge ranges, and ties) without range-fallback.
+// cfg: [0]=seed_lo, [1]=seed_hi, [2]=step, [3]=top_k, [4]=temp_bits,
+//      [5]=top_p_bits, [6]=rep_bits, [7]=recent_len
+// status[row]: 0=ok, 1=non_finite, 2=fallback
+extern "C" __global__ void sample_rows(
+    const float* __restrict__ logits,
+    const unsigned* __restrict__ cfg,
+    const int* __restrict__ recent,
+    int* __restrict__ ids,
+    int* __restrict__ status
+) {
+    constexpr int V = 202048;
+    constexpr int BINS = 512;
+
+    const int row = blockIdx.x;
+    const int t = threadIdx.x;
+    const int warp = t >> 5;
+    const float* row_logits = logits + row * V;
+
+    const u64 seed64 = u64(cfg[0]) | (u64(cfg[1]) << 32);
+    const unsigned step = cfg[2];
+    const int top_k = min(V, max(int(cfg[3]), 1));
+    const float temp = __uint_as_float(cfg[4]);
+    const float top_p = __uint_as_float(cfg[5]);
+    const float rep = __uint_as_float(cfg[6]);
+    const int recent_len = min(128, max(int(cfg[7]), 0));
+    const bool use_rep = (rep > 1.0f && recent_len > 0);
+    const int pool = use_rep ? min(V, max(top_k, 256)) : top_k;
+
+    if (pool > BINS || top_k > 256) {
+        if (t == 0) status[row] = 2;
+        return;
+    }
+
+    __shared__ unsigned s_whist[16][256];
+    __shared__ unsigned s_prefix;
+    __shared__ unsigned s_mask;
+    __shared__ int s_need;
+    __shared__ int s_bad;
+    __shared__ int s_n_gt;
+    __shared__ int s_n_eq;
+    __shared__ int s_recent[128];
+    __shared__ u64 s_cand[BINS];
+    __shared__ double s_vals[256];
+    __shared__ double s_probs[256];
+
+    if (t < recent_len) s_recent[t] = recent[t];
+    s_cand[t] = 0ULL;
+    if (t == 0) {
+        s_prefix = 0u;
+        s_mask = 0u;
+        s_need = pool;
+        s_bad = 0;
+        s_n_gt = 0;
+        s_n_eq = 0;
+    }
+    __syncthreads();
+
+    // 4-pass MSB-to-LSB 8-bit radix select for the exact pool-th largest float.
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        const unsigned pfx = s_prefix;
+        const unsigned msk = s_mask;
+
+        for (int b = t; b < 16 * 256; b += BINS) {
+            (&s_whist[0][0])[b] = 0u;
+        }
+        __syncthreads();
+
+        int local_bad = 0;
+        for (int i = t; i < V; i += BINS) {
+            float v = row_logits[i];
+            if (pass == 0 && !isfinite(v)) {
+                local_bad = 1;
+                continue;
+            }
+            unsigned ord = float_order(v);
+            if ((ord & msk) == pfx) {
+                atomicAdd(&s_whist[warp][(ord >> shift) & 255u], 1u);
+            }
+        }
+        if (pass == 0 && __syncthreads_or(local_bad)) {
+            if (t == 0) status[row] = 1;
+            return;
+        }
+        __syncthreads();
+
+        if (t < 256) {
+            unsigned sum = 0u;
+            #pragma unroll
+            for (int w = 0; w < 16; ++w) sum += s_whist[w][t];
+            s_whist[0][t] = sum;
+        }
+        __syncthreads();
+
+        if (t == 0) {
+            int rem = s_need;
+            for (int b = 255; b >= 0; --b) {
+                int cnt = int(s_whist[0][b]);
+                if (cnt >= rem) {
+                    s_prefix = pfx | (unsigned(b) << shift);
+                    s_mask = msk | (0xffu << shift);
+                    s_need = rem;
+                    break;
+                }
+                rem -= cnt;
+            }
+        }
+        __syncthreads();
+    }
+
+    const unsigned thresh_ord = s_prefix;
+
+    // Single gather pass: strictly-above fills from 0 upward (< pool),
+    // exact ties fill from BINS-1 downward (up to pool slots total).
+    for (int i = t; i < V; i += BINS) {
+        float v = row_logits[i];
+        unsigned ord = float_order(v);
+        if (ord > thresh_ord) {
+            int pos = atomicAdd(&s_n_gt, 1);
+            if (pos < pool) {
+                s_cand[pos] = token_key(glimmer_softcap(v), unsigned(i));
+            }
+        } else if (ord == thresh_ord) {
+            int pos = atomicAdd(&s_n_eq, 1);
+            if (pos < pool) {
+                s_cand[BINS - 1 - pos] = token_key(glimmer_softcap(v), unsigned(i));
+            }
+        }
+    }
+    __syncthreads();
+
+    bitonic_sort_512_desc(s_cand, t);
+
+    if (use_rep) {
+        if (t < pool) {
+            unsigned tok_id = 0xffffffffu - unsigned(s_cand[t]);
+            float sc = glimmer_softcap(row_logits[tok_id]);
+            for (int r = 0; r < recent_len; ++r) {
+                if (int(tok_id) == s_recent[r]) {
+                    sc = (sc > 0.0f) ? (sc / rep) : (sc * rep);
+                    break;
+                }
+            }
+            s_cand[t] = token_key(sc, tok_id);
+        } else {
+            s_cand[t] = 0ULL;
+        }
+        __syncthreads();
+        bitonic_sort_512_desc(s_cand, t);
+    }
+
+    if (t == 0) {
+        const int k = min(top_k, 256);
+        for (int i = 0; i < k; ++i) {
+            unsigned tok_id = 0xffffffffu - unsigned(s_cand[i]);
+            double val = double(row_logits[tok_id]) * 0.19611613513818404;
+            val = 20.0 * tanh(val / 20.0);
+            if (use_rep) {
+                for (int r = 0; r < recent_len; ++r) {
+                    if (int(tok_id) == s_recent[r]) {
+                        val = (val > 0.0) ? (val / double(rep)) : (val * double(rep));
+                        break;
+                    }
+                }
+            }
+            s_vals[i] = val;
+        }
+        double v0 = s_vals[0];
+        double sum = 0.0;
+        double inv_t = 1.0 / double(temp);
+        for (int i = 0; i < k; ++i) {
+            double p = exp((s_vals[i] - v0) * inv_t);
+            s_probs[i] = p;
+            sum += p;
+        }
+        double inv_sum = 1.0 / sum;
+        int cutoff = k;
+        if (top_p < 1.0f) {
+            double cdf = 0.0;
+            for (int i = 0; i < k; ++i) {
+                double p = s_probs[i] * inv_sum;
+                s_probs[i] = p;
+                cdf += p;
+                if (cdf >= double(top_p)) {
+                    cutoff = i + 1;
+                    break;
+                }
+            }
+            double keep = 0.0;
+            for (int i = 0; i < cutoff; ++i) keep += s_probs[i];
+            inv_sum = 1.0 / keep;
+        } else {
+            for (int i = 0; i < k; ++i) s_probs[i] *= inv_sum;
+            inv_sum = 1.0;
+        }
+        u64 rng = splitmix64(seed64 ^ (u64(step) * 0xd6e8feb86659fd93ULL) ^ (u64(row) * 0x9e3779b97f4a7c15ULL));
+        double u = double(rng >> 11) * (1.0 / 9007199254740992.0);
+        double cdf = 0.0;
+        int chosen_idx = cutoff - 1;
+        for (int i = 0; i < cutoff; ++i) {
+            cdf += s_probs[i] * inv_sum;
+            if (cdf > u) {
+                chosen_idx = i;
+                break;
+            }
+        }
+        ids[row] = int(0xffffffffu - unsigned(s_cand[chosen_idx]));
+        status[row] = 0;
+    }
+}
+
 // DFlash-2. Use the five target taps only for committed prefix K/V.
 // Apply the per-token cuBLASLt gain to the draft's long FC and KV
 // projections. Both widths are multiples of 512, even on partial chunks.
@@ -1232,10 +1481,10 @@ __device__ __forceinline__ void mac16(float *c,uint4 a,uint2 b) {
 // Grouped decode packs the 16 query heads of one KV group together.
 // Each tree node sees exactly the same logical key order as standalone
 // greedy decoding, even when several siblings share a rotary position.
-template<bool Local, bool Draft, bool Grouped=false,bool Share=false>
+template<bool Local, bool Draft, bool Grouped=false, bool Share=false, bool Sparse=false>
 __device__ __forceinline__ void stripes(const unsigned* q,const u8* kv,float* tmp,
                                     const int* start,int cap,int rows,int splits,
-                                    const int* tree=nullptr) {
+                                    const int* tree=nullptr,const int* keep=nullptr) {
     int lane=threadIdx.x%32, g=lane/4,t=lane%4;
     int h=blockIdx.x, r0=blockIdx.y*16, part=blockIdx.z*4+threadIdx.x/32;
     int beg=*start+r0, end=min(*start+rows,beg+16);
@@ -1261,7 +1510,23 @@ __device__ __forceinline__ void stripes(const unsigned* q,const u8* kv,float* tm
     __shared__ __align__(16) unsigned common[Share?2:1][Share?16:1][Share?72:1];
     auto sm=sh[threadIdx.x/32];
     float acc[16][4]={}, high[2]={-1.e30f,-1.e30f}, denom[2]={};
-    for(int base=(first/16+part)*16;base<end;base+=16*splits) {
+    int sp_kept = Sparse ? keep[blockIdx.x * 256] : -1;
+    int sp_on = Sparse && sp_kept >= 0;
+    int sp_keep_tiles = sp_on ? sp_kept * 4 : 0;
+    int sp_tail_tile = sp_on ? ((*start >> 6) * 4) : 0;
+    int sp_end_tiles = (end + 15) >> 4;
+    int sp_tail_tiles = sp_on ? max(0, sp_end_tiles - sp_tail_tile) : 0;
+    int sp_total = sp_on ? (sp_keep_tiles + sp_tail_tiles) : 0;
+    int loop_beg = sp_on ? part : (first / 16 + part);
+    int loop_end = sp_on ? sp_total : sp_end_tiles;
+    int loop_step = splits;
+    for(int ti=loop_beg; ti<loop_end; ti+=loop_step) {
+        int base = sp_on
+            ? (ti < sp_keep_tiles
+                ? ((keep[blockIdx.x * 256 + 1 + (ti >> 2)] << 6) | ((ti & 3) << 4))
+                : ((sp_tail_tile + (ti - sp_keep_tiles)) << 4))
+            : (ti << 4);
+        if(base >= end) continue;
         float score[2][4]={};
         // Only full tiles before the root are common to all four rows.
         // Their iteration counts are identical even for different tree depths.
@@ -1269,8 +1534,16 @@ __device__ __forceinline__ void stripes(const unsigned* q,const u8* kv,float* tm
         if constexpr(Share) {
             if(shared_tile){
                 __syncthreads();
-                int next=base+16*splits;
-                if(next+16<=*start && threadIdx.x<80){
+                int next_ti=ti+loop_step;
+                int next=-1;
+                if(next_ti<loop_end){
+                    next = sp_on
+                        ? (next_ti < sp_keep_tiles
+                            ? ((keep[blockIdx.x * 256 + 1 + (next_ti >> 2)] << 6) | ((next_ti & 3) << 4))
+                            : ((sp_tail_tile + (next_ti - sp_keep_tiles)) << 4))
+                        : (next_ti << 4);
+                }
+                if(next>=0 && next+16<=*start && threadIdx.x<80){
                     int tid=threadIdx.x;
                     const u8* address=tid<64 ? kv+(next+tid/4)*256+h*4+(tid%2)*32+(tid%4)/2*128
                                             : kv+cap*256+(next+tid-64)*32;
@@ -1407,6 +1680,196 @@ GROUPED(grouped_global,false)
 extern "C" __global__ void shared_global(const unsigned* q,const u8* kv,float* tmp,
         const int* start,int cap,int rows,int splits,const int* tree){
     stripes<false,false,true,true>(q,kv,tmp,start,cap,rows,splits,tree);
+}
+extern "C" __global__ void sparse_global(const unsigned* q,const u8* kv,float* tmp,
+        const int* start,int cap,int rows,int splits,const int* tree,const int* keep){
+    stripes<false,false,true,true,true>(q,kv,tmp,start,cap,rows,splits,tree,keep);
+}
+
+// Compute per-64-token block exact center/radius bounds for global NoPE K vectors.
+// bounds layout: [blk][kvh (2)][center(128) | radius(128)] in BF16 (1024 B/block).
+extern "C" __global__ void update_global_bounds(const u8* kv, u16* bounds, int cap,
+        int blk_lo, int blk_hi) {
+    int kvh = blockIdx.x;
+    int blk = blk_lo + blockIdx.y;
+    if (blk >= blk_hi) return;
+    int d = threadIdx.x;
+    int b_off = blk * 64;
+    const u8* scales = kv + cap * 256;
+    float lo = 1.e30f, hi = -1.e30f;
+    #pragma unroll 4
+    for (int t = 0; t < 64; t++) {
+        int slot = b_off + t;
+        int elem = (slot * 4 + kvh) * 128 + d;
+        float s = e4(scales[elem >> 4]);
+        u8 byte = kv[elem >> 1];
+        float v = bf(rb(e2(byte >> ((elem & 1) * 4)) * s));
+        lo = fminf(lo, v);
+        hi = fmaxf(hi, v);
+    }
+    int dst = ((blk * 2 + kvh) * 2) * 128 + d;
+    bounds[dst] = rb(0.5f * (lo + hi));
+    bounds[dst + 128] = rb(0.5f * (hi - lo));
+}
+
+// Pass 1 of DS_SM86-style parallel exact-bound block screening:
+// 16 splits per KV head (32 CTAs total), 16 warps per CTA (1 warp per query head).
+// Zero __syncthreads() inside the scan loop; bounds broadcast from L1/L2 cache.
+extern "C" __global__ void screen_global_part(const u16* q, const u16* bounds,
+        unsigned* tmp, const int* start, int k_mid, int rad_milli) {
+    constexpr int SINK = 4;
+    constexpr int TAIL = 32;
+    int kvh = blockIdx.x;
+    int split = blockIdx.y;
+    int committed = *start;
+    int n_blks = committed >> 6;
+    if (k_mid <= 0 || n_blks < SINK + TAIL + k_mid + 32 || n_blks > 4096) return;
+
+    float rad_alpha = rad_milli * 0.001f;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int qh = kvh * 16 + warp;
+    const uint2* qptr = (const uint2*)(q + qh * 128);
+    uint2 qp = qptr[lane];
+    u16 qraw[4] = {u16(qp.x), u16(qp.x >> 16), u16(qp.y), u16(qp.y >> 16)};
+    float qv[4], aqv[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        qv[i] = bf(qraw[i]);
+        aqv[i] = fabsf(qv[i]) * rad_alpha;
+    }
+
+    float ls[16];
+    int lb[16];
+    #pragma unroll
+    for (int i = 0; i < 16; i++) { ls[i] = -1.e30f; lb[i] = -1; }
+    float min_v = -1.e30f;
+    int min_p = 0;
+    int mid_end = n_blks - TAIL;
+
+    for (int b = SINK + split; b < mid_end; b += 16) {
+        const uint2* bptr = (const uint2*)(bounds + ((b * 2 + kvh) * 2) * 128);
+        uint2 cp = bptr[lane];
+        uint2 rp = bptr[lane + 32];
+        float sc = 0.f;
+        sc += qv[0] * bf(u16(cp.x))       + aqv[0] * bf(u16(rp.x));
+        sc += qv[1] * bf(u16(cp.x >> 16)) + aqv[1] * bf(u16(rp.x >> 16));
+        sc += qv[2] * bf(u16(cp.y))       + aqv[2] * bf(u16(rp.y));
+        sc += qv[3] * bf(u16(cp.y >> 16)) + aqv[3] * bf(u16(rp.y >> 16));
+        sc = sum32(sc);
+        if (lane == 0 && sc > min_v) {
+            ls[min_p] = sc;
+            lb[min_p] = b;
+            min_v = ls[0];
+            min_p = 0;
+            #pragma unroll
+            for (int i = 1; i < 16; i++) {
+                if (ls[i] < min_v) { min_v = ls[i]; min_p = i; }
+            }
+        }
+    }
+    if (lane == 0) {
+        float* part_s = (float*)tmp;
+        int* part_b = (int*)(tmp + 8192);
+        int base = (qh * 16 + split) * 16;
+        #pragma unroll
+        for (int i = 0; i < 16; i++) {
+            part_s[base + i] = ls[i];
+            part_b[base + i] = lb[i];
+        }
+    }
+}
+
+// Pass 2: each warp reduces 256 candidates (16 splits x 16) to exact Top-16 for its head,
+// then thread 0 builds the fair round-robin + +-1 neighbor bitset (Sink 4 + k_mid + Tail 32).
+extern "C" __global__ void screen_global_merge(const unsigned* tmp, int* keep,
+        const int* start, int k_mid) {
+    constexpr int SINK = 4;
+    constexpr int TAIL = 32;
+    int kvh = blockIdx.x;
+    int committed = *start;
+    int n_blks = committed >> 6;
+    int* out = keep + kvh * 256;
+    if (k_mid <= 0 || n_blks < SINK + TAIL + k_mid + 32 || n_blks > 4096) {
+        if (threadIdx.x == 0) out[0] = -1;
+        return;
+    }
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int qh = kvh * 16 + warp;
+    const float* part_s = (const float*)tmp + qh * 256;
+    const int* part_b = (const int*)(tmp + 8192) + qh * 256;
+
+    float vs[8];
+    int vb[8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++) {
+        int idx = lane + i * 32;
+        vs[i] = part_s[idx];
+        vb[i] = part_b[idx];
+    }
+    __shared__ int top_b[16][16];
+    for (int r = 0; r < 16; r++) {
+        float best_s = vs[0];
+        int best_slot = 0;
+        #pragma unroll
+        for (int i = 1; i < 8; i++) {
+            if (vs[i] > best_s) { best_s = vs[i]; best_slot = i; }
+        }
+        int best_lane = lane;
+        int best_blk = vb[best_slot];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ps = __shfl_xor_sync(0xffffffffu, best_s, off);
+            int pl = __shfl_xor_sync(0xffffffffu, best_lane, off);
+            int pb = __shfl_xor_sync(0xffffffffu, best_blk, off);
+            if (ps > best_s || (ps == best_s && pl < best_lane)) {
+                best_s = ps; best_lane = pl; best_blk = pb;
+            }
+        }
+        if (lane == 0) top_b[warp][r] = (best_s > -1.e29f) ? best_blk : -1;
+        if (lane == best_lane) vs[best_slot] = -1.e30f;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int mid_end = n_blks - TAIL;
+        unsigned sel[128];
+        int words = (n_blks + 31) >> 5;
+        for (int i = 0; i < words; i++) sel[i] = 0u;
+        auto mark = [&](int blk) {
+            if (blk >= 0 && blk < n_blks) {
+                unsigned bit = 1u << (blk & 31);
+                if (!(sel[blk >> 5] & bit)) {
+                    sel[blk >> 5] |= bit;
+                    return 1;
+                }
+            }
+            return 0;
+        };
+        for (int b = 0; b < SINK; b++) mark(b);
+        for (int b = mid_end; b < n_blks; b++) mark(b);
+        int mid_added = 0;
+        int cap_mid = k_mid > (255 - SINK - TAIL) ? (255 - SINK - TAIL) : k_mid;
+        for (int r = 0; r < 16 && mid_added < cap_mid; r++) {
+            for (int h = 0; h < 16 && mid_added < cap_mid; h++) {
+                int b = top_b[h][r];
+                if (b < SINK || b >= mid_end) continue;
+                mid_added += mark(b);
+                if (r <= 1 && mid_added < cap_mid) {
+                    if (b - 1 >= SINK) mid_added += mark(b - 1);
+                    if (mid_added < cap_mid && b + 1 < mid_end) mid_added += mark(b + 1);
+                }
+            }
+        }
+        int count = 0;
+        for (int b = 0; b < n_blks && count < 255; b++) {
+            if (sel[b >> 5] & (1u << (b & 31))) {
+                out[1 + count] = b;
+                count++;
+            }
+        }
+        out[0] = count;
+    }
 }
 
 template<int S>
@@ -1768,5 +2231,268 @@ extern "C" __global__ void panels16(const unsigned* q,const uint4* panels,u16* o
                 ((unsigned*)out)[row*2048+col/2]=bf2(x,y);
             }
         }
+    }
+}
+
+
+// ---------- On-demand Muse Glimmer 1.5 Vision Encoder kernels ----------
+// Appended cleanly so no existing text/decode kernel is altered.
+
+__device__ inline float e4_signed(u8 x) {
+    unsigned sign = (x & 0x80u) << 24;
+    unsigned mag = x & 0x7fu;
+    float v = mag < 8u ? mag * (1.f / 512.f) : __uint_as_float((mag + 960u) << 20);
+    return __uint_as_float(__float_as_uint(v) | sign);
+}
+
+__device__ inline float ue8m0(u8 s) {
+    return s == 0 ? ldexpf(1.f, -127) : __uint_as_float(unsigned(s) << 23);
+}
+
+// Dequantize MXFP8 (E4M3FN signed + per-32 UE8M0 scale_inv) to BF16.
+extern "C" __global__ void unpack_mxfp8(const u8* w, const u8* scale_inv,
+                                        u16* out, int rows, int cols) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * cols;
+    if (idx >= total) return;
+    int r = idx / cols;
+    int c = idx - r * cols;
+    float s = ue8m0(scale_inv[r * (cols / 32) + (c / 32)]);
+    out[idx] = rb(e4_signed(w[idx]) * s);
+}
+
+// Standard affine LayerNorm with eps=1e-5 for the vision tower (dim multiple of 256 or arbitrary).
+extern "C" __global__ void vision_layernorm(const u16* x, const u16* weight,
+                                            const u16* bias, u16* out, int dim) {
+    int row = blockIdx.x;
+    int t = threadIdx.x;
+    int wid = t >> 5, lane = t & 31;
+    const u16* xr = x + (size_t)row * dim;
+    u16* yr = out + (size_t)row * dim;
+
+    float sum = 0.f;
+    for (int i = t; i < dim; i += 256) sum += bf(xr[i]);
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1)
+        sum += __shfl_xor_sync(0xffffffff, sum, mask);
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = sum;
+    __syncthreads();
+    float mean = 0.f;
+    if (wid == 0) {
+        float v = lane < 8 ? sm[lane] : 0.f;
+        #pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1)
+            v += __shfl_xor_sync(0xffffffff, v, mask);
+        sm[0] = v / (float)dim;
+    }
+    __syncthreads();
+    mean = sm[0];
+
+    float var = 0.f;
+    for (int i = t; i < dim; i += 256) {
+        float d = bf(xr[i]) - mean;
+        var += d * d;
+    }
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1)
+        var += __shfl_xor_sync(0xffffffff, var, mask);
+    if (lane == 0) sm[wid] = var;
+    __syncthreads();
+    if (wid == 0) {
+        float v = lane < 8 ? sm[lane] : 0.f;
+        #pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1)
+            v += __shfl_xor_sync(0xffffffff, v, mask);
+        sm[0] = rsqrtf(v / (float)dim + 1.e-5f);
+    }
+    __syncthreads();
+    float inv_std = sm[0];
+    for (int i = t; i < dim; i += 256) {
+        float v = (bf(xr[i]) - mean) * inv_std;
+        yr[i] = rb(v * bf(weight[i]) + bf(bias[i]));
+    }
+}
+
+// Gather rows src[idx[r], :] -> dst[r, :].
+extern "C" __global__ void vision_gather(const u16* src, const int* idx,
+                                         u16* dst, int n, int dim) {
+    int row = blockIdx.x;
+    if (row >= n) return;
+    int srow = idx[row];
+    const u16* s = src + (size_t)srow * dim;
+    u16* d = dst + (size_t)row * dim;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) d[i] = s[i];
+}
+
+// Add Q/K/V biases and apply 2D axial RoPE (rotate_half) on Q and K.
+// Grid: (n, 16, 1), block: 48 (head_dim=96).
+extern "C" __global__ void vision_bias_rope(u16* q, u16* k, u16* v,
+                                            const u16* qb, const u16* kb, const u16* vb,
+                                            const float* cos_tbl, const float* sin_tbl,
+                                            int n) {
+    int row = blockIdx.x;
+    int head = blockIdx.y;
+    int j = threadIdx.x;
+    if (row >= n || j >= 48) return;
+    size_t base = (size_t)row * 1536 + head * 96;
+    int b0 = head * 96 + j;
+    int b1 = b0 + 48;
+    float q0 = bf(q[base + j]) + bf(qb[b0]);
+    float q1 = bf(q[base + j + 48]) + bf(qb[b1]);
+    float k0 = bf(k[base + j]) + bf(kb[b0]);
+    float k1 = bf(k[base + j + 48]) + bf(kb[b1]);
+    size_t rbase = (size_t)row * 96;
+    float c0 = cos_tbl[rbase + j], s0 = sin_tbl[rbase + j];
+    float c1 = cos_tbl[rbase + j + 48], s1 = sin_tbl[rbase + j + 48];
+    q[base + j] = rb(q0 * c0 - q1 * s0);
+    q[base + j + 48] = rb(q1 * c1 + q0 * s1);
+    k[base + j] = rb(k0 * c0 - k1 * s0);
+    k[base + j + 48] = rb(k1 * c1 + k0 * s1);
+    v[base + j] = rb(bf(v[base + j]) + bf(vb[b0]));
+    v[base + j + 48] = rb(bf(v[base + j + 48]) + bf(vb[b1]));
+}
+
+// Non-causal segmented multi-head attention (16 heads, head_dim=96).
+// Grid: (n, 16, 1) to respect CUDA gridDim.y <= 65535; block: 128 (4 warps).
+extern "C" __global__ void vision_attn(const u16* q, const u16* k, const u16* v,
+                                       u16* out, const int* seg_start, const int* seg_end,
+                                       int n) {
+    int row = blockIdx.x;
+    int head = blockIdx.y;
+    if (row >= n) return;
+    int t = threadIdx.x;
+    int wid = t >> 5, lane = t & 31;
+    size_t qbase = (size_t)row * 1536 + head * 96;
+    float q0 = bf(q[qbase + lane]);
+    float q1 = bf(q[qbase + lane + 32]);
+    float q2 = bf(q[qbase + lane + 64]);
+
+    float m = -1.e30f, l = 0.f;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+    int s0 = seg_start[row];
+    int s1 = seg_end[row];
+    const float scale = 0.10206207261596575f; // 1 / sqrt(96)
+
+    for (int ki = s0 + wid; ki < s1; ki += 4) {
+        size_t kbase = (size_t)ki * 1536 + head * 96;
+        float dot = q0 * bf(k[kbase + lane])
+                  + q1 * bf(k[kbase + lane + 32])
+                  + q2 * bf(k[kbase + lane + 64]);
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1)
+            dot += __shfl_xor_sync(0xffffffff, dot, mask);
+        float sc = dot * scale;
+        float m_new = fmaxf(m, sc);
+        float p_old = l > 0.f ? __expf(m - m_new) : 0.f;
+        float p_cur = __expf(sc - m_new);
+        l = l * p_old + p_cur;
+        a0 = a0 * p_old + p_cur * bf(v[kbase + lane]);
+        a1 = a1 * p_old + p_cur * bf(v[kbase + lane + 32]);
+        a2 = a2 * p_old + p_cur * bf(v[kbase + lane + 64]);
+        m = m_new;
+    }
+
+    __shared__ float sm_m[4], sm_l[4], sm_a[4][96];
+    if (lane == 0) {
+        sm_m[wid] = m;
+        sm_l[wid] = l;
+    }
+    sm_a[wid][lane] = a0;
+    sm_a[wid][lane + 32] = a1;
+    sm_a[wid][lane + 64] = a2;
+    __syncthreads();
+
+    if (wid == 0) {
+        float m_all = -1.e30f;
+        #pragma unroll
+        for (int w = 0; w < 4; w++)
+            if (sm_l[w] > 0.f) m_all = fmaxf(m_all, sm_m[w]);
+        float l_all = 0.f;
+        float o0 = 0.f, o1 = 0.f, o2 = 0.f;
+        #pragma unroll
+        for (int w = 0; w < 4; w++) {
+            if (sm_l[w] > 0.f) {
+                float wk = __expf(sm_m[w] - m_all);
+                l_all += sm_l[w] * wk;
+                o0 += sm_a[w][lane] * wk;
+                o1 += sm_a[w][lane + 32] * wk;
+                o2 += sm_a[w][lane + 64] * wk;
+            }
+        }
+        float inv_l = l_all > 0.f ? 1.f / l_all : 0.f;
+        out[qbase + lane] = rb(o0 * inv_l);
+        out[qbase + lane + 32] = rb(o1 * inv_l);
+        out[qbase + lane + 64] = rb(o2 * inv_l);
+    }
+}
+
+extern "C" __global__ void vision_add_bias_residual(const u16* y, const u16* bias,
+                                                    u16* x, int total, int dim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    float v = bf(x[i]) + bf(y[i]) + (bias ? bf(bias[i % dim]) : 0.f);
+    x[i] = rb(v);
+}
+
+extern "C" __global__ void vision_bias_gelu(u16* x, const u16* bias,
+                                            int total, int dim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    float v = bf(x[i]) + (bias ? bf(bias[i % dim]) : 0.f);
+    x[i] = rb(0.5f * v * (1.f + erff(v * 0.7071067811865475f)));
+}
+
+// Weightless RMSNorm (perception_emb_norm) matching MuseGlimmerRMSNorm(eps=1e-5, with_scale=False).
+extern "C" __global__ void vision_rmsnorm(u16* x, int dim) {
+    int row = blockIdx.x;
+    int t = threadIdx.x;
+    int wid = t >> 5, lane = t & 31;
+    u16* xr = x + (size_t)row * dim;
+    float ss = 0.f;
+    for (int i = t; i < dim; i += 256) {
+        float v = bf(xr[i]);
+        ss += v * v;
+    }
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1)
+        ss += __shfl_xor_sync(0xffffffff, ss, mask);
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float v = lane < 8 ? sm[lane] : 0.f;
+        #pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1)
+            v += __shfl_xor_sync(0xffffffff, v, mask);
+        sm[0] = rsqrtf(v / (float)dim + 1.e-5f);
+    }
+    __syncthreads();
+    float z = sm[0];
+    for (int i = t; i < dim; i += 256) xr[i] = rb(bf(xr[i]) * z);
+}
+
+// Overwrite residual and pre-normed input x at vision token rows inside a prefill chunk.
+// Grid: num_vis, block: 256 (D = 6656 = 26 * 256).
+extern "C" __global__ void scatter_vision_embed(const u16* vis_embeds, const int* vis_rows,
+                                                float* residual, u16* x, const float* pre) {
+    int idx = blockIdx.x;
+    int row = vis_rows[idx];
+    int t = threadIdx.x;
+    float v[26], ss = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 26; j++) {
+        int i = t + j * 256;
+        float a = bf(vis_embeds[(size_t)idx * 6656 + i]);
+        v[j] = a;
+        ss += a * a;
+    }
+    float u = pre ? inv(ss, 1.e-5f) : 1.f;
+    #pragma unroll
+    for (int j = 0; j < 26; j++) {
+        int i = t + j * 256;
+        size_t p = (size_t)row * 6656 + i;
+        residual[p] = v[j];
+        if (pre) x[p] = rb(v[j] * u * pre[i]);
     }
 }

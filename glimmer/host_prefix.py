@@ -1,13 +1,16 @@
 """Volatile engine-local KV snapshots for interrupted and edited conversations."""
 
 import ctypes as C
+import os
 import sys
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
 
 MIN_TOKENS = 16384
 MAX_BYTES = 1280 << 20
+DEFAULT_BUDGET_MIB = 4096
 
 
 def reusable(previous, prompt, written, cap, draft_floor):
@@ -60,49 +63,76 @@ class Snapshot:
 
 
 class HostPrefix:
-    """Bounded to one CPU copy. No GPU addresses escape their owning engine."""
+    """Multi-slot LRU host RAM KV prefix cache. No GPU addresses escape their owning engine."""
 
-    def __init__(self):
-        self.saved = None
+    def __init__(self, budget_bytes=None):
+        if budget_bytes is None:
+            raw = os.environ.get("QALT_HOST_PREFIX_MIB")
+            mib = DEFAULT_BUDGET_MIB
+            if raw:
+                try:
+                    mib = max(0, int(raw.strip()))
+                except ValueError:
+                    pass
+            budget_bytes = mib << 20
+        self.budget_bytes = max(0, int(budget_bytes))
+        self.slots = deque()
+        self.used_bytes = 0
 
-    def swap(self, engine, prompt, cached):
-        old = self.saved
-        if old is not None and old.draft is not engine.draft:
-            self.saved = old = None
-        if old is not None and min(len(prompt) - 1, len(old.tokens)) >= max(
-            MIN_TOKENS, cached + 4096
-        ):
-            hit = reusable(
-                old.tokens, prompt, old.written, engine.layers[0].cap, old.floor
-            )
-            if hit >= max(MIN_TOKENS, cached + 4096):
-                # Invalidate the live prefix before the first destructive write.
-                # The next prefill rebuilds the tail from the first differing ID.
-                engine.clear_prefix()
-                for ptr, block in old.blocks:
-                    engine.g.put(block, ptr)
-                engine.g.sync()
-                engine.draft_floor = old.floor
-                return hit, "restore", old.size
+    @property
+    def saved(self):
+        return self.slots[-1] if self.slots else None
+
+    @saved.setter
+    def saved(self, value):
+        self.slots.clear()
+        self.used_bytes = 0
+        if value is not None:
+            self.slots.append(value)
+            self.used_bytes = value.size
+
+    def _drop_mismatched_draft(self, draft):
+        kept = deque()
+        used = 0
+        for slot in self.slots:
+            if slot.draft is draft:
+                kept.append(slot)
+                used += slot.size
+        self.slots = kept
+        self.used_bytes = used
+
+    def _archive_live(self, engine):
         count = len(engine.previous)
         if (
-            cached
+            self.budget_bytes == 0
             or count < MIN_TOKENS
             or engine.previous_draft is not engine.draft
-            or (old is not None and count <= len(old.tokens))
         ):
-            return cached, None, 0
+            return 0
+        # Avoid re-archiving an exact duplicate already in RAM.
+        for idx, slot in enumerate(self.slots):
+            if (
+                slot.tokens == engine.previous
+                and slot.written == engine.written
+                and slot.floor == engine.draft_floor
+            ):
+                del self.slots[idx]
+                self.slots.append(slot)
+                return 0
         spans = list(regions(engine, count))
         size = sum(n for _, n in spans)
-        if not enough_memory(size):
-            return cached, None, 0
-        self.saved = old = None
+        if size > self.budget_bytes or not enough_memory(size):
+            return 0
+        while self.slots and self.used_bytes + size > self.budget_bytes:
+            old = self.slots.popleft()
+            self.used_bytes = max(0, self.used_bytes - old.size)
+        if self.used_bytes + size > self.budget_bytes:
+            return 0
         try:
-            # Use ordinary host memory, freed immediately on restore or reset.
             blocks = [(p, engine.g.get(p, n, np.uint8)) for p, n in spans]
         except MemoryError:
-            return cached, None, 0
-        self.saved = Snapshot(
+            return 0
+        snap = Snapshot(
             engine.previous,
             engine.written,
             engine.draft_floor,
@@ -110,7 +140,46 @@ class HostPrefix:
             blocks,
             size,
         )
-        return cached, "save", size
+        self.slots.append(snap)
+        self.used_bytes += size
+        return size
+
+    def swap(self, engine, prompt, cached):
+        self._drop_mismatched_draft(engine.draft)
+        min_hit = max(MIN_TOKENS, cached + 4096)
+        cap = engine.layers[0].cap
+        best_idx = None
+        best_hit = 0
+        for idx, slot in enumerate(self.slots):
+            if min(len(prompt) - 1, len(slot.tokens)) < min_hit:
+                continue
+            hit = reusable(slot.tokens, prompt, slot.written, cap, slot.floor)
+            # Break ties in favor of the most recently used (higher index) slot.
+            if hit >= min_hit and hit >= best_hit:
+                best_hit = hit
+                best_idx = idx
+        if best_idx is not None:
+            chosen = self.slots[best_idx]
+            del self.slots[best_idx]
+            self.used_bytes = max(0, self.used_bytes - chosen.size)
+            # Archive the displaced live GPU prefix if eligible before overwriting GPU KV.
+            if cached == 0:
+                self._archive_live(engine)
+            # Invalidate the live prefix before the first destructive GPU write.
+            if getattr(engine, "edit_cache", None) is not None:
+                engine.edit_cache.windows.clear()
+            engine._clear_active()
+            for ptr, block in chosen.blocks:
+                engine.g.put(block, ptr)
+            engine.g.sync()
+            engine.draft_floor = chosen.floor
+            return best_hit, "restore", chosen.size
+        if cached:
+            return cached, None, 0
+        size = self._archive_live(engine)
+        if size:
+            return cached, "save", size
+        return cached, None, 0
 
 
 class EditCheckpoints:

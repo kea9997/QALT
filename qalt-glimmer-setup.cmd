@@ -27,7 +27,7 @@ if not exist ".venv\Scripts\python.exe" (
 )
 set "v=.venv\Scripts\python.exe"
 "%v%" -c "import sys;sys.exit(sys.version_info[:2]!=(3,13) or sys.prefix==sys.base_prefix)" || goto :venv
-"%v%" -m pip install --only-binary=:all: numpy==2.5.5 safetensors==0.8.0 transformers==5.27.1 tokenizers==0.23.3 jinja2==3.1.6 regex==2026.12.19 nvidia-cuda-nvrtc==13.2.78 nvidia-cublas==13.4.1.3 || goto :failed
+"%v%" -m pip install --only-binary=:all: numpy==2.5.5 safetensors==0.8.0 transformers==5.27.1 tokenizers==0.23.3 jinja2==3.1.6 regex==2026.12.19 pillow==13.0.0 nvidia-cuda-nvrtc==13.2.78 nvidia-cublas==13.4.1.3 || goto :failed
 "%v%" -X utf8 -c "from glimmer.sm120 import GPU; from glimmer.lt_fp4 import Lt; g=GPU(); g.lt=Lt(g); g.close()" || goto :failed
 if /i "%~1"=="--prepare" goto :done
 "%v%" -X utf8 -m glimmer.download_nvfp4 || goto :failed

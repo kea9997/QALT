@@ -6,22 +6,46 @@
 
 [![Glimmer](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml) [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
 
-[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.8.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.8.0)
+[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [Truth 200 1위 (#68)](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.9.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.9.0)
 
 ## RTX 5090 Laptop 한 장에서 Muse Glimmer 1.5 30B 실행
 
-Windows에서 VRAM 24GB로 30B 모델을 실행합니다. QALT는 CUDA, NVFP4 가중치, DFlash-2 추측 디코딩을 사용합니다. 터미널에서 바로 대화하거나 [스트리밍 API](docs/G16.md#local-chat-api)로 로컬 클라이언트를 연결하세요. RTX 3090 두 장을 쓴다면 아래의 미스트랄 나노 95B 안내를 참고하세요.
+**[Truth Benchmark 200](https://yunjingyu.github.io/TruthBenchmark-Results/)에서 `Muse-Glimmer-1.5`(30B) 단독 1위 · 전체 모델 공동 2위(`184/200 · 92.00%`, 한도 초과 `0`, 루프 `0`)를 달성했습니다.** Windows 24GB 노트북 GPU 한 장에서 CUDA, NVFP4 가중치, 적응형 DFlash-2 추측 디코딩, 최대 **262K 문맥**, **131K 출력 한도**, **상주 VRAM 0 MiB 온디맨드 로컬 비전**을 지원합니다. RTX 3090 두 장을 쓴다면 아래의 미스트랄 나노 95B 안내를 참고하세요.
 
-**[Windows 소스 패키지 받기](https://github.com/kea9997/QALT/releases/download/v1.8.0/QALT-Glimmer-v1.8.0-Windows.zip)** · [프롬프트 100개 비교](https://kea9997.github.io/QALT/?lang=ko&suite=v180#results) · [내 GPU 실측 공유하기](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
+**[Windows 소스 패키지 받기 (v1.9.0)](https://github.com/kea9997/QALT/releases/download/v1.9.0/QALT-Glimmer-v1.9.0-Windows.zip)** · [공식 리더보드](https://yunjingyu.github.io/TruthBenchmark-Results/) · [Truth 200 #68 기록](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [원본 Gist](https://gist.github.com/kea9997/54f61a9f715088707cef333b1d41fa2d) · [내 GPU 실측 공유하기](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
 
-ZIP을 풀고 해당 폴더에서 다음 명령을 실행하세요. Windows용 64비트 Python 3.13과 py 실행기, CUDA 13 호환 드라이버, 디스크 여유 공간 약 25GB가 필요합니다. 설치 도구가 GPU를 확인한 뒤 [모델 두 개](docs/G16.md#windows-single-gpu-nvfp4) 약 19.3GB를 받을지 묻습니다. 다음부터는 마지막 명령만 실행하세요.
+| Truth Benchmark 200 (#68) · 단일 RTX 5090 Laptop 24GB | 결과 | 핵심 강점 |
+|---|---:|---|
+| **종합 점수** | **184 / 200 (92.00%)** | **30B 단독 1위** · 전체 공동 2위 · `limits=0`, `loops=0` |
+| **영역별 점수** | 수학 **50/50** · IFEval **49/50** | 과학 **45/50 (90%)** · 코딩 **40/50 (80%)** |
+| **디코드 속도** | 평균 **185.74 tok/s** | 가중 평균 **169.63 tok/s** · 최고 **296.87 tok/s** · `1.58M` 토큰 (단문 채팅 `~266 tok/s`) |
+| **프리필 속도** | **2,400–2,850+ tok/s** | Dense 글로벌 어텐션 기본값 · 262K 문맥 · `131K` 최대 출력 |
+| **온디맨드 로컬 비전** | 상주 VRAM **0 MiB** | 50레이어 SM120 ViT · 텍스트 디코드 손실 **0%** · OpenAI `image_url` 호환 |
+
+RTX 5090 Laptop(24GB, SM120, AC 전원)에서 `bf16-first`, Dense 글로벌 어텐션, `T=0.5`, `top_p=0.95`, 적응형 DFlash-2(`cal=120`), `max_tokens=98,304`, `AnswerBudget` 4,096 예약 설정으로 실측했습니다. 이전 65K 한도에서 잘렸던 코딩 문항(`Q84` 95,834토큰, `Q85` 69,931토큰)도 모두 자연 통과했습니다. 세부 설정과 재현 안내는 [docs/G16.md](docs/G16.md#glimmer-v190-highlights--truth-benchmark-200-68)에서 확인할 수 있습니다.
+
+### 2줄로 끝나는 Windows 빠른 설치
+
+ZIP을 풀고 해당 폴더에서 아래 두 명령만 실행하세요. Windows용 64비트 Python 3.13과 `py` 실행기, CUDA 13 호환 드라이버, 디스크 여유 공간 약 25GB가 필요합니다. 설치 도구가 GPU와 의존성(비전용 `pillow==13.0.0` 포함)을 확인한 뒤 [모델 두 개](docs/G16.md#windows-single-gpu-nvfp4) 약 19.3GB 다운로드 여부를 묻습니다. 다음부터는 마지막 명령만 실행하면 됩니다.
 
 ```powershell
 .\qalt-glimmer-setup.cmd
 .\qalt-glimmer.cmd
 ```
 
-**v1.8.0은 100개 요청에서 모두 한 번에 답변을 마쳤습니다.** 정답이 정해진 19개도 모두 맞혔습니다. 새 [Glimmer 대시보드](docs/G16.md#glimmer-dashboard)에서 최근 100건과 모델 로드 이후의 누적 속도를 확인할 수 있습니다. 긴 대화를 전환하거나 중간을 고치면 일치하는 구간을 RAM에서 복원합니다.
+**Hermes, Cline, Cursor, Open WebUI, DeepSeek Harness**에 연결하려면 한 줄로 OpenAI 호환 API와 한영 대시보드를 함께 띄우세요.
+
+```powershell
+$env:QALT_API_KEY = & .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+.\.venv\Scripts\python.exe -X utf8 -m glimmer.local_api --port 18090 --idle 300 --dashboard-port 8089
+```
+
+엔드포인트: `http://127.0.0.1:18090/v1` · 모델 ID: `muse-glimmer-1.5-30b-nvfp4` · 대시보드: `http://127.0.0.1:8089/` (텍스트, SSE 스트리밍, 도구 호출, OpenAI `image_url` 이미지 입력 지원).
+
+짧은 첫 질문은 `.\qalt-glimmer.cmd --chat --effort low --limit 256`으로 시험하세요. 기본 실행은 `xhigh`이며 최대 8,192토큰입니다. 업그레이드할 때는 먼저 공유 서버를 종료하고 새 폴더에서 압축을 푼 뒤 기존 `models`를 재사용할 수 있습니다.
+
+<details>
+<summary>이전 v1.8.0 100문항 간결 모드 회귀 검사 결과</summary>
 
 | RTX 5090 Laptop 24GB · 100문항 | 종합 디코드 | 총 시간 | 자연 종료 | 정답 검사 |
 |---|---:|---:|---:|---:|
@@ -30,9 +54,9 @@ ZIP을 풀고 해당 폴더에서 다음 명령을 실행하세요. Windows용 6
 
 12월 23일 같은 디코더로 두 설정을 교차 측정했습니다. 사용자 질문과 192·256토큰 한도는 같고, 9건의 시스템 지시가 바뀌었습니다. 나머지 91건의 출력 토큰은 모두 일치했습니다. 생성량은 12,203개에서 11,817개로 줄었습니다. 2.1% 향상에는 답변 구성의 영향이 포함됩니다. 자연 종료는 정답을 보장하지 않습니다.
 
-짧은 첫 질문은 `.\qalt-glimmer.cmd --chat --effort low --limit 256`으로 시험하세요. 기본 실행은 `xhigh`이며 최대 8,192토큰입니다. 업그레이드할 때는 먼저 공유 서버를 종료하고 새 폴더에서 압축을 푼 뒤 기존 `models`를 재사용할 수 있습니다.
+</details>
 
-[누적 결과 CSV](docs/glimmer-v180.csv) · [측정 조건과 재현 방법](docs/G16.md#glimmer-v180-results) · [기존 v1.7.0 결과](docs/G16.md#glimmer-v170-results) · [이전 Basalt 비교](docs/G16.md#streaming-nvfp4-mlp-weights)
+[프롬프트 100개 비교](https://kea9997.github.io/QALT/?lang=ko&suite=v180#results) · [누적 결과 CSV](docs/glimmer-v180.csv) · [측정 조건과 재현 방법](docs/G16.md#glimmer-v180-results) · [기존 v1.7.0 결과](docs/G16.md#glimmer-v170-results) · [이전 Basalt 비교](docs/G16.md#streaming-nvfp4-mlp-weights)
 
 ## 미스트랄 나노 95B · RTX 3090 두 장에서 256K
 

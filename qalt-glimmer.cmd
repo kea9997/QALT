@@ -8,10 +8,13 @@ if not exist ".venv\Scripts\python.exe" (
   popd
   exit /b 1
 )
+set "QALT_VENV=%CD%\.venv"
+set "QALT_HOST=.venv\Scripts\python.exe"
+if exist "bin\QALT.exe" set "QALT_HOST=bin\QALT.exe"
 if "%~1"=="" (
-  ".venv\Scripts\python.exe" -X utf8 -m glimmer.nvfp4 --assistant --ctx 262144 --chat
+  "%QALT_HOST%" -X utf8 -m glimmer.nvfp4 --assistant --ctx 262144 --chat
 ) else (
-  ".venv\Scripts\python.exe" -X utf8 -m glimmer.nvfp4 --assistant --ctx 262144 %*
+  "%QALT_HOST%" -X utf8 -m glimmer.nvfp4 --assistant --ctx 262144 %*
 )
 set "rc=%ERRORLEVEL%"
 popd

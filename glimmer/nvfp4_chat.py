@@ -46,6 +46,20 @@ class TextTokenizer:
         def fail(msg):
             raise ValueError(msg)
 
+        def tojson(
+            x, ensure_ascii=False, indent=None, separators=None, sort_keys=False
+        ):
+            # Match Hugging Face apply_chat_template: preserve UTF-8, key order
+            # and raw punctuation instead of Jinja's HTML-safe ASCII escaping.
+            return json.dumps(
+                x,
+                ensure_ascii=ensure_ascii,
+                indent=indent,
+                separators=separators,
+                sort_keys=sort_keys,
+            )
+
+        env.filters["tojson"] = tojson
         env.globals.update(strftime_now=time.strftime, raise_exception=fail)
         self.template = env.from_string(template)
 
@@ -287,6 +301,24 @@ def concise_instruction(text, *, compact_formats=True):
     return _BRIEF + (_DATA if data else "")
 
 
+def _expand_image_placeholders(text, image_token_counts):
+    if not image_token_counts:
+        return text
+    marker = "<|patch|>"
+    parts = text.split(marker)
+    if len(parts) - 1 != len(image_token_counts):
+        raise ValueError(
+            f"Image placeholder mismatch: template has {len(parts) - 1}, got {len(image_token_counts)}"
+        )
+    out = [parts[0]]
+    for count, tail in zip(image_token_counts, parts[1:]):
+        if type(count) is not int or count <= 0:
+            raise ValueError("Invalid image token count")
+        out.append(f"<|image_start|>{marker * count}<|image_end|>")
+        out.append(tail)
+    return "".join(out)
+
+
 def prepare_request(
     tok,
     messages,
@@ -297,11 +329,14 @@ def prepare_request(
     tools=None,
     ctx=None,
     compact_formats=True,
+    image_token_counts=None,
 ):
     """Render once for normal requests. Leave custom systems and tools untouched."""
+    has_images = bool(image_token_counts)
     short = (
         concise
         and not tools
+        and not has_images
         and effort == "low"
         and 128 <= limit <= 256
         and len(messages) == 1
@@ -321,6 +356,13 @@ def prepare_request(
         )
         if ctx is None or len(ids) + limit <= ctx:
             return ids, True
+    if has_images:
+        rendered = tok.apply_chat_template(
+            messages, tools=tools, reasoning_effort=effort, tokenize=False
+        )
+        return tok.encode(
+            _expand_image_placeholders(rendered, image_token_counts)
+        ), False
     return tok.apply_chat_template(
         messages, tools=tools, reasoning_effort=effort, tokenize=True
     ), False

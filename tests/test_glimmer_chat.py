@@ -18,15 +18,384 @@ from glimmer.local_api import (
     LocalServer,
     MissingAnswer,
     StreamText,
+    ToolLoop,
+    build_timings,
     generation_error,
     normalize,
+    resolve_sampling,
     response_parts,
+    response_reasoning,
+    validate_recovery,
 )
-from glimmer.nvfp4 import STOP
+from glimmer.nvfp4 import STOP, Sampler
 from glimmer.nvfp4_chat import interact, prepare_chat, ui
+from glimmer.reasoning import MAX_LIMIT
 
 
 class ChatTests(unittest.TestCase):
+    def test_search_loop_only_inside_an_unfinished_search(self):
+        tok = Mock()
+        partial = (
+            ' to=grep<|message|><atem:function_calls>\n<atem:invoke name="grep">\n'
+            '<atem:parameter name="pattern">x'
+        )
+        tail = list(range(18)) * 32
+        tok.decode.return_value = partial
+        detector = ToolLoop(tok, 8192, {"grep": {}})
+        self.assertFalse(detector(tail[:500]))
+        self.assertTrue(detector(tail))
+        self.assertEqual(detector.recipient, "grep")
+        self.assertFalse(ToolLoop(tok, 700, {"grep": {}})(tail))
+        self.assertFalse(ToolLoop(tok, 8192, {"grep": {}})(tail + [99]))
+        for other in (
+            partial.replace("grep", "pwsh"),
+            partial.replace("to=grep", "to=user"),
+            partial + "</atem:parameter></atem:invoke>",
+            partial + "<|eom|>" + partial,
+        ):
+            tok.decode.return_value = other
+            self.assertFalse(ToolLoop(tok, 8192, {"grep": {}})(tail))
+
+    def test_tool_loop_private_preamble_and_period_four(self):
+        tok = Mock()
+        tools = {"todo_write": {}, "pwsh": {}}
+        raw = (
+            ' to=todo_write<|message|><atem:function_calls><atem:invoke name="todo_write">'
+            '<atem:parameter name="todos">['
+        )
+        tail = [2, 3, 5, 7] * 128
+        for pre in ("", " to=self<|message|>plan<|eom|><|start|>assistant"):
+            tok.decode.return_value = pre + raw
+            guard = ToolLoop(tok, 8192, tools)
+            self.assertTrue(guard(tail))
+            self.assertEqual(guard.recipient, "todo_write")
+        for other in (
+            raw.replace("todo_write", "unknown"),
+            raw.replace("to=todo_write", "to=user"),
+            raw + "</atem:parameter>",
+            " to=user<|message|>answer<|eom|><|start|>assistant" + raw,
+            raw.replace('name="todo_write"', 'name="pwsh"'),
+        ):
+            tok.decode.return_value = other
+            self.assertFalse(ToolLoop(tok, 8192, tools)(tail * 2))
+        tok.decode.return_value = raw.replace("todo_write", "pwsh")
+        self.assertFalse(ToolLoop(tok, 8192, tools)(tail))
+        self.assertTrue(ToolLoop(tok, 8192, tools)(list(range(18)) * 60))
+
+    def test_tool_loop_handles_search_files_doubled_names_and_private_loops(self):
+        tok = Mock()
+        tools = {"search_files": {}, "glob": {}, "terminal": {}}
+        for name, target in (
+            ("search_files", "search_files"),
+            ("glob", "glob"),
+            ("search_files.search_files", "search_files"),
+        ):
+            tok.decode.return_value = (
+                f' to={name}<|message|><atem:function_calls><atem:invoke name="{name}">'
+                '<atem:parameter name="pattern">loop'
+            )
+            guard = ToolLoop(tok, 8192, tools)
+            self.assertTrue(guard(list(range(96)) * 6))
+            self.assertEqual(guard.recipient, target)
+            validate_recovery(
+                target,
+                [{"function": {"name": target, "arguments": '{"pattern": "ok"}'}}],
+            )
+        tok.decode.return_value = (
+            " to=terminal.terminal<|message|><atem:function_calls>"
+            '<atem:invoke name="terminal.terminal"><atem:parameter name="command">x'
+        )
+        guard = ToolLoop(tok, 8192, tools)
+        self.assertFalse(guard([1, 2, 3, 4] * 128))
+        self.assertTrue(guard([1, 2, 3, 4] * 256))
+        self.assertEqual(guard.recipient, "terminal")
+        tok.decode.return_value = " to=self<|message|>thinking"
+        guard = ToolLoop(tok, 8192, tools)
+        self.assertFalse(guard([1, 2, 3, 4] * 128))
+        self.assertTrue(guard([1, 2, 3, 4] * 256))
+        self.assertEqual(guard.recipient, "self")
+
+    def test_text_tokenizer_tojson_preserves_utf8_punctuation_and_key_order(self):
+        import tempfile
+        from pathlib import Path
+
+        from glimmer.nvfp4_chat import TextTokenizer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tokenizer.json").write_text("{}", encoding="utf8")
+            (root / "tokenizer_config.json").write_text(
+                json.dumps({"bos_token": "<bos>", "eos_token": "<eos>"}),
+                encoding="utf8",
+            )
+            (root / "chat_template.jinja").write_text(
+                "{{ messages[0].content | tojson }}|{{ tools[0].parameters | tojson }}",
+                encoding="utf8",
+            )
+            with patch("glimmer.nvfp4_chat.text_tokenizer"):
+                tok = TextTokenizer(root)
+            rendered = tok.apply_chat_template(
+                [{"role": "user", "content": "다운로드 & 검증 <OK> '한글'"}],
+                tools=[{"parameters": {"type": "object", "properties": {"a": 1}}}],
+                reasoning_effort="xhigh",
+                tokenize=False,
+            )
+        self.assertEqual(
+            rendered,
+            '"다운로드 & 검증 <OK> \'한글\'"|{"type": "object", "properties": {"a": 1}}',
+        )
+        self.assertNotIn("\\u", rendered)
+
+    def test_tool_loop_catches_incrementing_counter_loops(self):
+        tok = Mock()
+        # Tokens 100..255 represent ASCII digit counters; 1..7 represent template tokens.
+        tok.decode.side_effect = lambda ids: (
+            str(ids[0] - 100)
+            if len(ids) == 1 and ids[0] >= 100
+            else (
+                "x"
+                if len(ids) == 1
+                else (
+                    " to=terminal<|message|><atem:function_calls>"
+                    '<atem:invoke name="terminal"><atem:parameter name="command">list'
+                )
+            )
+        )
+        seq = []
+        for i in range(150):
+            seq.extend([1, 2, 3, 100 + i, 4, 5, 6, 7])
+        guard = ToolLoop(tok, 8192, {"terminal": {}})
+        self.assertFalse(guard(seq[:512]))
+        self.assertTrue(guard(seq))
+        self.assertEqual(guard.recipient, "terminal")
+
+    def test_resolve_sampling_defaults_and_validation(self):
+        self.assertIsNone(resolve_sampling({}, False))
+        self.assertIsNone(resolve_sampling({"temperature": 0}, True))
+        self.assertIsNone(resolve_sampling({"temperature": 0.0}, False))
+        tool_default = resolve_sampling({}, True)
+        self.assertIsInstance(tool_default, Sampler)
+        self.assertEqual(tool_default.temperature, 0.6)
+        self.assertEqual(tool_default.top_p, 0.95)
+        self.assertEqual(tool_default.top_k, 64)
+        self.assertEqual(tool_default.repetition_penalty, 1.05)
+        custom = resolve_sampling(
+            {"temperature": 1.0, "top_p": 0.9, "top_k": 32, "seed": 7}, False
+        )
+        self.assertIsInstance(custom, Sampler)
+        self.assertEqual(
+            (custom.temperature, custom.top_p, custom.top_k), (1.0, 0.9, 32)
+        )
+        for bad in (
+            {"temperature": -0.1},
+            {"temperature": 2.5},
+            {"temperature": True},
+            {"top_p": 0.0},
+            {"top_p": 1.5},
+            {"top_k": 0},
+            {"repetition_penalty": 0.9},
+            {"seed": "7"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                resolve_sampling(bad, False)
+
+    def test_sampler_softcap_and_speculative_tree_sampling(self):
+        import numpy as np
+
+        from glimmer.nvfp4 import VOCAB, Engine, P
+
+        raw = np.full(VOCAB, -100.0, dtype=np.float32)
+        raw[11] = 150.0
+        raw[22] = 148.0
+        s1 = Sampler(
+            temperature=0.8, top_p=0.95, top_k=64, repetition_penalty=1.0, seed=42
+        )
+        s2 = Sampler(
+            temperature=0.8, top_p=0.95, top_k=64, repetition_penalty=1.0, seed=42
+        )
+        picks1 = [s1.select(raw) for _ in range(20)]
+        picks2 = [s2.select(raw) for _ in range(20)]
+        self.assertEqual(picks1, picks2)
+        self.assertEqual(set(picks1), {11, 22})
+        # Repetition penalty demotes a repeated token when logits are close.
+        rp = Sampler(
+            temperature=0.05, top_p=1.0, top_k=2, repetition_penalty=1.2, seed=1
+        )
+        self.assertEqual(rp.select(raw, recent=[11]), 22)
+
+        # Speculative tree sampling keeps matching tokens and trims on divergence.
+        e = Engine.__new__(Engine)
+        e.g = Mock(allocated=0)
+        e.g.get.return_value = np.array([0, 3, 5], dtype=np.int32)
+        e.ctx = e.chunk = 4096
+        e.native_attention = e.grouped = e.graphs = e.tree = e.prompt_lookup = True
+        e.path = P(1000)
+        e.draft = Mock(excluded=frozenset())
+        e.draft.verify_tree.side_effect = [[30, 40, 50], [STOP[0]]]
+        e.run = Mock(return_value=[20])
+        e.sample_row = Mock(side_effect=[20, 30, 99, STOP[0]])
+        e.clear_prefix()
+        out, _ = e.generate([10], 8, reuse=True, sampling=s1)
+        self.assertEqual(out, [20, 30, 99, STOP[0]])
+        self.assertEqual(e.draft.verify_tree.call_args_list[-1].args[:2], (3, 99))
+        self.assertEqual(e.draft.begin_tree.call_args.args, (5,))
+        self.assertEqual(e.previous, (10, 20, 30, 99))
+
+    def test_recovered_todos_are_complete_and_cannot_switch_tools(self):
+        def calls(name, todos):
+            return [
+                {"function": {"name": name, "arguments": json.dumps({"todos": todos})}}
+            ]
+
+        item = {"content": "Check", "status": "pending"}
+        valid = calls("todo_write", [item])
+        validate_recovery("todo_write", valid)
+        for bad in (
+            calls("pwsh", [item]),
+            valid * 2,
+            calls("todo_write", []),
+            calls("todo_write", [{"content": "missing"}]),
+            calls("todo_write", [dict(item, status="unknown")]),
+            calls("todo_write", [dict(item, content=" ")]),
+        ):
+            with self.assertRaises(InvalidToolCall):
+                validate_recovery("todo_write", bad)
+
+    def test_search_recovery_is_bounded_and_does_not_dispatch_partial_arguments(self):
+        schema = {"parameters": {"properties": {"pattern": {"type": "string"}}}}
+        functions = {"grep": schema, "pwsh": schema}
+        tail = list(range(18)) * 32
+        partial = (
+            ' to=grep<|message|><atem:function_calls><atem:invoke name="grep">'
+            '<atem:parameter name="pattern">DISCARD'
+        )
+        good = (
+            "PRIVATE<|eom|><|start|>assistant to=grep<|message|>"
+            '<atem:function_calls><atem:invoke name="grep">'
+            '<atem:parameter name="pattern">safe</atem:parameter>'
+            "</atem:invoke></atem:function_calls><|eot|>"
+        )
+        for replacement, streaming in (
+            (good, False),
+            (good.replace("grep", "pwsh"), False),
+            (good, True),
+        ):
+            request_limit = 8192 if streaming else 1024
+            rt = Mock()
+            rt.load.return_value.previous = ()
+            rt.tok.encode.return_value = [328, 19669, 200023]
+            rt.tok.decode.side_effect = lambda ids, reply=replacement: (
+                partial if len(ids) > 3 else reply
+            )
+            handler = Mock(monitor=None, streaming=False)
+
+            def generate(ids, limit, original=request_limit, **opts):
+                guard = opts.get("stop_when")
+                if ids == [1, 2]:
+                    self.assertTrue(guard(tail))
+                    out = tail
+                else:
+                    self.assertEqual(ids, [1, 2, 328, 19669, 200023])
+                    self.assertEqual(limit, original - len(tail) - 3)
+                    out = [100, STOP[0]]
+                opts["on_tokens"](out)
+                return out, {
+                    "cached": 0,
+                    "tg": 1,
+                    "steps": 1,
+                    "proposed": 1,
+                    "accepted": 1,
+                    "lookup_steps": 0,
+                    "fused_steps": 0,
+                    "verify_widths": {16: 1},
+                    "prefill_s": 0.1,
+                    "decode_s": 0.5,
+                }
+
+            rt.load.return_value.generate.side_effect = generate
+            req = {"stream": streaming, "stream_options": {"include_usage": True}}
+            args = (handler, rt, [1, 2], functions, request_limit, req, False)
+            if streaming:
+                # DSH consumes SSE. Exercise both incremental callbacks before
+                # the recovered recipient has been validated.
+                with patch("glimmer.local_api.time.monotonic", side_effect=[0, 1, 2]):
+                    Handler.complete(*args)
+                events = [c.args[0] for c in handler.event.call_args_list]
+                self.assertIsNone(events[-1])
+                self.assertEqual(
+                    events[-2]["usage"]["completion_tokens"], len(tail) + 5
+                )
+                choices = [event["choices"][0] for event in events[:-2]]
+                self.assertEqual(choices[-1]["finish_reason"], "tool_calls")
+                calls = [tc for c in choices for tc in c["delta"].get("tool_calls", [])]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["function"]["name"], "grep")
+                arguments = json.loads(calls[0]["function"]["arguments"])
+                self.assertEqual(arguments, {"pattern": "safe"})
+                self.assertNotIn("PRIVATE", str(events))
+                self.assertNotIn("DISCARD", str(events))
+            elif replacement == good:
+                Handler.complete(*args)
+                body = handler.reply.call_args.args[1]
+                self.assertEqual(body["usage"]["completion_tokens"], len(tail) + 5)
+                self.assertNotIn("PRIVATE", str(body))
+                self.assertNotIn("DISCARD", str(body))
+                self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls")
+            else:
+                with self.assertRaises(InvalidToolCall):
+                    Handler.complete(*args)
+                handler.reply.assert_not_called()
+            self.assertEqual(rt.load.return_value.generate.call_count, 2)
+
+    def test_repeated_todo_loop_falls_back_to_text_only_within_limit(self):
+        rt = Mock()
+        rt.load.return_value.previous = ()
+        rt.tok.encode.side_effect = [[1, 2, 3], [4, 5, 6]]
+        partial = (
+            ' to=todo_write<|message|><atem:function_calls><atem:invoke name="todo_write">'
+            '<atem:parameter name="todos">['
+        )
+        rt.tok.decode.side_effect = [
+            partial,
+            "private<|eom|><|start|>assistant" + partial,
+            "Stopped safely.<|eot|>",
+        ]
+        handler = Mock(monitor=None, streaming=False)
+        tail = [1, 2, 3, 4] * 128
+
+        def generate(ids, limit, **opts):
+            guard = opts.get("stop_when")
+            if guard:
+                self.assertTrue(guard(tail))
+                out = tail
+            else:
+                self.assertEqual(ids, [9, 4, 5, 6])
+                self.assertEqual(limit, 2048 - 2 * (512 + 3))
+                out = [100, STOP[0]]
+            return out, {
+                "cached": 0,
+                "tg": 1,
+                "steps": 1,
+                "proposed": 1,
+                "accepted": 1,
+                "lookup_steps": 0,
+                "fused_steps": 0,
+                "verify_widths": {16: 1},
+                "prefill_s": 0.1,
+                "decode_s": 0.5,
+            }
+
+        rt.load.return_value.generate.side_effect = generate
+        Handler.complete(handler, rt, [9], {"todo_write": {}}, 2048, {}, False)
+        body = handler.reply.call_args.args[1]
+        choice = body["choices"][0]
+        self.assertEqual(choice["finish_reason"], "stop")
+        self.assertEqual(
+            choice["message"], {"role": "assistant", "content": "Stopped safely."}
+        )
+        self.assertEqual(body["usage"]["completion_tokens"], 1032)
+        self.assertEqual(rt.load.return_value.generate.call_count, 3)
+
     def test_stream_utf8_and_private_tool_frames(self):
         tok = Mock()
         tok.decode.side_effect = lambda ids: bytes(ids).decode("utf8", "replace")
@@ -44,6 +413,53 @@ class ChatTests(unittest.TestCase):
         self.assertLess(
             sum(len(c.args[0]) for c in tok.decode.call_args_list), 2 * len(encoded)
         )
+
+    def test_reasoning_content_streaming_and_timings(self):
+        tok = Mock()
+        tok.decode.side_effect = lambda ids: bytes(ids).decode("utf8", "replace")
+        stream = StreamText(tok)
+        raw = (
+            " to=self<|message|>생각 중<|eom|>"
+            "<|start|>assistant to=user<|message|>정답 70"
+        ).encode()
+        seen_r = ""
+        seen_v = ""
+        for i in range(1, len(raw) + 1):
+            r, v = stream.parts(raw[:i])
+            if r is not None:
+                self.assertTrue("생각 중".startswith(r))
+                seen_r = r
+            if v is not None:
+                self.assertTrue("정답 70".startswith(v))
+                seen_v = v
+        self.assertEqual(seen_r, "생각 중")
+        self.assertEqual(seen_v, "정답 70")
+        self.assertEqual(response_reasoning(raw.decode()), "생각 중")
+        self.assertEqual(
+            response_reasoning(" to=self<|message|>abc<|eo", complete=False), "abc"
+        )
+        timings = build_timings(
+            {
+                "prompt": 200,
+                "cached": 50,
+                "prefill_s": 0.1,
+                "generated": 100,
+                "decode_s": 0.5,
+                "pp": 1500.0,
+                "tg": 198.0,
+                "proposed": 300,
+                "accepted": 80,
+                "steps": 20,
+                "ttft": 0.1,
+            }
+        )
+        self.assertEqual(timings["prompt_n"], 150)
+        self.assertEqual(timings["cache_n"], 50)
+        self.assertEqual(timings["predicted_per_second"], 198.0)
+        self.assertEqual(timings["draft_n"], 300)
+        self.assertEqual(timings["draft_n_accepted"], 80)
+        self.assertEqual(timings["verify_rounds"], 20)
+        self.assertEqual(timings["ttft_ms"], 100.0)
 
     def test_generation_errors_do_not_trigger_context_recovery(self):
         for exc, code in (
@@ -116,6 +532,19 @@ class ChatTests(unittest.TestCase):
             block = budget.clip(prefix, [9] * limit)
             self.assertEqual(len(block) + len(prefix), keep)
             self.assertTrue(budget.pending)
+        for limit, numeric, hard in (
+            (4096, False, 3072),
+            (8192, False, 7168),
+            (16384, False, 14336),
+            (32768, False, 28672),
+            (65536, False, 61440),
+            (98304, False, 94208),
+            (131072, False, 126976),
+            (32768, True, 32756),
+        ):
+            budget = AnswerBudget(limit, numeric)
+            self.assertEqual(budget.hard, hard)
+            self.assertEqual(budget.soft, hard - (0 if numeric else 8))
         for start, block in (
             ([328, 76976, 200023], [10] * 20),
             (prefix + [200007], [10] * 20),
@@ -609,6 +1038,52 @@ class ChatTests(unittest.TestCase):
         normalize({"messages": messages})
         self.assertEqual(calls[0]["function"]["arguments"], {"x": 42, "text": "001"})
 
+    def test_duplicated_tool_recipient(self):
+        fn = {
+            "parameters": {
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout": {"type": "integer"},
+                },
+                "required": ["command"],
+            }
+        }
+        functions = {"terminal": fn}
+        text = (
+            " to=terminal.terminal<|message|><atem:function_calls>"
+            '<atem:invoke name="terminal.terminal">'
+            '<atem:parameter name="command">echo terminal.terminal</atem:parameter>'
+            '<atem:parameter name="timeout">10</atem:parameter>'
+            "</atem:invoke></atem:function_calls><|eot|>"
+        )
+        self.assertEqual(response_parts(text, functions, False), ("", []))
+        visible, calls = response_parts(text, functions, True)
+        self.assertEqual(visible, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "terminal")
+        self.assertEqual(
+            json.loads(calls[0]["function"]["arguments"]),
+            {"command": "echo terminal.terminal", "timeout": 10},
+        )
+        # An explicitly declared dotted name always wins.
+        both = {**functions, "terminal.terminal": fn}
+        _, calls = response_parts(text, both, True)
+        self.assertEqual(calls[0]["function"]["name"], "terminal.terminal")
+        for bad in (
+            text.replace("terminal.terminal", "other.terminal"),
+            text.replace("terminal.terminal", "terminal.other"),
+            text.replace("terminal.terminal", "terminal.terminal.terminal"),
+            text.replace("terminal.terminal", "other.other"),
+            text.replace("terminal.terminal", "terminal", 1),
+            text.replace('name="terminal.terminal"', 'name="terminal"'),
+            text.replace('name="command"', 'name="wrong"'),
+            text.replace(">10<", ">not-a-number<"),
+            text.replace('name="timeout"', 'name="command"'),
+            text.replace("</atem:invoke>", ""),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(InvalidToolCall):
+                response_parts(bad, functions, True)
+
     def test_idle(self):
         server = LocalServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)
@@ -660,8 +1135,18 @@ class ChatTests(unittest.TestCase):
                     json.loads(data)["error"]["code"], "context_length_exceeded"
                 )
                 self.assertIn("2048 tokens", data)
+                self.assertEqual(
+                    normalize(
+                        {
+                            "model": MODEL,
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 32768,
+                        }
+                    )[3],
+                    32768,
+                )
                 for key, value, code in (
-                    ("max_tokens", 8193, "invalid_output_budget"),
+                    ("max_tokens", MAX_LIMIT + 1, "invalid_output_budget"),
                     ("max_completion_tokens", 0, "invalid_output_budget"),
                     ("reasoning_effort", "wrong", "invalid_request"),
                 ):
@@ -672,9 +1157,43 @@ class ChatTests(unittest.TestCase):
                 rt.load.assert_not_called()
                 status, data = request(req)
                 self.assertEqual(status, 200)
+                payload = json.loads(data)
+                self.assertEqual(payload["choices"][0]["message"]["content"], "OK")
                 self.assertEqual(
-                    json.loads(data)["choices"][0]["message"]["content"], "OK"
+                    payload["effective_settings"]["reasoning_effort"], "xhigh"
                 )
+                # /v1/models advertises qalt ownership plus context metadata
+                client = HTTPConnection(*srv.server_address, timeout=3)
+                try:
+                    client.request(
+                        "GET", "/v1/models", headers={"Authorization": "Bearer test"}
+                    )
+                    mres = client.getresponse()
+                    mdata = json.loads(mres.read().decode())
+                finally:
+                    client.close()
+                self.assertEqual(mres.status, 200)
+                self.assertEqual(mdata["data"][0]["owned_by"], "qalt")
+                self.assertEqual(mdata["data"][0]["context_length"], 2048)
+                self.assertEqual(mdata["data"][0]["max_model_len"], 2048)
+                # Reasoning frames surface as reasoning_content on non-tool turns
+                rt.tok.decode.return_value = (
+                    " to=self<|message|>step1<|eom|>"
+                    "<|start|>assistant to=user<|message|>OK<|eot|>"
+                )
+                status, data = request(req)
+                self.assertEqual(status, 200)
+                rmsg = json.loads(data)["choices"][0]["message"]
+                self.assertEqual(rmsg["reasoning_content"], "step1")
+                self.assertEqual(rmsg["content"], "OK")
+                _, sdata = request(
+                    {**req, "stream": True, "stream_options": {"include_usage": True}}
+                )
+                self.assertIn('"reasoning_content": "step1"', sdata)
+                self.assertIn(
+                    '"effective_settings": {"reasoning_effort": "xhigh"}', sdata
+                )
+                rt.tok.decode.return_value = " to=user<|message|>OK<|eot|>"
                 _, data = request(
                     {**req, "stream": True, "stream_options": {"include_usage": True}}
                 )
@@ -694,6 +1213,26 @@ class ChatTests(unittest.TestCase):
                 self.assertEqual(request({**req, "tools": [tool]})[0], 200)
                 self.assertTrue(generate.call_args.kwargs["tools"])
                 self.assertFalse(generate.call_args.kwargs["concise"])
+                rt.tok.decode.return_value = (
+                    " to=status.status<|message|><atem:function_calls>"
+                    '<atem:invoke name="status.status"></atem:invoke>'
+                    "</atem:function_calls><|eot|>"
+                )
+                status, data = request({**req, "tools": [tool], "stream": True})
+                self.assertEqual(status, 200)
+                chunks = [
+                    json.loads(line[6:])["choices"][0]
+                    for line in data.splitlines()
+                    if line.startswith("data: {")
+                ]
+                calls = [
+                    call
+                    for chunk in chunks
+                    for call in chunk["delta"].get("tool_calls", [])
+                ]
+                self.assertEqual([c["function"]["name"] for c in calls], ["status"])
+                self.assertEqual(chunks[-1]["finish_reason"], "tool_calls")
+                self.assertNotIn("status.status", data)
                 rt.tok.decode.return_value = " to=self<|message|>PRIVATE<|eot|>"
                 status, data = request(req)
                 self.assertEqual(status, 500)

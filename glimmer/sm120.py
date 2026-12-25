@@ -92,6 +92,26 @@ class GPU:
             check(self.d.cuMemsetD8_v2(p, 0, Z(size)))
         return p
 
+    def alloc_temp(self, size, zero=False):
+        """Allocate a transient device buffer not tracked in self.buffers."""
+        size = int(size)
+        if size <= 0:
+            raise ValueError(size)
+        p = P()
+        check(
+            self.d.cuMemAlloc_v2(C.byref(p), Z(size)),
+            f"allocating temp {size} bytes",
+        )
+        if zero:
+            check(self.d.cuMemsetD8_v2(p, 0, Z(size)))
+        return p
+
+    def free_temp(self, p):
+        """Release a buffer returned by alloc_temp."""
+        if p is not None and p.value:
+            check(self.d.cuMemFree_v2(p), "freeing temp buffer")
+            p.value = None
+
     def pinned(self, shape, dtype):
         """Host array with a stable address for the lifetime of captured graphs."""
         size = int(np.prod(shape)) * np.dtype(dtype).itemsize

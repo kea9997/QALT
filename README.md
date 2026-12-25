@@ -6,22 +6,46 @@
 
 [![Glimmer](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml) [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
 
-[Website](https://kea9997.github.io/QALT/) · [Nano 256K results](docs/NANO_256K.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.8.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.8.0)
+[Website](https://kea9997.github.io/QALT/) · [Truth 200 #1 (#68)](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Nano 256K results](docs/NANO_256K.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.9.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.9.0)
 
 ## Muse Glimmer 1.5 30B on one RTX 5090 Laptop
 
-Run a 30B model locally on Windows with 24 GB of VRAM. QALT uses CUDA, NVFP4 weights and DFlash-2 speculative decoding. Chat in a terminal or connect a local client through the [streaming API](docs/G16.md#local-chat-api). For two RTX 3090s, see [Mistral Nano 95B](#mistral-nano-95b--256k-on-two-rtx-3090s).
+**World #1 for `Muse-Glimmer-1.5` (30B) and Joint #2 across all models on [Truth Benchmark 200](https://yunjingyu.github.io/TruthBenchmark-Results/) — `184/200 (92.00%)` with `0` limit hits and `0` loops.** Run it locally on a single 24 GB laptop GPU with CUDA, NVFP4 weights, adaptive DFlash-2 speculative decoding, up to **262K context**, **131K max output**, and **zero-permanent-VRAM on-demand local vision**. For two RTX 3090s, see [Mistral Nano 95B](#mistral-nano-95b--256k-on-two-rtx-3090s).
 
-**[Download the Windows source kit](https://github.com/kea9997/QALT/releases/download/v1.8.0/QALT-Glimmer-v1.8.0-Windows.zip)** · [Compare the 100 prompts](https://kea9997.github.io/QALT/?suite=v180#results) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
+**[Download Windows source kit (v1.9.0)](https://github.com/kea9997/QALT/releases/download/v1.9.0/QALT-Glimmer-v1.9.0-Windows.zip)** · [Official Leaderboard](https://yunjingyu.github.io/TruthBenchmark-Results/) · [Truth 200 #68 Record](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Raw Run Gist](https://gist.github.com/kea9997/54f61a9f715088707cef333b1d41fa2d) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
 
-Extract the ZIP and run these commands inside the folder. You need 64-bit Python 3.13 with the Windows launcher, a CUDA 13 compatible driver and about 25 GB free on disk. Setup checks the GPU before asking to download the [model pair](docs/G16.md#windows-single-gpu-nvfp4) (~19.3 GB). Run just the last command next time.
+| Truth Benchmark 200 (#68) · Single RTX 5090 Laptop 24 GB | Result | Highlights |
+|---|---:|---|
+| **Overall Score** | **184 / 200 (92.00%)** | **#1 Muse-Glimmer-1.5 (30B)** · Joint #2 all models · `limits=0`, `loops=0` |
+| **By Category** | Math **50/50** · IFEval **49/50** | Science **45/50 (90%)** · Coding **40/50 (80%)** |
+| **Decode Speed** | **185.74 tok/s** mean | Weighted **169.63 tok/s** · Peak **296.87 tok/s** · `1.58M` tokens (`~266 tok/s` short chat) |
+| **Prefill Speed** | **2,400–2,850+ tok/s** | Dense global attention default · 262K context · `131K` max output |
+| **On-Demand Local Vision** | **0 MiB** permanent VRAM | 50-layer SM120 ViT · **0%** text decode loss · OpenAI `image_url` compatible |
+
+Measured on one RTX 5090 Laptop (24 GB, SM120, AC power) with `bf16-first`, dense global attention, `T=0.5`, `top_p=0.95`, adaptive DFlash-2 tree (`cal=120`), `max_tokens=98,304`, and `AnswerBudget` 4,096 reserve. Two previously truncated coding problems (`Q84` 95,834 tok, `Q85` 69,931 tok) both passed naturally. Full configuration and reproduction details are in [docs/G16.md](docs/G16.md#glimmer-v190-highlights--truth-benchmark-200-68).
+
+### 2-command Windows Quick Start
+
+Extract the ZIP and run these two commands inside the folder. You need 64-bit Python 3.13 with the Windows `py` launcher, a CUDA 13 compatible driver, and about 25 GB free on disk. Setup checks your GPU and installs dependencies (including `pillow==13.0.0` for local vision) before asking to download the [model pair](docs/G16.md#windows-single-gpu-nvfp4) (~19.3 GB). Run just the last command next time.
 
 ```powershell
 .\qalt-glimmer-setup.cmd
 .\qalt-glimmer.cmd
 ```
 
-**v1.8.0 finished all 100 prompts in one call each.** All 19 exact answers matched. The new [Glimmer dashboard](docs/G16.md#glimmer-dashboard) shows the last 100 requests and pooled rates since model load. RAM checkpoints reduce repeated prefill when switching conversations or editing long inputs.
+Want to connect **Hermes, Cline, Cursor, Open WebUI, or DeepSeek Harness**? Launch the OpenAI-compatible API + EN/KO dashboard in one command:
+
+```powershell
+$env:QALT_API_KEY = & .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+.\.venv\Scripts\python.exe -X utf8 -m glimmer.local_api --port 18090 --idle 300 --dashboard-port 8089
+```
+
+Endpoint: `http://127.0.0.1:18090/v1` · Model ID: `muse-glimmer-1.5-30b-nvfp4` · Dashboard: `http://127.0.0.1:8089/` (supports text, SSE streaming, tool calls, and OpenAI `image_url` vision payloads).
+
+Try a short first turn with `.\qalt-glimmer.cmd --chat --effort low --limit 256`. The launcher defaults to `xhigh` and up to 8,192 output tokens. To upgrade, stop the shared server, extract into a fresh folder, and reuse your existing `models` directory.
+
+<details>
+<summary>Previous v1.8.0 100-prompt concise-mode regression check</summary>
 
 | RTX 5090 Laptop 24 GB · 100 requests | Pooled decode | Total time | Natural stops | Exact checks |
 |---|---:|---:|---:|---:|
@@ -30,9 +54,9 @@ Extract the ZIP and run these commands inside the folder. You need 64-bit Python
 
 One interleaved December 23 run used the same decoder, user text and 192 or 256 token caps. System instructions changed for nine requests. The other 91 produced identical token IDs. Output fell from 12,203 to 11,817 tokens. The 2.1% improvement includes the change in response mix. Natural stops do not measure correctness.
 
-Try a short first turn with `.\qalt-glimmer.cmd --chat --effort low --limit 256`. The launcher defaults to `xhigh` and up to 8,192 output tokens. To upgrade, stop the shared server, extract into a fresh folder and reuse your existing `models` directory.
+</details>
 
-[Cumulative CSV](docs/glimmer-v180.csv) · [Method and reproduction](docs/G16.md#glimmer-v180-results) · [v1.7.0 results](docs/G16.md#glimmer-v170-results) · [Earlier Basalt comparison](docs/G16.md#streaming-nvfp4-mlp-weights)
+[Compare the 100 prompts](https://kea9997.github.io/QALT/?suite=v180#results) · [Cumulative CSV](docs/glimmer-v180.csv) · [Method and reproduction](docs/G16.md#glimmer-v180-results) · [v1.7.0 results](docs/G16.md#glimmer-v170-results) · [Earlier Basalt comparison](docs/G16.md#streaming-nvfp4-mlp-weights)
 
 ## Mistral Nano 95B · 256K on two RTX 3090s
 

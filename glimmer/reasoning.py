@@ -3,6 +3,7 @@
 EFFORTS = ("low", "medium", "high", "xhigh")
 DEFAULT_EFFORT = "xhigh"
 DEFAULT_LIMIT = 8192
+MAX_LIMIT = 131072
 
 
 def resolve_effort(request):

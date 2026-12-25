@@ -13,13 +13,19 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from jinja2 import TemplateError
 
+from .block_kv import BlockKvConfig, BlockKvStore
+from .guards import NonFiniteLogits, StopSequenceFilter
 from .host_prefix import EditCheckpoints, HostPrefix
-from .nvfp4 import ASSISTANT, DEFAULT, STOP, DecodeOptions, Engine
+from .nvfp4 import ASSISTANT, DEFAULT, STOP, VOCAB, DecodeOptions, Engine, Sampler
 from .nvfp4_chat import TextTokenizer, prepare_chat, prepare_request, ui
-from .reasoning import DEFAULT_LIMIT, resolve_effort
+from .reasoning import DEFAULT_LIMIT, MAX_LIMIT, resolve_effort
+from .selective_prefill import SelectivePrefillConfig
+from .vision import extract_image_url, extract_image_urls, preprocess_images
 
 MODEL = "muse-glimmer-1.5-30b-nvfp4"
-MAX_BODY = 8 << 20
+MAX_BODY = 32 << 20
+_TEXT_PART_TYPES = ("text", "input_text", "output_text")
+_IMAGE_PART_TYPES = ("image_url", "input_image", "image")
 FRAME = re.compile(r"^ ?to=([^<>\s]+)<\|message\|>(.*)$", re.DOTALL)
 CALL = re.compile(
     r'\s*<atem:function_calls>\s*<atem:invoke name="([^"]+)">\s*(.*?)\s*</atem:invoke>\s*</atem:function_calls>\s*',
@@ -59,6 +65,11 @@ def generation_error(exc):
             "missing_answer",
             "The model stopped without a final response or tool call.",
         )
+    elif isinstance(exc, NonFiniteLogits):
+        code, detail = (
+            "non_finite_logits",
+            "The inference engine detected non-finite logits and aborted safely.",
+        )
     elif isinstance(exc, MemoryError):
         code, detail = "allocation_failed", "The engine could not allocate memory."
     elif isinstance(exc, ValueError):
@@ -68,11 +79,110 @@ def generation_error(exc):
     return api_error(code, f"QALT [{code}] {detail}", "server_error")
 
 
+_SEARCH_TOOLS = ("grep", "glob", "search_files")
+_RECOVERABLE_TOOLS = (*_SEARCH_TOOLS, "todo_write")
+_IDEMPOTENT_TOOLS = frozenset(
+    {
+        "web_fetch",
+        "web_search",
+        "read",
+        "grep",
+        "glob",
+        "search_files",
+        "list_dir",
+        "todo_write",
+    }
+)
+
+
+def tool_call_signature(calls):
+    """Canonical hashable signature for one assistant turn's tool calls."""
+    items = []
+    for call in calls or ():
+        fn = call.get("function") or {}
+        name = str(fn.get("name") or "")
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, dict):
+            canon = json.dumps(raw_args, ensure_ascii=False, sort_keys=True)
+        elif isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args)
+                canon = json.dumps(parsed, ensure_ascii=False, sort_keys=True)
+            except (ValueError, TypeError, RecursionError):
+                canon = raw_args.strip()
+        else:
+            canon = str(raw_args)
+        items.append((name, canon))
+    return tuple(sorted(items))
+
+
+def recent_turn_tool_signatures(messages):
+    """Collect assistant tool-call signatures since the most recent user message."""
+    sigs = []
+    for msg in reversed(messages or ()):
+        role = msg.get("role")
+        if role == "user":
+            break
+        if role == "assistant" and msg.get("tool_calls"):
+            sigs.append(tool_call_signature(msg["tool_calls"]))
+    sigs.reverse()
+    return sigs
+
+
+def is_cross_turn_tool_loop(messages, calls):
+    """Detect repeated identical or period-2 alternating tool-call batches across turns."""
+    if not calls:
+        return False
+    cur_sig = tool_call_signature(calls)
+    if not cur_sig:
+        return False
+    seq = [*recent_turn_tool_signatures(messages), cur_sig]
+    tail_same = 0
+    for sig in reversed(seq):
+        if sig == cur_sig:
+            tail_same += 1
+        else:
+            break
+    if all(name in _IDEMPOTENT_TOOLS for name, _ in cur_sig):
+        if tail_same >= 2:
+            return True
+    elif tail_same >= 3:
+        return True
+    return (
+        len(seq) >= 4
+        and seq[-1] == seq[-3]
+        and seq[-2] == seq[-4]
+        and seq[-1] != seq[-2]
+    )
+
+
+def resolve_tool_name(name, functions):
+    """Map a declared tool name or Glimmer's doubled name (tool.tool) to its key."""
+    if name in functions:
+        return name
+    # Glimmer can repeat a tool name in both ATEM addresses (e.g.
+    # terminal.terminal). Never strip arbitrary namespaces or rewrite args.
+    base, dot, suffix = name.partition(".")
+    if (
+        dot
+        and base
+        and suffix == base
+        and base not in ("user", "self", "commentary")
+        and base in functions
+    ):
+        return base
+    return None
+
+
 def unpack_call(name, body, functions):
     """Accept one complete ATEM call addressed to a declared function."""
     match = CALL.fullmatch(body)
-    if not match or html.unescape(match[1]) != name or name not in functions:
+    if not match or html.unescape(match[1]) != name:
         raise InvalidToolCall("Invalid or undeclared tool call")
+    resolved = resolve_tool_name(name, functions)
+    if resolved is None:
+        raise InvalidToolCall("Invalid or undeclared tool call")
+    name = resolved
     schema = functions[name].get("parameters") or {}
     props = schema.get("properties") or {}
     args = {}
@@ -120,6 +230,204 @@ def response_parts(text, functions, complete):
     return visible, calls
 
 
+_SPECIAL_TAIL = ("<|eom|>", "<|eot|>", "<|endoftext|>", "<|start|>")
+
+
+def _trim_partial_tag(body):
+    for tag in _SPECIAL_TAIL:
+        for k in range(len(tag) - 1, 0, -1):
+            if body.endswith(tag[:k]):
+                return body[:-k]
+    return body
+
+
+def response_reasoning(text, complete=True):
+    """Extract concatenated `to=self` reasoning text without partial control tags."""
+    parts = []
+    frames = text.split("<|eom|>")
+    for i, frame in enumerate(frames):
+        frame = frame.removeprefix("<|start|>assistant")
+        frame = frame.split("<|eot|>", 1)[0].split("<|endoftext|>", 1)[0]
+        match = FRAME.match(frame)
+        if not match:
+            continue
+        name, body = match.groups()
+        if name == "self":
+            if not complete and i == len(frames) - 1:
+                body = _trim_partial_tag(body)
+            body = body.rstrip("\ufffd")
+            if body:
+                parts.append(body)
+    return "\n\n".join(parts)
+
+
+def build_timings(stats):
+    """Build llama.cpp / Truth Benchmark compatible timings from engine stats."""
+    if not isinstance(stats, dict):
+        return {}
+    out = {}
+    prompt = stats.get("prompt")
+    cached = stats.get("cached")
+    if isinstance(prompt, int) and isinstance(cached, int):
+        out["prompt_n"] = max(0, prompt - cached)
+        out["cache_n"] = cached
+    elif isinstance(cached, int):
+        out["cache_n"] = cached
+    prefill_s = stats.get("prefill_s")
+    if isinstance(prefill_s, (int, float)):
+        out["prompt_ms"] = round(float(prefill_s) * 1000.0, 2)
+    pp = stats.get("pp")
+    if isinstance(pp, (int, float)):
+        out["prompt_per_second"] = float(pp)
+    generated = stats.get("generated")
+    if isinstance(generated, int):
+        out["predicted_n"] = generated
+    decode_s = stats.get("decode_s")
+    if isinstance(decode_s, (int, float)):
+        out["predicted_ms"] = round(float(decode_s) * 1000.0, 2)
+    tg = stats.get("tg")
+    if isinstance(tg, (int, float)):
+        out["predicted_per_second"] = float(tg)
+    proposed = stats.get("proposed")
+    if isinstance(proposed, int):
+        out["draft_n"] = proposed
+    accepted = stats.get("accepted")
+    if isinstance(accepted, int):
+        out["draft_n_accepted"] = accepted
+    steps = stats.get("steps")
+    if isinstance(steps, int):
+        out["verify_rounds"] = steps
+    ttft = stats.get("ttft")
+    if isinstance(ttft, (int, float)):
+        out["ttft_ms"] = round(float(ttft) * 1000.0, 2)
+    return out
+
+
+class ToolLoop:
+    """Stop a single unfinished tool argument or private loop with a long periodic suffix."""
+
+    def __init__(self, tok, limit, functions, prefix=""):
+        self.tok = tok
+        self.limit = limit
+        self.functions = functions
+        self.prefix = prefix
+        self.check_at = 512
+        self.recipient = None
+        self._digits = {}
+
+    def _is_digit(self, token_id):
+        hit = self._digits.get(token_id)
+        if hit is None:
+            piece = self.tok.decode([token_id])
+            hit = bool(piece) and piece.isascii() and piece.isdigit()
+            self._digits[token_id] = hit
+        return hit
+
+    @staticmethod
+    def _find_period(seq):
+        return next(
+            (
+                n
+                for n in range(1, 129)
+                if seq[-1] == seq[-1 - n] and seq[n:] == seq[:-n]
+            ),
+            None,
+        )
+
+    def __call__(self, out):
+        if len(out) < self.check_at or len(out) + 256 > self.limit or out[-1] in STOP:
+            return False
+        self.check_at = len(out) + 128
+        tail = out[-512:]
+        period = self._find_period(tail)
+        normalized = False
+        if period is None and len(out) >= 1024:
+            # Also catch incrementing-counter loops (e.g. tracker1, tracker2, ...)
+            # where every token except ASCII digits repeats identically for 1024 tokens.
+            norm_tail = [-1 if self._is_digit(t) else t for t in out[-1024:]]
+            period = self._find_period(norm_tail)
+            normalized = period is not None
+        if period is None:
+            return False
+        frames = (self.prefix + self.tok.decode(out)).split("<|eom|>")
+        for prior in frames[:-1]:
+            prev = FRAME.match(prior.removeprefix("<|start|>assistant"))
+            if not prev or prev[1] not in ("self", "commentary"):
+                return False
+        frame = FRAME.match(frames[-1].removeprefix("<|start|>assistant"))
+        if not frame or frame[1] == "user":
+            return False
+        name, body = frame.groups()
+        if name in ("self", "commentary"):
+            if not normalized and (
+                len(out) < 1024 or out[-1024 + period :] != out[-1024:-period]
+            ):
+                return False
+            self.recipient = name
+            return True
+        resolved = resolve_tool_name(name, self.functions)
+        if resolved is None:
+            return False
+        # Large file writes can legitimately contain repetitive data. Require
+        # a longer run before interrupting arbitrary tool payloads.
+        if (
+            not normalized
+            and resolved not in _RECOVERABLE_TOOLS
+            and (len(out) < 1024 or out[-1024 + period :] != out[-1024:-period])
+        ):
+            return False
+        invoke = (
+            r'\s*<atem:function_calls>\s*<atem:invoke name="' + re.escape(name) + '">'
+        )
+        if (
+            not re.match(invoke, body)
+            or body.count("<atem:invoke") != 1
+            or "</atem:invoke>" in body
+            or body.count("<atem:parameter ") <= body.count("</atem:parameter>")
+        ):
+            return False
+        self.recipient = resolved
+        return True
+
+
+def validate_recovery(recipient, calls):
+    """Only a fresh, complete search or task list may leave recovery."""
+    if len(calls) != 1 or calls[0]["function"]["name"] != recipient:
+        raise InvalidToolCall("Unexpected recovery recipient")
+    args = json.loads(calls[0]["function"]["arguments"])
+    if recipient in _SEARCH_TOOLS:
+        if not isinstance(args.get("pattern"), str) or not args["pattern"].strip():
+            raise InvalidToolCall("Empty search pattern")
+        return
+    todos = args.get("todos")
+    if (
+        recipient != "todo_write"
+        or set(args) != {"todos"}
+        or not isinstance(todos, list)
+        or not todos
+        or any(
+            not isinstance(item, dict)
+            or set(item) != {"content", "status"}
+            or not isinstance(item["content"], str)
+            or not item["content"].strip()
+            or item["status"] not in ("pending", "in_progress", "completed")
+            for item in todos
+        )
+    ):
+        raise InvalidToolCall("Invalid recovered task list")
+
+
+def merge_retry_stats(stats, retry, total):
+    """Charge discarded work to the one API request without counting its input twice."""
+    for key in ("steps", "proposed", "accepted", "lookup_steps", "fused_steps"):
+        stats[key] += retry[key]
+    for width, count in retry["verify_widths"].items():
+        stats["verify_widths"][width] += count
+    stats["generated"] = total
+    stats["decode_s"] += retry["prefill_s"] + retry["decode_s"]
+    stats["tg"] = round((total - 1) / max(stats["decode_s"], 1e-6), 2)
+
+
 class StreamText:
     """Decode appended Muse byte-level tokens, retaining incomplete UTF-8 tails."""
 
@@ -128,16 +436,87 @@ class StreamText:
         self.offset = 0
         self.text = ""
 
-    def visible(self, ids):
+    def parts(self, ids):
         piece = self.tok.decode(ids[self.offset :])
         if piece.endswith("\ufffd"):
             # Never commit a partial code point. Final decoding still uses all IDs.
-            return None
+            return None, None
         self.offset = len(ids)
         self.text += piece
-        if "to=user<|message|>" not in self.text:
+        reasoning = (
+            response_reasoning(self.text, complete=False)
+            if "to=self<|message|>" in self.text
+            else None
+        )
+        visible = (
+            response_parts(self.text, {}, False)[0]
+            if "to=user<|message|>" in self.text
+            else None
+        )
+        return reasoning, visible
+
+    def visible(self, ids):
+        _, visible = self.parts(ids)
+        return visible
+
+
+def resolve_sampling(request, has_tools):
+    """Build a Sampler when requested, or default to mild sampling on tool turns."""
+    temp = request.get("temperature")
+    top_p = request.get("top_p")
+    top_k = request.get("top_k")
+    rep = request.get("repetition_penalty")
+    seed = request.get("seed")
+    if temp is not None:
+        if isinstance(temp, bool) or not isinstance(temp, (int, float)):
+            raise ValueError("Invalid temperature")
+        if not 0.0 <= float(temp) <= 2.0:
+            raise ValueError("Temperature out of range")
+    if top_p is not None:
+        if isinstance(top_p, bool) or not isinstance(top_p, (int, float)):
+            raise ValueError("Invalid top_p")
+        if not 0.0 < float(top_p) <= 1.0:
+            raise ValueError("top_p out of range")
+    if top_k is not None and (type(top_k) is not int or not 1 <= top_k <= VOCAB):
+        raise ValueError("Invalid top_k")
+    if rep is not None:
+        if isinstance(rep, bool) or not isinstance(rep, (int, float)):
+            raise ValueError("Invalid repetition_penalty")
+        if not 1.0 <= float(rep) <= 2.0:
+            raise ValueError("repetition_penalty out of range")
+    if seed is not None and type(seed) is not int:
+        raise ValueError("Invalid seed")
+    if temp is None:
+        if not has_tools:
             return None
-        return response_parts(self.text, {}, False)[0]
+        temp = 0.6
+        if rep is None:
+            rep = 1.05
+    elif float(temp) == 0.0:
+        return None
+    return Sampler(
+        temperature=float(temp),
+        top_p=0.95 if top_p is None else float(top_p),
+        top_k=64 if top_k is None else top_k,
+        repetition_penalty=1.0 if rep is None else float(rep),
+        seed=seed,
+    )
+
+
+def resolve_stop_sequences(request):
+    """Validate optional OpenAI `stop` sequences (string or up to 4 non-empty strings)."""
+    raw = request.get("stop")
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        return (raw,) if raw else ()
+    if (
+        isinstance(raw, list)
+        and len(raw) <= 4
+        and all(isinstance(item, str) for item in raw)
+    ):
+        return tuple(item for item in raw if item)
+    raise ValueError("Invalid stop sequences")
 
 
 def normalize(request):
@@ -161,10 +540,14 @@ def normalize(request):
             raise ValueError("Invalid chat role")
         body = m.get("content")
         if isinstance(body, list):
-            if any(
-                p.get("type") not in ("text", "input_text", "output_text") for p in body
-            ):
-                raise ValueError("Only text content is supported")
+            for p in body:
+                if not isinstance(p, dict):
+                    raise TypeError("Invalid message content part")
+                ptype = p.get("type")
+                if ptype in _IMAGE_PART_TYPES:
+                    extract_image_url(p)
+                elif ptype not in _TEXT_PART_TYPES:
+                    raise ValueError("Unsupported content type")
         elif body is not None and not isinstance(body, str):
             raise ValueError("Invalid message content")
         for call in m.get("tool_calls") or ():
@@ -188,10 +571,12 @@ def normalize(request):
     if limit is None:
         limit = request.get("max_tokens", DEFAULT_LIMIT)
     effort, _ = resolve_effort(request)
-    if type(limit) is not int or not 1 <= limit <= DEFAULT_LIMIT:
+    if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
         raise InvalidOutputLimit("Invalid output budget")
-    if request.get("n", 1) != 1 or request.get("stop"):
-        raise ValueError("Only one completion and model stop tokens are supported")
+    if request.get("n", 1) != 1:
+        raise ValueError("Only one completion is supported")
+    resolve_stop_sequences(request)
+    resolve_sampling(request, bool(functions))
     # Hermes can request a 10k summary plus a 4k log on an 8k endpoint.
     # Only adjust the explicit compression template, never conversation text.
     if (
@@ -221,10 +606,18 @@ class Runtime:
         answer_budget=True,
         concise=True,
         host_prefix=True,
+        host_prefix_mib=None,
+        block_kv=None,
+        selective_prefill=None,
         legacy_decode=False,
     ):
         self.legacy_decode = legacy_decode
         self.host_prefix = host_prefix
+        self.host_prefix_mib = host_prefix_mib
+        self.block_kv_cfg = BlockKvConfig.from_env(enabled=block_kv)
+        self.selective_prefill_cfg = SelectivePrefillConfig.from_env(
+            enabled=selective_prefill
+        )
         self.concise = concise and answer_budget
         self.answer_budget = answer_budget
         self.number_grammar = number_grammar
@@ -250,8 +643,15 @@ class Runtime:
             if self.legacy_decode:
                 self.engine.decode_options = DecodeOptions()
             if self.host_prefix:
-                self.engine.host_prefix = HostPrefix()
+                budget = (
+                    None
+                    if self.host_prefix_mib is None
+                    else max(0, int(self.host_prefix_mib)) << 20
+                )
+                self.engine.host_prefix = HostPrefix(budget)
                 self.engine.edit_cache = EditCheckpoints()
+            if self.block_kv_cfg.enabled:
+                self.engine.block_kv = BlockKvStore(self.block_kv_cfg)
             print("weights  loaded", flush=True)
         return self.engine
 
@@ -315,11 +715,24 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path != "/v1/models":
             return self.reply(404, {"error": {"message": "Unknown route"}})
+        ctx = getattr(getattr(self.server, "runtime", None), "ctx", 262144)
         self.reply(
             200,
             {
                 "object": "list",
-                "data": [{"id": MODEL, "object": "model", "owned_by": "qalt"}],
+                "data": [
+                    {
+                        "id": MODEL,
+                        "object": "model",
+                        "owned_by": "qalt",
+                        "context_length": ctx,
+                        "max_model_len": ctx,
+                        "n_ctx": ctx,
+                        "total_slots": 1,
+                        "kv_cache_dtype": "int8",
+                        "engine_version": "1.9.0",
+                    }
+                ],
             },
         )
 
@@ -358,6 +771,8 @@ class Handler(BaseHTTPRequestHandler):
         self.monitor = self.server.dashboard
         try:
             messages, tools, functions, limit, effort = normalize(req)
+            image_urls = extract_image_urls(messages)
+            images = preprocess_images(image_urls) if image_urls else None
             ids, short = prepare_request(
                 rt.tok,
                 messages,
@@ -366,6 +781,9 @@ class Handler(BaseHTTPRequestHandler):
                 tools=tools or None,
                 concise=rt.concise,
                 ctx=rt.ctx,
+                image_token_counts=[img.num_tokens for img in images]
+                if images
+                else None,
             )
             if len(ids) >= rt.ctx:
                 return self.context_error(rt.ctx, len(ids), limit)
@@ -381,7 +799,7 @@ class Handler(BaseHTTPRequestHandler):
                 400,
                 api_error(
                     "invalid_output_budget",
-                    f"QALT output budget must be an integer from 1 to {DEFAULT_LIMIT}.",
+                    f"QALT output budget must be an integer from 1 to {MAX_LIMIT}.",
                 ),
             )
         except (
@@ -400,7 +818,9 @@ class Handler(BaseHTTPRequestHandler):
                 ),
             )
         try:
-            self.complete(rt, ids, functions, limit, req, short)
+            self.complete(
+                rt, ids, functions, limit, req, short, messages=messages, images=images
+            )
         except (
             BrokenPipeError,
             ConnectionResetError,
@@ -438,7 +858,7 @@ class Handler(BaseHTTPRequestHandler):
             ),
         )
 
-    def complete(self, rt, ids, functions, limit, req, short):
+    def complete(self, rt, ids, functions, limit, req, short, messages=(), images=None):
         base = {
             "id": "chatcmpl-" + secrets.token_hex(12),
             "created": int(time.time()),
@@ -467,45 +887,182 @@ class Handler(BaseHTTPRequestHandler):
             self.monitor.transition("loading")
         engine = rt.load()
         prepare_chat(engine, ids)
+        effort, effort_src = resolve_effort(req)
         if self.monitor:
-            self.monitor.begin(self.source, len(ids), *resolve_effort(req))
+            self.monitor.begin(self.source, len(ids), effort, effort_src)
+        emit_reasoning = not functions
         sent = ""
+        sent_reasoning = ""
+        stop_seqs = resolve_stop_sequences(req)
+        stop_filter = StopSequenceFilter(stop_seqs) if stop_seqs else None
+        raw_visible_len = 0
         decoder = StreamText(rt.tok)
-        checked = last = time.monotonic()
+        checked = 0.0
+        last = time.monotonic()
 
-        def update(out):
-            nonlocal sent, checked, last
+        def update(out, offset=0):
+            nonlocal sent, sent_reasoning, checked, last, raw_visible_len
             if self.monitor:
-                self.monitor.progress(len(out))
+                self.monitor.progress(offset + len(out))
             if not self.streaming:
                 return
             now = time.monotonic()
-            if now - checked < 0.05:
+            if checked > 0.0 and now - checked < 0.05:
                 return
-            checked = now
-            text = decoder.visible(out)
-            if text and text.startswith(sent) and len(text) > len(sent):
-                chunk({"content": text[len(sent) :]})
-                sent = text
+            # A recovery attempt is buffered until its recipient is verified.
+            if offset:
+                reasoning, text = None, None
+            else:
+                reasoning, text = decoder.parts(out)
+            emitted = False
+            if (
+                emit_reasoning
+                and reasoning
+                and reasoning.startswith(sent_reasoning)
+                and len(reasoning) > len(sent_reasoning)
+            ):
+                chunk({"reasoning_content": reasoning[len(sent_reasoning) :]})
+                sent_reasoning = reasoning
+                emitted = True
+            if text and len(text) > raw_visible_len:
+                if stop_filter is not None:
+                    piece = stop_filter.push(text[raw_visible_len:])
+                    raw_visible_len = len(text)
+                    if piece:
+                        chunk({"content": piece})
+                        sent += piece
+                        emitted = True
+                elif text.startswith(sent) and len(text) > len(sent):
+                    chunk({"content": text[len(sent) :]})
+                    sent = text
+                    raw_visible_len = len(text)
+                    emitted = True
+            if emitted:
+                checked = last = now
             elif now - last > 4:
                 self.wfile.write(b": working\n\n")
-            else:
-                return
-            last = now
+                checked = last = now
+            elif checked > 0.0:
+                checked = now
 
         print("s1 read", flush=True)
+        sampling = resolve_sampling(req, bool(functions))
+        guard = (
+            ToolLoop(rt.tok, limit, functions) if functions and limit >= 1024 else None
+        )
+        stop_matched = False
+
+        def stop_check(out):
+            nonlocal stop_matched
+            if guard is not None and guard(out):
+                return True
+            if stop_seqs:
+                if stop_filter is not None and stop_filter.stopped:
+                    stop_matched = True
+                    return True
+                vis, _ = response_parts(rt.tok.decode(out), {}, False)
+                if vis and any(seq in vis for seq in stop_seqs):
+                    stop_matched = True
+                    return True
+            return False
+
+        stop_hook = stop_check if (guard is not None or stop_seqs) else None
+        gen_opts = {"sampling": sampling} if sampling is not None else {}
+        if images:
+            gen_opts["images"] = images
+        sel_cfg = getattr(rt, "selective_prefill_cfg", None)
+        if req.get("selective_prefill") is True:
+            sel_cfg = SelectivePrefillConfig.from_env(enabled=True)
+        if sel_cfg is not None and sel_cfg.enabled:
+            gen_opts["selective_prefill"] = sel_cfg
         out, stats = engine.generate(
             ids,
             limit,
             on_tokens=update,
             on_prefix=self.monitor.prefix if self.monitor else None,
+            stop_when=stop_hook,
             reuse=True,
             tools=bool(functions),
             concise=short,
+            **gen_opts,
         )
-        done = out[-1] in STOP
-        text, calls = response_parts(rt.tok.decode(out), functions, done)
-        if done and not text and not calls:
+        total = len(out)
+        prefix = ""
+        recipient = guard.recipient if guard else None
+        if recipient and not sent:
+            # Never repair or dispatch the partial command. Only allow a fresh
+            # attempt at a known, validated tool. Other cases get text only.
+            targets = ("self", "user") if recipient in _RECOVERABLE_TOOLS else ("user",)
+            for target in targets:
+                prefix = f" to={target}<|message|>"
+                seed = rt.tok.encode(prefix)
+                offset = total + len(seed)
+                retry_guard = (
+                    ToolLoop(rt.tok, limit - offset, functions, prefix)
+                    if target == "self"
+                    else None
+                )
+                out, retry = engine.generate(
+                    [*ids, *seed],
+                    limit - offset,
+                    on_tokens=lambda tokens, base=offset: update(tokens, base),
+                    stop_when=retry_guard,
+                    reuse=True,
+                    tools=True,
+                    **gen_opts,
+                )
+                total = offset + len(out)
+                merge_retry_stats(stats, retry, total)
+                if not retry_guard or not retry_guard.recipient:
+                    break
+            print(f"tool loop discarded={offset - len(seed)}", flush=True)
+        done = out[-1] in STOP or stop_matched
+        decoded = prefix + rt.tok.decode(out)
+        text, calls = response_parts(decoded, functions, done)
+        reasoning = response_reasoning(decoded, complete=True) if emit_reasoning else ""
+        if calls and is_cross_turn_tool_loop(messages, calls):
+            print(f"cross-turn tool loop blocked discarded={total}", flush=True)
+            calls = []
+            if not sent and not text:
+                forced_prefix = " to=user<|message|>"
+                seed = rt.tok.encode(forced_prefix)
+                offset = total + len(seed)
+                rem = limit - offset
+                if rem >= 64:
+                    out, retry = engine.generate(
+                        [*ids, *seed],
+                        min(rem, 2048),
+                        on_tokens=lambda tokens, base=offset: update(tokens, base),
+                        reuse=True,
+                        tools=False,
+                        **gen_opts,
+                    )
+                    total = offset + len(out)
+                    merge_retry_stats(stats, retry, total)
+                    done = out[-1] in STOP
+                    text, _ = response_parts(
+                        forced_prefix + rt.tok.decode(out), {}, done
+                    )
+            calls = []
+            if not text:
+                text = ui(
+                    "동일한 도구 호출이 반복되어 루프를 자동 중단했습니다. 직전 도구 결과를 바탕으로 이어서 질문하거나 `/compact`로 대화를 정리해 주세요.",
+                    "Stopped a repeated tool-call loop automatically. Continue from the previous tool results or run /compact.",
+                )
+                done = True
+        if stop_seqs and text:
+            final_filter = StopSequenceFilter(stop_seqs)
+            filtered = final_filter.push(text) + final_filter.finish()
+            if final_filter.stopped:
+                stop_matched = True
+                done = True
+                text = filtered
+                # Do not leave stop-tail tokens in the reusable GPU prefix.
+                if hasattr(engine, "_clear_active"):
+                    engine._clear_active()
+        if prefix and calls:
+            validate_recovery(recipient, calls)
+        if done and not text and not calls and not stop_matched:
             raise MissingAnswer("Missing user response")
         if not done and not text:
             text = ui(
@@ -517,15 +1074,24 @@ class Handler(BaseHTTPRequestHandler):
             metrics = self.monitor.finish(stats, reason, len(calls))
         usage = {
             "prompt_tokens": len(ids),
-            "completion_tokens": len(out),
-            "total_tokens": len(ids) + len(out),
+            "completion_tokens": total,
+            "total_tokens": len(ids) + total,
             "prompt_tokens_details": {"cached_tokens": stats["cached"]},
         }
         print(
-            f"s1 done pp={len(ids)}/{stats['cached']}c tg={len(out)} {stats['tg']}t/s finish={reason} calls={len(calls)}",
+            f"s1 done pp={len(ids)}/{stats['cached']}c tg={total} {stats['tg']}t/s finish={reason} calls={len(calls)}",
             flush=True,
         )
+        effective = {"reasoning_effort": effort}
+        timings = build_timings(stats)
         if self.streaming:
+            if (
+                emit_reasoning
+                and reasoning
+                and reasoning.startswith(sent_reasoning)
+                and len(reasoning) > len(sent_reasoning)
+            ):
+                chunk({"reasoning_content": reasoning[len(sent_reasoning) :]})
             if text.startswith(sent) and len(text) > len(sent):
                 chunk({"content": text[len(sent) :]})
             if calls:
@@ -538,12 +1104,16 @@ class Handler(BaseHTTPRequestHandler):
                         "object": "chat.completion.chunk",
                         "choices": [],
                         "usage": usage,
+                        "effective_settings": effective,
+                        **({"timings": timings} if timings else {}),
                         **({"metrics": metrics} if self.source == "web" else {}),
                     }
                 )
             self.event(None)
         else:
             message = {"role": "assistant", "content": text or None}
+            if emit_reasoning and reasoning:
+                message["reasoning_content"] = reasoning
             if calls:
                 message["tool_calls"] = calls
             self.reply(
@@ -552,6 +1122,8 @@ class Handler(BaseHTTPRequestHandler):
                     **base,
                     "object": "chat.completion",
                     "usage": usage,
+                    "effective_settings": effective,
+                    **({"timings": timings} if timings else {}),
                     "choices": [
                         {"index": 0, "message": message, "finish_reason": reason}
                     ],
@@ -567,6 +1139,21 @@ def main():
         "--no-host-prefix",
         action="store_true",
         help="Disable the interrupted-context RAM backup and local edit checkpoints",
+    )
+    parser.add_argument(
+        "--host-prefix-mib",
+        type=int,
+        help="Host RAM LRU prefix cache budget in MiB (default: 4096)",
+    )
+    parser.add_argument(
+        "--block-kv",
+        action="store_true",
+        help="Enable opt-in Global NoPE 13-layer block KV assembly cache",
+    )
+    parser.add_argument(
+        "--selective-prefill",
+        action="store_true",
+        help="Enable opt-in BM25+IDF^2+Bigram question-first selective prefill",
     )
     parser.add_argument(
         "--dashboard-history",
@@ -620,6 +1207,9 @@ def main():
             answer_budget=not args.no_answer_budget,
             concise=not args.no_concise,
             host_prefix=not args.no_host_prefix,
+            host_prefix_mib=args.host_prefix_mib,
+            block_kv=True if args.block_kv else None,
+            selective_prefill=True if args.selective_prefill else None,
             legacy_decode=args.legacy_decode,
         )
         if args.dashboard_port:
