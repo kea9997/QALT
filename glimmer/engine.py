@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import time
 from pathlib import Path
 
@@ -9,7 +10,21 @@ import torch
 from safetensors import safe_open
 
 from . import tree
-from .ops import Q4, SampleBuffers, flash, invoke, lib, norm, resume, rms
+from .ops import (
+    Q4,
+    SampleBuffers,
+    dequant_i32,
+    flash,
+    gate,
+    int8_mm,
+    invoke,
+    lib,
+    norm,
+    quant_i8,
+    resume,
+    rms,
+    swiglu_i32_to_i8,
+)
 from .vision import IMAGE_TOKEN_ID
 
 PREFIX = "model.language_model."
@@ -76,6 +91,43 @@ def local_capacity(ctx, chunk):
     return min(ctx, 2048 + max(2048, chunk))
 
 
+def int8_prefill_mode():
+    mode = os.getenv("QALT_SM86_INT8_PREFILL", "all").strip().lower()
+    if mode in ("all", "1", "on", "true"):
+        return "all"
+    if mode in ("0", "off", "false"):
+        return "off"
+    if mode == "mlp":
+        return mode
+    raise ValueError("Expected QALT_SM86_INT8_PREFILL=all, mlp or off")
+
+
+class _Int8Prefill:
+    """One stage's projections run in stream order and share the GU-sized buffer."""
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.scratch = None
+
+    def _mm(self, proj, a, xs):
+        if self.scratch is None:
+            self.scratch = a.new_empty(39936 * 6656)
+        w, ws = proj.to_i8(self.scratch)
+        return int8_mm(a, w), xs, ws
+
+    def linear(self, proj, x):
+        if proj.cached is not None:
+            return proj(x)
+        return dequant_i32(*self._mm(proj, *quant_i8(x)))
+
+    def mlp(self, gu, down, x):
+        if gu.cached is not None or down.cached is not None:
+            # The cache budget can cover just one of the two projections.
+            return self.linear(down, gate(self.linear(gu, x)))
+        a, xs = swiglu_i32_to_i8(*self._mm(gu, *quant_i8(x)))
+        return dequant_i32(*self._mm(down, a, xs))
+
+
 class Layer:
     def __init__(self, f, dev, i, ctx, chunk):
         self.parallel = None
@@ -118,9 +170,15 @@ class Layer:
         ):
             raise ValueError("Unexpected norm size")
 
-    def __call__(self, x, r, pos, cq, ck, trig, info, capacity, local, end):
+    def __call__(
+        self, x, r, pos, cq, ck, trig, info, capacity, local, end, prefill=None
+    ):
         tp = self.tp if info is not None else None
-        z = tp.project(x) if tp else self.qkvg(x)
+        int8_attn = prefill is not None and prefill.mode == "all" and self.i >= 4
+        if int8_attn:
+            z = prefill.linear(self.qkvg, x)
+        else:
+            z = tp.project(x) if tp else self.qkvg(x)
         q = z.new_empty((len(x), 32, 128))
         if info is not None:
             invoke(
@@ -183,16 +241,27 @@ class Layer:
                 elif end is not None:
                     k, v = k[:end], v[:end]
             a = flash(q, k, v, cq, ck, self.window)
-        y = tp.finish(self, z, a) if tp else self.out.attention(z, a)
+        if int8_attn:
+            y = prefill.linear(self.out, gate(z, a))
+        else:
+            y = tp.finish(self, z, a) if tp else self.out.attention(z, a)
         x = norm(y, r, self.post, self.middle)
         if info is not None and self.parallel is not None:
             y = self.parallel(self, x)
+        elif prefill is not None:
+            y = prefill.mlp(self.gu, self.down, x)
         else:
             y = self.down(self.gu.swiglu(x))
         return norm(y, r, self.end, self.next)
 
 
 class Stage:
+    # Warm snapshots restore immutable weights without calling __init__.
+    _prefill = None
+
+    def release_prefill_scratch(self):
+        self._prefill = None
+
     def __init__(self, f, dev, start, stop, ctx, taps, chunk):
         self.dev = dev
         self.vocab = None
@@ -247,6 +316,7 @@ class Stage:
         offset=None,
         capture=False,
         image_embeds=None,
+        need_taps=None,
     ):
         if offset is None:
             offset = int(pos.item())
@@ -284,6 +354,20 @@ class Stage:
         )
         taps = []
         pending = []
+        if need_taps is None:
+            need_taps = self.taps
+        prefill = None
+        if (
+            n >= 64
+            and info is None
+            and not capture
+            and getattr(start.qkvg, "bits", 0) == 16
+        ):
+            mode = int8_prefill_mode()
+            if mode != "off":
+                if self._prefill is None or self._prefill.mode != mode:
+                    self._prefill = _Int8Prefill(mode)
+                prefill = self._prefill
         for block in self.layers:
             if block.i == 24 and block is not start:
                 x = (rms(r) * block.pre).half()
@@ -298,9 +382,10 @@ class Stage:
                 capacity,
                 local,
                 None if capture else end,
+                prefill,
             )
             # DFlash target_layer_ids refer to outputs of zero-based layers.
-            if self.taps and block.i in TAPS:
+            if need_taps and block.i in TAPS:
                 transfer = self.transfers.get(block.i)
                 if transfer is not None and info is not None:
                     taps.append(transfer.start(r))
@@ -348,6 +433,7 @@ class Stage:
         recent=(),
         return_logits=False,
         image_embeds=None,
+        need_taps=None,
     ):
         if not self.last or skip_head or return_logits:
             sampling = None
@@ -365,6 +451,7 @@ class Stage:
                     return_logits=return_logits,
                     offset=offset,
                     image_embeds=image_embeds,
+                    need_taps=need_taps,
                 )
             capacity = None
             if self.fast_attn and info is not None:
@@ -601,6 +688,11 @@ class Glimmer:
                     torch.cuda.synchronize(stage.dev)
             self.prefill_bytes.append(used)
 
+    def release_prefill_scratch(self):
+        stages = getattr(self, "stages", ())
+        for stage in set(stages).union(getattr(self, "prefill_stages", ())):
+            stage.release_prefill_scratch()
+
     def run(
         self,
         ids,
@@ -614,6 +706,7 @@ class Glimmer:
         recent=(),
         return_logits=False,
         image_embeds=None,
+        need_taps=None,
     ):
         """Return target IDs or, with return_logits, raw device FP16 scores."""
         if decode and image_embeds is not None:
@@ -646,6 +739,7 @@ class Glimmer:
                 recent=recent,
                 return_logits=return_logits,
                 image_embeds=image_embeds if stage.first else None,
+                need_taps=need_taps,
             )
             taps.extend(feats)
         return (x if return_logits or skip_head else x.tolist()), taps
@@ -666,9 +760,12 @@ class Glimmer:
             part = tokens[offset : offset + self.chunk]
             buf = self.buffers[slot, : len(part)]
             last = offset + len(part) == len(ids)
+            need_taps = spec and offset + len(part) > len(ids) - 2048
             with torch.cuda.device(a.dev):
                 pos = torch.full((1,), offset, dtype=torch.int32, device=a.dev)
-                state, left = a.forward(part, pos, False, offset=offset)
+                state, left = a.forward(
+                    part, pos, False, offset=offset, need_taps=need_taps
+                )
                 tx, rx = self.copy_streams
                 tx.wait_stream(streams[0])
                 if consumed[slot] is not None:
@@ -692,8 +789,9 @@ class Glimmer:
                     skip_head=not last,
                     sampling=sampling,
                     offset=offset,
+                    need_taps=need_taps,
                 )
-            if spec and offset + len(part) > len(ids) - 2048:
+            if need_taps:
                 saved.append(left + right)
         # Only layers with different owners need a copy. For local
         # attention earlier entries can no longer enter the 2K window.
@@ -729,19 +827,25 @@ class Glimmer:
         spec = self.draft is not None and width > 1
         start = time.perf_counter()
         saved = []
-        if self.pipeline and len(self.stages) == 2 and len(ids) > self.chunk:
-            output, saved = self.piped(ids, spec, sampling)
-        else:
-            for begin in range(0, len(ids), self.chunk):
-                last = begin + self.chunk >= len(ids)
-                output, taps = self.run(
-                    ids[begin : begin + self.chunk],
-                    begin,
-                    skip_head=not last,
-                    sampling=sampling,
-                )
-                if spec and begin + len(taps[0]) > len(ids) - 2048:
-                    saved.append(taps)
+        try:
+            if self.pipeline and len(self.stages) == 2 and len(ids) > self.chunk:
+                output, saved = self.piped(ids, spec, sampling)
+            else:
+                for begin in range(0, len(ids), self.chunk):
+                    part = ids[begin : begin + self.chunk]
+                    end = begin + len(part)
+                    need_taps = spec and end > len(ids) - 2048
+                    output, taps = self.run(
+                        part,
+                        begin,
+                        skip_head=end != len(ids),
+                        sampling=sampling,
+                        need_taps=need_taps,
+                    )
+                    if need_taps:
+                        saved.append(taps)
+        finally:
+            self.release_prefill_scratch()
         first = time.perf_counter()
         pos = len(ids)
         if spec:

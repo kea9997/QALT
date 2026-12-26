@@ -142,16 +142,39 @@ __global__ void transform(const unsigned char *src, unsigned char *packed,
     }
   }
 }
-// Undo the signed nibble layout with aligned 32-bit reads and vector stores.
-__global__ void to_half(const unsigned *src, const half2 *meta, uint4 *out,
-                        int groups) {
+// One warp per row. Each group's extreme weights occur at q = 0 and q = 15.
+__global__ void row_scales_from_meta(const half2 *meta, float *scales, int n,
+                                     int groups) {
+  int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (r >= n)
+    return;
+  float amax = 1.e-8f;
+  for (int g = lane; g < groups; g += 32) {
+    float2 dm = __half22float2(meta[r * groups + g]);
+    amax = fmaxf(amax, fmaxf(fabsf(dm.x), fabsf(15.f + dm.x)) * fabsf(dm.y));
+  }
+#pragma unroll
+  for (int d = 16; d; d >>= 1)
+    amax = fmaxf(amax, __shfl_down_sync(0xffffffff, amax, d));
+  if (!lane)
+    scales[r] = amax / 127.f;
+}
+
+// Undo the signed nibble layout once for both prefill formats. Each store
+// covers eight consecutive weights (uint4 for half, uint2 for int8).
+template <typename Vec>
+__global__ void unpack_planes(const unsigned *src, const half2 *meta, Vec *out,
+                              int groups, const float *scales) {
   int row = threadIdx.x / 16, lane = threadIdx.x % 16;
-  int u =
-      (blockIdx.x / groups) * 16 * groups + row * groups + blockIdx.x % groups;
+  int r = blockIdx.y * 16 + row, u = r * groups + blockIdx.x;
+  int tile = blockIdx.y * groups + blockIdx.x;
+  float inv = 0.f;
+  if constexpr (sizeof(Vec) == 8)
+    inv = 1.f / scales[r];
   half2 dm = meta[u], z = __half2half2(dm.x), s = __half2half2(dm.y);
   int first = (lane / 4) * 64 + 8 * (lane % 4);
-  unsigned p = src[blockIdx.x * 512 + addr(row, first) / 4] ^ 0x88888888;
-  unsigned q = src[blockIdx.x * 512 + addr(row, first + 4) / 4] ^ 0x88888888;
+  unsigned p = src[tile * 512 + addr(row, first) / 4] ^ 0x88888888;
+  unsigned q = src[tile * 512 + addr(row, first + 4) / 4] ^ 0x88888888;
 #pragma unroll
   for (int j = 0; j < 2; j++) {
     half2 a[4];
@@ -163,8 +186,19 @@ __global__ void to_half(const unsigned *src, const half2 *meta, uint4 *out,
                                __ushort_as_half(x >> 16));
       a[t] = __hmul2(__hadd2(__hsub2(h, __float2half2_rn(1024.f)), z), s);
     }
-    uint4 vec;
-    memcpy(&vec, a, 16);
+    Vec vec;
+    if constexpr (sizeof(Vec) == 8) {
+      int8_t bytes[8];
+#pragma unroll
+      for (int t = 0; t < 4; t++) {
+        float2 v = __half22float2(a[t]);
+        bytes[2 * t] = max(-127, min(127, __float2int_rn(v.x * inv)));
+        bytes[2 * t + 1] = max(-127, min(127, __float2int_rn(v.y * inv)));
+      }
+      memcpy(&vec, bytes, 8);
+    } else {
+      memcpy(&vec, a, 16);
+    }
     out[32 * u + first / 8 + 4 * j] = vec;
   }
 }
@@ -177,8 +211,18 @@ extern "C" int plane_layout(const unsigned char *w, const half2 *m, void *dst,
   if (pack)
     transform<<<tiles, 256, 0, stream>>>(w, (unsigned char *)dst, k / 256);
   else
-    to_half<<<tiles, 256, 0, stream>>>((const unsigned *)w, m, (uint4 *)dst,
-                                       k / 256);
+    unpack_planes<<<dim3(k / 256, n / 16), 256, 0, stream>>>(
+        (const unsigned *)w, m, (uint4 *)dst, k / 256, nullptr);
+  return cudaGetLastError();
+}
+
+extern "C" int plane_to_i8(const unsigned *w, const half2 *meta, int8_t *out,
+                           float *row_scale, int n, int k, cudaStream_t s) {
+  if (n <= 0 || k <= 0 || n % 16 || k % 256)
+    return cudaErrorInvalidValue;
+  row_scales_from_meta<<<(n + 7) / 8, 256, 0, s>>>(meta, row_scale, n, k / 256);
+  unpack_planes<<<dim3(k / 256, n / 16), 256, 0, s>>>(
+      w, meta, (uint2 *)out, k / 256, row_scale);
   return cudaGetLastError();
 }
 template <int P, bool skip_first = false, bool partial = false>

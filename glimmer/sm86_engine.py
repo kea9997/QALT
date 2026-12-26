@@ -148,15 +148,26 @@ class Sm86Engine:
                     img_off += count
             end = offset + len(ids)
             last = end == pos
+            need_taps = draft is not None and end > begin
             if last:
                 token, taps = self._last_token(
-                    ids, offset, sampling, (), grammar, image_embeds=chunk_embeds
+                    ids,
+                    offset,
+                    sampling,
+                    (),
+                    grammar,
+                    image_embeds=chunk_embeds,
+                    need_taps=need_taps,
                 )
             else:
                 _, taps = self.inner.run(
-                    ids, offset, skip_head=True, image_embeds=chunk_embeds
+                    ids,
+                    offset,
+                    skip_head=True,
+                    image_embeds=chunk_embeds,
+                    need_taps=need_taps,
                 )
-            if draft is not None and end > begin:
+            if need_taps:
                 saved.append([t[max(0, begin - offset) :] for t in taps])
         if draft is None:
             return token, None, pos
@@ -191,11 +202,13 @@ class Sm86Engine:
             buffers = stage.sample_bufs
             return buffers.finish(buffers(scores), sampling, recent).tolist()
 
-    def _last_token(self, ids, pos, sampling, recent, grammar, *, image_embeds=None):
+    def _last_token(
+        self, ids, pos, sampling, recent, grammar, *, image_embeds=None, need_taps=None
+    ):
         # G16 preserves greedy stops at prefill and at the forced user boundary.
         raw = sampling is not None or grammar is not None
         result, taps = self.inner.run(
-            ids, pos, return_logits=raw, image_embeds=image_embeds
+            ids, pos, return_logits=raw, image_embeds=image_embeds, need_taps=need_taps
         )
         if not raw:
             return result[0], taps
@@ -303,7 +316,14 @@ class Sm86Engine:
             encoded = encode_images(self.model_path, images, self.device)
             if count != len(encoded):
                 raise ValueError("Image token count does not match embedding rows")
-        token, taps, begin = self._prefill(prompt, cached, sampling, grammar, encoded)
+        try:
+            token, taps, begin = self._prefill(
+                prompt, cached, sampling, grammar, encoded
+            )
+        finally:
+            release = getattr(self.inner, "release_prefill_scratch", None)
+            if release is not None:
+                release()
         del encoded
         if draft is not None and begin > cached:
             floor = begin

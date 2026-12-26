@@ -904,3 +904,136 @@ extern "C" int sample_logits_fp16(const half *logits, int rows, int vocab,
                                        out_ids, out_flags);
   return cudaGetLastError();
 }
+
+// SM86 INT8 prefill. One 256-thread CTA owns a token for both quantizers.
+static __device__ __forceinline__ float warp_amax(float x) {
+#pragma unroll
+  for (int d = 16; d; d >>= 1)
+    x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, d));
+  return x;
+}
+
+static __device__ __forceinline__ float row_inverse(float amax, float *scale) {
+  __shared__ float maxima[8];
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  amax = warp_amax(amax);
+  if (!lane)
+    maxima[warp] = amax;
+  __syncthreads();
+  amax = warp_amax(lane < 8 ? maxima[lane] : 1.e-8f);
+  if (!threadIdx.x)
+    scale[blockIdx.x] = amax / 127.f;
+  return 127.f / amax;
+}
+
+static __device__ __forceinline__ int8_t quant_byte(float x, float inv) {
+  return max(-127, min(127, __float2int_rn(x * inv)));
+}
+
+__global__ void quant_rows(const uint4 *x, uint2 *out, float *scale, int width) {
+  int base = blockIdx.x * width;
+  float amax = 0.f;
+  for (int j = threadIdx.x; j < width; j += 256) {
+    uint4 v = x[base + j];
+    half h[8];
+    memcpy(h, &v, sizeof(v));
+#pragma unroll
+    for (int t = 0; t < 8; t++)
+      amax = fmaxf(amax, fabsf(__half2float(h[t])));
+  }
+  float inv = row_inverse(amax, scale);
+  for (int j = threadIdx.x; j < width; j += 256) {
+    uint4 v = x[base + j];
+    half h[8];
+    memcpy(h, &v, sizeof(v));
+    int8_t bytes[8];
+#pragma unroll
+    for (int t = 0; t < 8; t++)
+      bytes[t] = quant_byte(__half2float(h[t]), inv);
+    uint2 packed;
+    memcpy(&packed, bytes, sizeof(packed));
+    out[base + j] = packed;
+  }
+}
+
+extern "C" int quant_fp16_to_i8(const half *x, int8_t *out, float *row_scale,
+                                int m, int k, Stream s) {
+  if (m <= 0 || k <= 0 || k % 256)
+    return cudaErrorInvalidValue;
+  quant_rows<<<m, 256, 0, s>>>((const uint4 *)x, (uint2 *)out, row_scale, k / 8);
+  return cudaGetLastError();
+}
+
+static __device__ __forceinline__ float4 rescale(int4 v, float xs, float4 ws) {
+  return make_float4(v.x * xs * ws.x, v.y * xs * ws.y, v.z * xs * ws.z,
+                     v.w * xs * ws.w);
+}
+
+__global__ void dequant_rows(const int4 *y, const float *xs, const float4 *ws,
+                             uint2 *out, int width) {
+  int j = blockIdx.x * 256 + threadIdx.x;
+  if (j >= width)
+    return;
+  int i = blockIdx.y * width + j;
+  float4 f = rescale(y[i], xs[blockIdx.y], ws[j]);
+  out[i] = make_uint2(word(__floats2half2_rn(f.x, f.y)),
+                      word(__floats2half2_rn(f.z, f.w)));
+}
+
+extern "C" int dequant_i32_to_fp16(const int32_t *y32, const float *x_scale,
+                                   const float *w_scale, half *out, int m,
+                                   int n, Stream s) {
+  if (m <= 0 || n <= 0 || n % 8)
+    return cudaErrorInvalidValue;
+  dequant_rows<<<dim3((n + 1023) / 1024, m), 256, 0, s>>>(
+      (const int4 *)y32, x_scale, (const float4 *)w_scale, (uint2 *)out, n / 4);
+  return cudaGetLastError();
+}
+
+static __device__ __forceinline__ void swiglu4(const int4 *gu, float xs,
+                                               const float4 *ws, int width,
+                                               float (&v)[4]) {
+  float4 g = rescale(gu[0], xs, ws[0]);
+  float4 u = rescale(gu[width], xs, ws[width]);
+  v[0] = __fdividef(g.x, 1.f + __expf(-g.x)) * u.x;
+  v[1] = __fdividef(g.y, 1.f + __expf(-g.y)) * u.y;
+  v[2] = __fdividef(g.z, 1.f + __expf(-g.z)) * u.z;
+  v[3] = __fdividef(g.w, 1.f + __expf(-g.w)) * u.w;
+}
+
+__global__ void swiglu_rows(const int4 *gu, const float *xs, const float4 *ws,
+                            U *out, float *scale, int width) {
+  int base = blockIdx.x * width;
+  gu += 2 * base;
+  float x = xs[blockIdx.x], amax = 0.f;
+  for (int j = threadIdx.x; j < width; j += 256) {
+    float v[4];
+    swiglu4(gu + j, x, ws + j, width, v);
+#pragma unroll
+    for (int t = 0; t < 4; t++)
+      amax = fmaxf(amax, fabsf(v[t]));
+  }
+  float inv = row_inverse(amax, scale);
+  for (int j = threadIdx.x; j < width; j += 256) {
+    float v[4];
+    swiglu4(gu + j, x, ws + j, width, v);
+    int8_t bytes[4];
+#pragma unroll
+    for (int t = 0; t < 4; t++)
+      bytes[t] = quant_byte(v[t], inv);
+    U packed;
+    memcpy(&packed, bytes, sizeof(packed));
+    out[base + j] = packed;
+  }
+}
+
+extern "C" int swiglu_i32_to_i8(const int32_t *gu32, const float *x_scale,
+                               const float *w_scale, int8_t *out_i8,
+                               float *out_scale, int m, int hidden, Stream s) {
+  if (m <= 0 || hidden <= 0 || hidden % 256)
+    return cudaErrorInvalidValue;
+  swiglu_rows<<<m, 256, 0, s>>>((const int4 *)gu32, x_scale,
+                                (const float4 *)w_scale, (U *)out_i8,
+                                out_scale, hidden / 4);
+  return cudaGetLastError();
+}

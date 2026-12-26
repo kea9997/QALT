@@ -53,7 +53,7 @@ from .warm_sleep import (
 MODEL = "muse-glimmer-1.5-30b-nvfp4"
 INT4_MODEL = "muse-glimmer-1.5-30b-int4"
 INT4_DEFAULT = Path("/home/k/.local/share/muse-glimmer-15/models/INT4")
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 MAX_BODY = 32 << 20
 _TEXT_PART_TYPES = ("text", "input_text", "output_text")
 _IMAGE_PART_TYPES = ("image_url", "input_image", "image")

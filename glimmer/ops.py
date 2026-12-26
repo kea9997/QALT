@@ -27,6 +27,10 @@ def invoke(fn, *args):
 
 
 lib.plane_layout.argtypes = [P] * 3 + [I] * 3 + [P]
+lib.plane_to_i8.argtypes = [P] * 4 + [I, I, P]
+lib.quant_fp16_to_i8.argtypes = [P] * 3 + [I, I, P]
+lib.dequant_i32_to_fp16.argtypes = [P] * 4 + [I, I, P]
+lib.swiglu_i32_to_i8.argtypes = [P] * 5 + [I, I, P]
 lib.attention_out.argtypes = [P] * 7
 lib.plane4.argtypes = [P] * 5 + [I] * 5 + [P]
 
@@ -79,6 +83,26 @@ class Q4:
             return w
         invoke(lib.unpack4, self.w, self.meta, w, self.n, self.k)
         return w
+
+    def to_i8(self, scratch=None):
+        """Return row-major weights and FP32 scales. The weights alias scratch."""
+        if self.bits != 16:
+            raise ValueError("Expected SM86 16-bit plane layout")
+        size = self.n * self.k
+        if scratch is None:
+            scratch = self.w.new_empty(size, dtype=torch.int8)
+        if (
+            scratch.dtype != torch.int8
+            or scratch.device != self.w.device
+            or not scratch.is_contiguous()
+            or scratch.numel() < size
+            or scratch.data_ptr() % 8
+        ):
+            raise ValueError("Invalid INT8 weight scratch")
+        out = scratch.view(-1)[:size].view(self.n, self.k)
+        scale = self.w.new_empty(self.n, dtype=torch.float32)
+        invoke(lib.plane_to_i8, self.w, self.meta, out, scale, self.n, self.k)
+        return out, scale
 
     def attention(self, z, a):
         if self.bits != 16 or len(z) != 16:
@@ -163,6 +187,79 @@ class Q4:
             self.warps,
         )
         return y
+
+
+def quant_i8(x):
+    m, k = x.shape
+    if not x.is_cuda or x.dtype != torch.half or not m or not k or k % 256:
+        raise ValueError("Expected CUDA FP16 rows in groups of 256")
+    x = x.contiguous()
+    if x.data_ptr() % 16:
+        x = x.clone()
+    out = x.new_empty((m, k), dtype=torch.int8)
+    scale = x.new_empty(m, dtype=torch.float32)
+    invoke(lib.quant_fp16_to_i8, x, out, scale, m, k)
+    return out, scale
+
+
+def int8_mm(a, w):
+    """Multiply contiguous INT8 activations by row-major weights transposed."""
+    m, k = a.shape
+    if (
+        m < 64
+        or k % 8
+        or w.ndim != 2
+        or w.shape[0] % 8
+        or w.shape[1] != k
+        or not a.is_contiguous()
+        or not w.is_contiguous()
+        or a.dtype != torch.int8
+        or w.dtype != torch.int8
+    ):
+        raise ValueError("Invalid INT8 prefill matrices")
+    if m % 8:
+        a = torch.nn.functional.pad(a, (0, 0, 0, (-m) % 8))
+    return torch._int_mm(a, w.T)[:m]
+
+
+def _check_accumulator(y, xs, ws):
+    m, n = y.shape
+    if (
+        not y.is_cuda
+        or y.dtype != torch.int32
+        or not m
+        or not n
+        or n % 8
+        or xs.shape != (m,)
+        or ws.shape != (n,)
+        or xs.dtype != torch.float32
+        or ws.dtype != torch.float32
+        or xs.device != y.device
+        or ws.device != y.device
+        or not (y.is_contiguous() and xs.is_contiguous() and ws.is_contiguous())
+        or y.data_ptr() % 16
+        or ws.data_ptr() % 16
+    ):
+        raise ValueError("Invalid INT32 accumulator or row scales")
+    return m, n
+
+
+def dequant_i32(y, x_scale, w_scale):
+    m, n = _check_accumulator(y, x_scale, w_scale)
+    out = y.new_empty((m, n), dtype=torch.half)
+    invoke(lib.dequant_i32_to_fp16, y, x_scale, w_scale, out, m, n)
+    return out
+
+
+def swiglu_i32_to_i8(gu, x_scale, w_scale):
+    m, n = _check_accumulator(gu, x_scale, w_scale)
+    hidden = n // 2
+    if hidden % 256:
+        raise ValueError("Expected SwiGLU width in groups of 256")
+    out = gu.new_empty((m, hidden), dtype=torch.int8)
+    scale = gu.new_empty(m, dtype=torch.float32)
+    invoke(lib.swiglu_i32_to_i8, gu, x_scale, w_scale, out, scale, m, hidden)
+    return out, scale
 
 
 lib.postnorm.argtypes = [P] * 5 + [I, P]
