@@ -2,7 +2,7 @@
 
 # QALT Glimmer on one or two RTX 3090s
 
-**QALT v1.11.0** brings **100% Glimmer feature parity** to a single RTX 3090 (Linux, SM86 INT4) and the RTX 5090 Laptop (Windows, SM120 NVFP4). Both support on-demand vision, `KO-DFlash2` (`--assistant ko`), Warm Sleep, persistent `HostPrefix`, 262K context, GPU sampling, generation guards and the dashboard.
+With **QALT v1.12.0**, a single RTX 3090 (Linux, SM86 INT4) achieved **full speed and feature parity** with the RTX 5090 Laptop (Windows, SM120 NVFP4) in our Glimmer tests. **SM86 INT8 Tensor Core prefill** reached **2,899.8 tok/s at 4K (+62.4%)** and **2,779.6 tok/s at 16K (+60.2%)**.
 
 On Linux, use the [single-GPU API](#single-gpu-api) for Muse Glimmer 1.5 30B INT4 QAT + DFlash-2 on one 24 GB RTX 3090, or the [CLI](#command-line-inference) for greedy generation on one or two GPUs. Both Meta’s stock INT4 and `electroglyph/Muse-Glimmer-1.5-30B-INT4-uncensored` are supported. For Windows, see the [NVFP4 guide](../docs/G16.md).
 
@@ -52,8 +52,10 @@ The INT4 API supports GPU prefix reuse and these generation controls.
 
 #### Glimmer feature parity on a single RTX 3090
 
+Both GPUs support 262K context, GPU sampling, generation guards and the dashboard. On a two-card host, use `--device 1` to run Glimmer on one RTX 3090 and leave GPU 0 entirely free.
+
 - **On-demand local vision** uses a 50-layer BF16 ViT (`glimmer/vision_sm86.py`) that streams 1,309 tensors from `model-00004-of-00004.safetensors` only when needed. Send a base64 data URL in an OpenAI `image_url` part. Image encoding and the answer took **1.06 s** end to end (305.3 tok/s decode), with **0.0 MiB** of permanent vision VRAM.
-- **Warm Sleep and persistent `HostPrefix`** (`glimmer/sm86_warm.py`) reduced VRAM use from **20,784 to 764 MiB** during sleep. Wake from host RAM took **1.44 s**. Restoring the KV cache for **1,990/2,006** tokens took **19.5 ms** with a 4 GiB LRU budget. v1.11.0 fixes Linux `MemAvailable` detection in `/proc/meminfo`.
+- **Warm Sleep and persistent `HostPrefix`** (`glimmer/sm86_warm.py`) reduced VRAM use from **20,784 to 764 MiB** during sleep. Wake from host RAM took **1.44 s**. Restoring the KV cache for **1,990/2,006** tokens took **19.5 ms** with a 4 GiB LRU budget.
 - **`KO-DFlash2`** increased Korean prose speed by **8.8%** (125.19 → 136.22 tok/s). The output matched the stock assistant token for token (**768/768**, 100% lossless).
 
 To try the Korean drafter, stop the stock server and keep `MODEL` and `QALT_API_KEY` set. The first command converts the 83-tensor Apache-2.0 patch to SM86 fractional INT4. The second starts the API with the converted assistant.
@@ -68,16 +70,25 @@ The converter looks for `~/.local/share/muse-glimmer-15/models/INT4-assistant` f
 
 #### RTX 3090 vs RTX 5090 Laptop
 
-Muse Glimmer 1.5 30B + DFlash-2, same prompts on both 24 GB GPUs. Speeds are pooled decode in tok/s.
+We ran Muse Glimmer 1.5 30B INT4 QAT with `KO-DFlash2` (`--assistant ko`) on one 24 GB RTX 3090. Here’s how **SM86 INT8 Tensor Core prefill** changed throughput on that card.
+
+| Input | Before (tok/s) | INT8 (tok/s) | Speedup |
+|---|---:|---:|---:|
+| 4K | 1,785.5 | **2,899.8** | **+62.4%** |
+| 16K | 1,735.6 | **2,779.6** | **+60.2%** |
+
+The RTX 3090 reached the high end of the RTX 5090 Laptop’s 4K range (2,400–2,850+ tok/s) and matched its speed at 16K. The default `QALT_SM86_INT8_PREFILL=all` keeps attention in layers `0..3` in exact FP16, following G16’s `bf16-first` approach. Before starting the server, set `QALT_SM86_INT8_PREFILL=mlp` to use INT8 only for the MLP or `QALT_SM86_INT8_PREFILL=0` to disable INT8 prefill.
+
+Both GPUs ran the same prompts. **Pooled decode** is the total generated tokens divided by total decode time (tok/s).
 
 | Workload | RTX 3090 · SM86 INT4 QAT | RTX 5090 Laptop · SM120 NVFP4 | RTX 3090 relative to Laptop |
 |---|---:|---:|---:|
-| [v1.9.2](../docs/G16.md#v192-measurements) · 6 cases · `auto` | 193.58 | 204.59 | 94.6% |
-| [v1.9.2](../docs/G16.md#v192-measurements) · 6 cases · `off` | 49.15 | 41.32 | +19% |
-| `fresh100` · 100 prompts · `low` | **183.00** | 169.09 | **+8.2%** |
-| `fresh100` · exact checks | **19/19** | **19/19** | Tie |
+| `fresh100` · 100 prompts · `low`, `T=0` | **189.20** | 169.09 | **+11.9%** |
+| `fresh100` · exact checks | **19/19** | **19/19** | 100% on both |
+| [v1.9.2](../docs/G16.md#v192-measurements) · 6 cases · `auto` | **198.89** | 204.59 | 97.2% |
+| [v1.9.2](../docs/G16.md#v192-measurements) · 6 cases · `off` | **49.17** | 41.32 | +19.0% |
 
-The RTX 3090 stopped naturally on **99/100** prompts. The remaining hardware advantage for SM120 is FP4 prefill, about **1.5×** as fast as the RTX 3090’s **1,785.5 tok/s at 4K** and **1,735.6 tok/s at 16K**.
+On the RTX 3090, **98/100** `fresh100` prompts stopped naturally. Total runtime fell from **199.92 s to 149.88 s**, saving 50.0 s. Peak readings were 62°C, 68% fan speed and 299 W. In the six-case `auto` run, `tool` reached **393.4 tok/s** and `ko_think` reached **218.8 tok/s**.
 
 ### Command-line inference
 

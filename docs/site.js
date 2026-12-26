@@ -10,8 +10,8 @@ const starts = {
   },
   int4: {
     shell:"BASH", commands:"# Set MODEL and ASSISTANT to the two local weight directories.\nexport QALT_API_KEY=\"$(python -c 'import secrets; print(secrets.token_urlsafe(32))')\"\nbash glimmer/build.sh\npython -m glimmer.local_api --backend int4 --device 0 --ctx 262144 --port 18090 --dashboard-port 8089 --idle 0 --smart-unload \\\n  --model \"$MODEL\" --assistant \"$ASSISTANT\"",
-    note:["Linux · CUDA 13.2 · RTX 3090 24 GB. Set MODEL and ASSISTANT to the INT4 QAT and stock DFlash-2 directories. For KO-DFlash2 in the default layout, run python -m glimmer.apply_ko_dflash2 --format int4 before starting the API and use --assistant ko. API on port 18090, dashboard on 8089.",
-          "리눅스 · CUDA 13.2 · RTX 3090 24GB. MODEL에 INT4 QAT 경로를, ASSISTANT에 기본 DFlash-2 경로를 지정하세요. 기본 경로에서 KO-DFlash2를 쓰려면 python -m glimmer.apply_ko_dflash2 --format int4 실행 후 --assistant ko 옵션으로 서버를 시작하세요. API 포트는 18090, 대시보드 포트는 8089입니다."],
+    note:["Linux · CUDA 13.2 · RTX 3090 24 GB. Set MODEL and ASSISTANT to the INT4 QAT and stock DFlash-2 directories. For KO-DFlash2 in the default layout, run python -m glimmer.apply_ko_dflash2 --format int4 before starting the API and use --assistant ko. Stock and uncensored INT4 are supported. On a two-card host, --device 1 leaves GPU 0 entirely free. API on port 18090, dashboard on 8089.",
+          "리눅스 · CUDA 13.2 · RTX 3090 24GB. MODEL에 INT4 QAT 경로를, ASSISTANT에 기본 DFlash-2 경로를 지정하세요. 기본 경로에서 KO-DFlash2를 쓰려면 python -m glimmer.apply_ko_dflash2 --format int4 실행 후 --assistant ko 옵션으로 서버를 시작하세요. 기본 INT4와 무검열 INT4를 모두 지원합니다. GPU가 두 장이면 --device 1로 GPU 0을 다른 작업에 온전히 남겨 둘 수 있습니다. API 포트는 18090, 대시보드 포트는 8089입니다."],
     url:["glimmer/README.md#build-and-run","README_KO.md#리눅스-rtx-3090-한-장으로-빠른-시작"]
   },
   nano: {
@@ -88,17 +88,29 @@ function chart(){
   const update=suite.value==="v180";
   get("prefixLabel").hidden=!update;
   if(suite.value==="parity"){
-    get("metric").parentElement.hidden=true;
     get("method").href=docs+(ko?"README_KO.md#rtx-3090과-rtx-5090-laptop-비교":"glimmer/README.md#rtx-3090-vs-rtx-5090-laptop");
-    text("protocol","Glimmer 1.5 30B + DFlash-2 · fresh100 · same 100 prompts · low effort · pooled decode",
-         "Glimmer 1.5 30B + DFlash-2 · fresh100 · 동일한 프롬프트 100개 · low · 종합 생성 속도");
-    bars(["RTX 3090","RTX 5090 Laptop"],[183.00,169.09],2);
-    text("difference","The RTX 3090 decoded 8.2% faster. Both GPUs passed 19/19 exact checks. The RTX 3090 stopped naturally on 99/100 prompts.",
-         "RTX 3090의 생성 속도가 8.2% 빨랐습니다. 두 GPU 모두 정답 일치 검사 19개를 전부 통과했고 RTX 3090에서는 100건 중 99건이 자연 종료됐습니다.");
-    text("sample","On the RTX 3090, image encoding and the answer took 1.06 s with 0.0 MiB of permanent vision VRAM. KO-DFlash2 sped up Korean prose by 8.8% with 768/768 identical tokens. Warm Sleep woke in 1.44 s and HostPrefix restored 1,990/2,006 tokens in 19.5 ms.",
-         "RTX 3090에서 이미지 인코딩부터 답변까지 1.06초가 걸렸고 비전용 상주 VRAM은 0.0 MiB였습니다. KO-DFlash2로 한국어 산문 생성이 8.8% 빨라졌고 768토큰이 모두 일치했습니다. 웜 슬립에서 1.44초 만에 복귀했고 HostPrefix가 19.5 ms 만에 2,006토큰 중 1,990토큰을 복원했습니다.");
-    text("fine","The RTX 3090 reached 1,785.5 tok/s at 4K and 1,735.6 tok/s at 16K during prefill. SM120 hardware FP4 prefill was about 1.5× as fast.",
-         "RTX 3090의 프리필 속도는 4K에서 1,785.5 tok/s, 16K에서 1,735.6 tok/s였습니다. SM120의 하드웨어 FP4 프리필은 약 1.5배 빨랐습니다.");
+    if(metric===0){
+      text("protocol","One RTX 3090 24 GB · Glimmer 1.5 30B INT4 QAT + KO-DFlash2 · before and after SM86 INT8 Tensor Core prefill",
+           "RTX 3090 24GB 한 장 · Glimmer 1.5 30B INT4 QAT + KO-DFlash2 · SM86 INT8 Tensor Core 프리필 적용 전후");
+      bars(ko?["4K · 적용 전","4K · INT8","16K · 적용 전","16K · INT8"]:["4K · Before","4K · INT8","16K · Before","16K · INT8"],
+           [1785.5,2899.8,1735.6,2779.6]);
+      text("difference","Prefill throughput rose 62.4% at 4K and 60.2% at 16K. The RTX 3090 reached the high end of the RTX 5090 Laptop’s 4K range (2,400–2,850+ tok/s) and matched its speed at 16K.",
+           "프리필 처리량이 4K에서 62.4%, 16K에서 60.2% 늘었습니다. RTX 3090은 4K에서 RTX 5090 Laptop의 실측 범위(2,400–2,850+ tok/s) 상단에 도달했고 16K에서도 동등한 속도를 냈습니다.");
+      text("sample","The default QALT_SM86_INT8_PREFILL=all keeps attention in layers 0..3 in exact FP16, following G16’s bf16-first approach. Set QALT_SM86_INT8_PREFILL=mlp for MLP only or QALT_SM86_INT8_PREFILL=0 to disable INT8 prefill.",
+           "기본값 QALT_SM86_INT8_PREFILL=all은 G16의 bf16-first와 같은 방식으로 첫 네 레이어(0..3)의 어텐션을 FP16으로 유지합니다. QALT_SM86_INT8_PREFILL=mlp는 MLP에만 INT8을 적용하고 QALT_SM86_INT8_PREFILL=0은 INT8 프리필을 끕니다.");
+      text("fine","On-demand vision used 0.0 MiB of permanent VRAM and took 1.06 s end to end (305.3 tok/s decode). KO-DFlash2 (--assistant ko) sped up Korean prose by 8.8% with 768/768 identical tokens. Warm Sleep woke in 1.44 s and HostPrefix restored 1,990/2,006 tokens in 19.5 ms.",
+           "온디맨드 비전의 상주 VRAM은 0.0 MiB였고 이미지 인코딩부터 답변까지 1.06초가 걸렸습니다(생성 305.3 tok/s). KO-DFlash2(--assistant ko)로 한국어 산문 생성이 8.8% 빨라졌고 768토큰이 모두 일치했습니다. 웜 슬립 복귀는 1.44초, HostPrefix의 KV 복원은 19.5 ms(1,990/2,006토큰)가 걸렸습니다.");
+      return;
+    }
+    text("protocol","Glimmer 1.5 30B · fresh100 · same 100 prompts · low effort · T=0 · pooled decode",
+         "Glimmer 1.5 30B · fresh100 · 동일한 프롬프트 100개 · low · T=0 · 종합 생성 속도");
+    bars(["RTX 3090","RTX 5090 Laptop"],[189.20,169.09],2);
+    text("difference","The RTX 3090 decoded 11.9% faster. Both GPUs passed 19/19 exact checks (100%). On the RTX 3090, 98/100 prompts stopped naturally.",
+         "RTX 3090의 생성 속도가 11.9% 빨랐습니다. 두 GPU 모두 정답 일치 검사 19건을 모두 통과했고(100%) RTX 3090에서는 100건 중 98건이 자연 종료됐습니다.");
+    text("sample","With KO-DFlash2 and INT8 prefill on the RTX 3090, total runtime fell from 199.92 s to 149.88 s, saving 50.0 s. Peak readings were 62°C, 68% fan speed and 299 W.",
+         "RTX 3090에서 KO-DFlash2와 INT8 프리필을 사용하자 전체 실행 시간이 199.92초에서 149.88초로 50.0초 줄었습니다. 최고 온도는 62°C, 최대 팬 속도는 68%, 최대 소비 전력은 299W였습니다.");
+    text("fine","In the v1.9.2 six-case test, the RTX 3090 reached 198.89 tok/s in auto (97.2% of the Laptop’s 204.59 tok/s), including 393.4 tok/s on tool and 218.8 tok/s on ko_think. With drafting off it reached 49.17 tok/s vs 41.32 tok/s (+19.0%).",
+         "v1.9.2의 6개 사례에서 RTX 3090의 auto 생성 속도는 198.89 tok/s로 Laptop(204.59 tok/s)의 97.2%였습니다. tool은 393.4 tok/s, ko_think는 218.8 tok/s였습니다. off에서는 49.17 tok/s로 Laptop(41.32 tok/s)보다 19.0% 빨랐습니다.");
     return;
   }
   if(update){
@@ -224,7 +236,7 @@ function render(){
   words.forEach(el=>el.textContent=ko?el.dataset.ko:el.dataset.en);
   get("lang").textContent=ko?"English":"한국어";
   document.querySelector("[data-doc]").href=ko?docs+"README_KO.md":repo+"#readme";
-  document.querySelector(".version").href=repo+"/releases/tag/v1.11.0";
+  document.querySelector(".version").href=repo+"/releases/tag/v1.12.0";
   guide(); chart();
 }
 get("lang").onclick=()=>{
@@ -239,7 +251,7 @@ get("share").onclick=async()=>{
   if(suite.value==="legacy") url.searchParams.set("tokens",get("length").value);
   if(suite.value==="v180") url.searchParams.set("count",prefix.value);
   else if(["concise","glimmer"].includes(suite.value)) url.searchParams.set("group",group.value);
-  else if(!["tasks","parity"].includes(suite.value)) url.searchParams.set("metric",metric?"decode":"prefill");
+  else if(suite.value!=="tasks") url.searchParams.set("metric",metric?"decode":"prefill");
   if(ko) url.searchParams.set("lang","ko");
   url.hash="results";
   try {

@@ -4,11 +4,11 @@
 
 [![QALT · Glimmer 30B on RTX 5090 Laptop or RTX 3090 · Nano 95B on dual RTX 3090](docs/assets/banner.svg)](https://kea9997.github.io/QALT/?lang=ko)
 
-[![Glimmer](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml) [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![QALT v1.11.0](https://img.shields.io/badge/release-v1.11.0-006979?labelColor=21142f)](https://github.com/kea9997/QALT/releases/tag/v1.11.0)
+[![Glimmer](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml) [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![QALT v1.12.0](https://img.shields.io/badge/release-v1.12.0-006979?labelColor=21142f)](https://github.com/kea9997/QALT/releases/tag/v1.12.0)
 
-**QALT v1.11.0**부터 RTX 3090 한 장(리눅스, SM86 INT4)과 RTX 5090 Laptop(Windows, SM120 NVFP4)에서 **Glimmer 기능을 100% 동일하게** 사용할 수 있습니다. 두 환경 모두 온디맨드 비전, `KO-DFlash2`(`--assistant ko`), 웜 슬립, `HostPrefix` 캐시 유지, 262K 문맥, GPU 샘플링, 반복 생성 방지 기능과 대시보드를 지원합니다.
+**QALT v1.12.0**에서 RTX 3090 한 장(리눅스, SM86 INT4)이 RTX 5090 Laptop(Windows, SM120 NVFP4)과 **Glimmer 실측 속도와 기능 모두에서 동등한 수준**에 도달했습니다. **SM86 INT8 Tensor Core 프리필**로 4K 입력은 **2,899.8 tok/s(+62.4%)**, 16K 입력은 **2,779.6 tok/s(+60.2%)**를 기록했습니다.
 
-[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [3090과 5090 Laptop 비교](#rtx-3090과-rtx-5090-laptop-비교) · [Truth 200 1위 (#68)](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.11.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.11.0)
+[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [3090과 5090 Laptop 비교](#rtx-3090과-rtx-5090-laptop-비교) · [Truth 200 1위 (#68)](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.12.0 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.12.0)
 
 ## 하드웨어 지원 표
 
@@ -26,7 +26,7 @@ Windows에서 **Glimmer NVFP4는 [Truth Benchmark 200](https://yunjingyu.github.
 
 **드래프터 자동 조절**의 기본값은 `auto`입니다. 제안 토큰이 계속 채택되면 DFlash-2를 유지하고 연속으로 거절되면 한 토큰씩 생성하는 비용을 직접 측정합니다. [모드 선택과 저수락률 시험](docs/G16.md#adaptive-drafting)
 
-**[Windows 소스 패키지 받기 (v1.11.0)](https://github.com/kea9997/QALT/releases/download/v1.11.0/QALT-Glimmer-v1.11.0-Windows.zip)** · [공식 리더보드](https://yunjingyu.github.io/TruthBenchmark-Results/) · [Truth 200 #68 기록](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [원본 Gist](https://gist.github.com/kea9997/54f61a9f715088707cef333b1d41fa2d) · [내 GPU 실측 공유하기](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
+**[Windows 소스 패키지 받기 (v1.12.0)](https://github.com/kea9997/QALT/releases/download/v1.12.0/QALT-Glimmer-v1.12.0-Windows.zip)** · [공식 리더보드](https://yunjingyu.github.io/TruthBenchmark-Results/) · [Truth 200 #68 기록](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [원본 Gist](https://gist.github.com/kea9997/54f61a9f715088707cef333b1d41fa2d) · [내 GPU 실측 공유하기](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
 
 | Truth Benchmark 200 (#68) · 단일 RTX 5090 Laptop 24GB | 결과 | 핵심 강점 |
 |---|---:|---|
@@ -104,8 +104,10 @@ FP16 GPU 샘플링과 CUDA 그래프 재실행을 사용한 실측 결과입니�
 
 #### RTX 3090 한 장에서 쓰는 Glimmer의 모든 기능
 
+두 GPU 모두 262K 문맥, GPU 샘플링, 반복 생성 방지 기능과 대시보드를 지원합니다. GPU가 두 장이면 `--device 1`로 RTX 3090 한 장만 사용하고 GPU 0은 다른 작업에 온전히 남겨 둘 수 있습니다.
+
 - **온디맨드 로컬 비전**은 이미지가 들어올 때만 50레이어 BF16 ViT(`glimmer/vision_sm86.py`)가 `model-00004-of-00004.safetensors`에서 텐서 1,309개를 순차적으로 읽습니다. OpenAI `image_url`에 base64 데이터 URL을 넣어 보내세요. 이미지 인코딩부터 답변 완료까지 **1.06초**(생성 305.3 tok/s)가 걸렸고 비전용 상주 VRAM은 **0.0 MiB**였습니다.
-- **웜 슬립(Warm Sleep)과 `HostPrefix` 캐시 유지**를 지원합니다(`glimmer/sm86_warm.py`). 절전 중 VRAM 사용량이 **20,784 MiB에서 764 MiB**로 줄었습니다. 호스트 RAM에서 복귀하는 데 **1.44초**, 4 GiB LRU 캐시에서 **2,006토큰 중 1,990토큰**의 KV를 복원하는 데 **19.5 ms**가 걸렸습니다. v1.11.0에서는 리눅스 `/proc/meminfo`의 `MemAvailable` 값을 읽는 오류도 수정했습니다.
+- **웜 슬립(Warm Sleep)과 `HostPrefix` 캐시 유지**를 지원합니다(`glimmer/sm86_warm.py`). 절전 중 VRAM 사용량이 **20,784 MiB에서 764 MiB**로 줄었습니다. 호스트 RAM에서 복귀하는 데 **1.44초**, 4 GiB LRU 캐시에서 **2,006토큰 중 1,990토큰**의 KV를 복원하는 데 **19.5 ms**가 걸렸습니다.
 - **`KO-DFlash2`**로 한국어 산문 생성 속도가 **8.8%** 빨라졌습니다(125.19 → 136.22 tok/s). 기본 드래프터와 비교한 결과 출력 토큰이 **100% 일치**했습니다(768/768).
 
 기존 서버를 종료하고 `MODEL`과 `QALT_API_KEY` 설정은 유지하세요. 첫 명령은 텐서 83개로 구성된 Apache-2.0 패치를 SM86용 fractional INT4로 변환합니다. 두 번째 명령으로 한국어 드래프터를 적용한 API 서버를 시작하세요.
@@ -120,22 +122,31 @@ python -m glimmer.local_api --backend int4 --device 0 --ctx 262144 --model "$MOD
 
 #### RTX 3090과 RTX 5090 Laptop 비교
 
-두 24GB GPU에서 Muse Glimmer 1.5 30B와 DFlash-2에 같은 프롬프트를 입력했습니다. 생성 속도는 전체 생성 토큰 수를 전체 생성 시간으로 나눈 값입니다(단위 tok/s).
+RTX 3090 24GB 한 장에서 Muse Glimmer 1.5 30B INT4 QAT와 `KO-DFlash2`(`--assistant ko`)를 사용했습니다. **SM86 INT8 Tensor Core 프리필**을 적용한 전후의 처리량은 다음과 같습니다.
+
+| 입력 길이 | 적용 전 (tok/s) | INT8 적용 후 (tok/s) | 향상률 |
+|---|---:|---:|---:|
+| 4K | 1,785.5 | **2,899.8** | **+62.4%** |
+| 16K | 1,735.6 | **2,779.6** | **+60.2%** |
+
+4K에서는 RTX 5090 Laptop의 프리필 실측 범위(2,400–2,850+ tok/s) 상단에 도달했고 16K에서도 동등한 속도를 냈습니다. 기본값은 `QALT_SM86_INT8_PREFILL=all`입니다. G16의 `bf16-first`와 같은 방식으로 첫 네 레이어(`0..3`)의 어텐션은 FP16 연산을 그대로 유지합니다. 서버를 시작하기 전에 `QALT_SM86_INT8_PREFILL=mlp`로 설정하면 MLP에만 INT8을 적용하고, `QALT_SM86_INT8_PREFILL=0`으로 설정하면 INT8 프리필을 끕니다.
+
+두 GPU에 같은 프롬프트를 입력했습니다. **생성 속도**는 전체 생성 토큰 수를 전체 생성 시간으로 나눈 값입니다(단위 tok/s).
 
 | 측정 항목 | RTX 3090 · SM86 INT4 QAT | RTX 5090 Laptop · SM120 NVFP4 | Laptop 대비 RTX 3090 |
 |---|---:|---:|---:|
-| [v1.9.2](docs/G16.md#v192-measurements) · 6개 사례 · `auto` | 193.58 | 204.59 | 94.6% 수준 |
-| [v1.9.2](docs/G16.md#v192-measurements) · 6개 사례 · `off` | 49.15 | 41.32 | +19% |
-| `fresh100` · 프롬프트 100개 · `low` | **183.00** | 169.09 | **+8.2%** |
-| `fresh100` · 정답 일치 | **19/19** | **19/19** | 동일 |
+| `fresh100` · 프롬프트 100개 · `low`, `T=0` | **189.20** | 169.09 | **+11.9%** |
+| `fresh100` · 정답 일치 | **19/19** | **19/19** | 양쪽 모두 100% |
+| [v1.9.2](docs/G16.md#v192-measurements) · 6개 사례 · `auto` | **198.89** | 204.59 | 97.2% 수준 |
+| [v1.9.2](docs/G16.md#v192-measurements) · 6개 사례 · `off` | **49.17** | 41.32 | +19.0% |
 
-RTX 3090에서는 **100건 중 99건**이 자연 종료됐습니다. 남은 하드웨어 차이는 FP4 프리필 처리량입니다. RTX 3090은 **4K에서 1,785.5 tok/s**, **16K에서 1,735.6 tok/s**를 기록했고 SM120의 FP4 프리필은 약 **1.5배** 빨랐습니다.
+RTX 3090에서 `fresh100`은 **100건 중 98건**이 자연 종료됐고 전체 실행 시간은 **199.92초에서 149.88초**로 50.0초 줄었습니다. 최고 온도는 62°C, 최대 팬 속도는 68%, 최대 소비 전력은 299W였습니다. 6개 사례 중 `auto`에서 `tool`은 **393.4 tok/s**, `ko_think`는 **218.8 tok/s**를 기록했습니다.
 
 ## 미스트랄 나노 95B · RTX 3090 두 장에서 256K
 
 **[Truth Benchmark 200 #80](https://github.com/yunjingyu/TruthBenchmark-Results/issues/80) · 181/200 (90.5%)**를 IQ3_XXS + MTP로 기록했습니다. **코딩 42/50**, 수학 48/50, 과학 44/50, IFEval 47/50이며 생성 속도는 **가중 평균 132.4 tok/s**(산술 평균 134.6 tok/s)였습니다. `limits=0`, `loops=0`, `flags: []`.
 
-QALT v1.11.0에 포함된 Nano v1.9.0 API는 추가 VRAM 없이 [GPU 샘플링](nano/README.md#gpu-sampling-and-guards)을 지원하고 드래프트 단계에서 먼저 계산한 4,096개 행의 결과를 재사용합니다. 최종 답변용 토큰 확보, 반복 생성과 도구 호출 루프 차단, 중지 문자열 필터를 지원하며 응답에 `timings`와 `effective_settings`를 포함합니다.
+QALT v1.12.0에 포함된 Nano v1.9.0 API는 추가 VRAM 없이 [GPU 샘플링](nano/README.md#gpu-sampling-and-guards)을 지원하고 드래프트 단계에서 먼저 계산한 4,096개 행의 결과를 재사용합니다. 최종 답변용 토큰 확보, 반복 생성과 도구 호출 루프 차단, 중지 문자열 필터를 지원하며 응답에 `timings`와 `effective_settings`를 포함합니다.
 
 별도의 [256K 시험](docs/NANO_256K.md)에서 요청 12개의 평균 생성 속도는 **195.4 tok/s**였습니다. 가장 빨랐던 CSV 생성은 **219.3 tok/s**였습니다.
 

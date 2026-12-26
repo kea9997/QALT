@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QALT v1.11.0 · Full Glimmer feature parity on RTX 3090 and RTX 5090 Laptop</title>
-<meta name="description" content="One RTX 3090 now matches the RTX 5090 Laptop’s Glimmer 30B features, including on-demand vision, KO-DFlash2, Warm Sleep, persistent HostPrefix and 262K context.">
+<title>QALT v1.12.0 · Glimmer speed and feature parity on RTX 3090 and RTX 5090 Laptop</title>
+<meta name="description" content="SM86 INT8 Tensor Core prefill on one RTX 3090 reached 2,899.8 tok/s at 4K (+62.4%) and 2,779.6 tok/s at 16K (+60.2%) with Glimmer 30B.">
 <link rel="canonical" href="https://kea9997.github.io/QALT/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://kea9997.github.io/QALT/">
-<meta property="og:title" content="QALT v1.11.0 · Full Glimmer feature parity on RTX 3090 and RTX 5090 Laptop">
-<meta property="og:description" content="One RTX 3090 now matches the RTX 5090 Laptop’s Glimmer 30B features, including on-demand vision, KO-DFlash2, Warm Sleep, persistent HostPrefix and 262K context.">
+<meta property="og:title" content="QALT v1.12.0 · Glimmer speed and feature parity on RTX 3090 and RTX 5090 Laptop">
+<meta property="og:description" content="SM86 INT8 Tensor Core prefill on one RTX 3090 reached 2,899.8 tok/s at 4K (+62.4%) and 2,779.6 tok/s at 16K (+60.2%) with Glimmer 30B.">
 <meta property="og:image" content="https://kea9997.github.io/QALT/assets/share.png?v=256k-8eb65f7">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -20,7 +20,7 @@
 <link rel="icon" href="assets/qalt.svg?v=magenta1" type="image/svg+xml">
 <link rel="stylesheet" href="site.css?v=256k-8eb65f7">
 <script src="results.js?v=256k-8eb65f7" defer></script>
-<script src="site.js?v=1.11.0" defer></script>
+<script src="site.js?v=1.12.0" defer></script>
 </head>
 <body>
 <header><nav class="wrap" aria-label="Main">
@@ -37,9 +37,9 @@
 <main id="home">
 <section class="wrap hero">
 <div>
-<a class="version" href="https://github.com/kea9997/QALT/releases/tag/v1.11.0"><span>v1.11.0</span> <b data-ko="RTX 3090 ↔ 5090 기능 100% 동일 · 비전, KO-DFlash2, 웜 슬립 1.4초 복귀 ↗">Full RTX 3090 ↔ 5090 Parity: Vision, KO-DFlash2 &amp; 1.4s Warm Sleep ↗</b></a>
+<a class="version" href="https://github.com/kea9997/QALT/releases/tag/v1.12.0"><span>v1.12.0</span> <b data-ko="RTX 3090 · INT8 Tensor Core 프리필 60–62% 향상 ↗">RTX 3090 · 60–62% faster INT8 Tensor Core prefill ↗</b></a>
 <h1 lang="en"><span>Beyond VRAM.</span><br><em>Beyond Limits.</em></h1>
-<p data-ko="RTX 3090 한 장(리눅스, SM86 INT4)에서 RTX 5090 Laptop(Windows, SM120 NVFP4)과 동일한 Muse Glimmer 1.5 30B 기능을 모두 사용하세요. 두 환경 모두 262K 문맥, 온디맨드 비전, 한국어 드래프터, 웜 슬립 후에도 유지되는 HostPrefix 캐시, GPU 샘플링, 반복 생성 방지 기능과 대시보드를 지원합니다.">A single RTX 3090 (Linux, SM86 INT4) now has 100% feature parity with the RTX 5090 Laptop (Windows, SM120 NVFP4) for Muse Glimmer 1.5 30B. Both support 262K context, on-demand vision, Korean drafting, a HostPrefix cache that survives Warm Sleep, GPU sampling, generation guards and the dashboard.</p>
+<p data-ko="RTX 3090 한 장(리눅스, SM86 INT4)에서 Muse Glimmer 1.5 30B의 실측 속도와 기능이 모두 RTX 5090 Laptop(Windows, SM120 NVFP4)과 동등한 수준에 도달했습니다. INT8 Tensor Core 프리필은 4K에서 2,899.8 tok/s, 16K에서 2,779.6 tok/s를 기록했습니다. 두 환경 모두 262K 문맥, 온디맨드 비전, KO-DFlash2, 웜 슬립과 HostPrefix 캐시 유지를 지원합니다.">A single RTX 3090 (Linux, SM86 INT4) now achieves full speed and feature parity with the RTX 5090 Laptop (Windows, SM120 NVFP4) in our Muse Glimmer 1.5 30B tests. INT8 Tensor Core prefill reached 2,899.8 tok/s at 4K and 2,779.6 tok/s at 16K. Both support 262K context, on-demand vision, KO-DFlash2, Warm Sleep and persistent HostPrefix.</p>
 <div class="actions"><a class="cta" href="#setup" data-ko="설치 시작하기 →">Get started →</a><a href="#results" data-ko="성능 비교 ↓">Compare speeds ↓</a></div>
 </div>
 <figure aria-hidden="true">
@@ -49,10 +49,10 @@
 </section>
 <div class="band"><div class="wrap stats">
 <div><strong>184/200</strong><span data-ko="RTX 5090 Laptop · Glimmer NVFP4">RTX 5090 Laptop · Glimmer NVFP4</span></div>
-<div><strong>247–252 <small>tok/s</small></strong><span data-ko="RTX 3090 한 장 · Glimmer INT4 수학 추론">Single RTX 3090 · Glimmer INT4 math</span></div>
+<div><strong>2,899.8 <small>tok/s</small></strong><span data-ko="RTX 3090 한 장 · Glimmer 4K 프리필">Single RTX 3090 · Glimmer 4K prefill</span></div>
 <div><strong>181/200</strong><span data-ko="RTX 3090 두 장 · Nano IQ3_XXS + MTP">Dual RTX 3090 · Nano IQ3_XXS + MTP</span></div>
 </div>
-<p class="conditions wrap" data-ko="Truth Benchmark 200 가중 평균 · Glimmer #68 169.63 tok/s · Nano #80 132.4 tok/s. RTX 3090 한 장의 속도는 별도 수학 추론 시험에서 측정했습니다(DFlash-2, effort=high, T=0.5).">Truth Benchmark 200 weighted decode · Glimmer #68 at 169.63 tok/s · Nano #80 at 132.4 tok/s. Single-3090 speed comes from a separate math test with DFlash-2, effort=high and T=0.5.</p>
+<p class="conditions wrap" data-ko="Truth Benchmark 200 가중 평균 생성 속도 · Glimmer #68 169.63 tok/s · Nano #80 132.4 tok/s. RTX 3090 한 장의 4K 프리필은 INT4 QAT와 KO-DFlash2로 별도 측정했습니다.">Truth Benchmark 200 weighted decode · Glimmer #68 at 169.63 tok/s · Nano #80 at 132.4 tok/s. We measured 4K prefill separately on one RTX 3090 with INT4 QAT and KO-DFlash2.</p>
 </div>
 <section class="wrap block" id="setup">
 <div class="eyebrow" data-ko="01 / 설치">01 / INSTALL</div>
@@ -142,7 +142,7 @@ python -m glimmer.local_api --backend int4 --device 0 --ctx 262144 --port 18090 
 </main>
 <footer><div class="wrap"><a class="brand" href="#home"><img src="assets/qalt.svg?v=magenta1" width="30" height="30" alt=""><span>QALT</span></a>
 <a href="https://github.com/kea9997/QALT/blob/main/LICENSE">MIT</a>
-<a href="https://github.com/kea9997/QALT/releases/download/v1.11.0/QALT-Glimmer-v1.11.0-Windows.zip" data-ko="v1.11.0 · Windows 소스 받기 ↓">v1.11.0 · Windows source kit ↓</a>
+<a href="https://github.com/kea9997/QALT/releases/download/v1.12.0/QALT-Glimmer-v1.12.0-Windows.zip" data-ko="v1.12.0 · Windows 소스 받기 ↓">v1.12.0 · Windows source kit ↓</a>
 <a href="https://github.com/kea9997/QALT/releases" data-ko="전체 릴리스 ↗">Releases ↗</a>
 <a href="https://github.com/kea9997/QALT/issues">Issues ↗</a>
 </div></footer>
