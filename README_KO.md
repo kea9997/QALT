@@ -35,14 +35,27 @@ ZIP을 풀고 해당 폴더에서 아래 두 명령만 실행하세요. Windows�
 .\qalt-glimmer.cmd
 ```
 
-**Hermes, Cline, Cursor, Open WebUI, DeepSeek Harness**에 연결하려면 한 줄로 OpenAI 호환 API와 한영 대시보드를 함께 띄우세요.
+**Hermes, Cline, Cursor, Open WebUI, DeepSeek Harness**에 연결하려면 한 줄로 OpenAI 호환 API와 한영 대시보드를 함께 띄우세요 (`--idle 0`을 주면 전원 연결 시 상시 로딩 + 웜 슬립·스마트 자동 언로드가 동작합니다).
 
 ```powershell
 $env:QALT_API_KEY = & .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
-.\.venv\Scripts\python.exe -X utf8 -m glimmer.local_api --port 18090 --idle 300 --dashboard-port 8089
+.\.venv\Scripts\python.exe -X utf8 -m glimmer.local_api --port 18090 --idle 0 --dashboard-port 8089
 ```
 
 엔드포인트: `http://127.0.0.1:18090/v1` · 모델 ID: `muse-glimmer-1.5-30b-nvfp4` · 대시보드: `http://127.0.0.1:8089/` (텍스트, SSE 스트리밍, 도구 호출, OpenAI `image_url` 이미지 입력 지원).
+
+#### 선택: 한국어 특화 DFlash-2 드래프터 (`KO-DFlash2`, 한글 산문 `+20.9%` · 완전 무손실)
+
+[`bjh1004/Muse-Glimmer-1.5-KO-DFlash2-Basalt-Patch`](https://huggingface.co/bjh1004/Muse-Glimmer-1.5-KO-DFlash2-Basalt-Patch)(Apache-2.0)의 5블록 드래프터 패치를 한 줄로 SHA256 검증·변환해 별도 폴더에 설치합니다(기본 assistant 원본은 유지).
+
+```powershell
+.\.venv\Scripts\python.exe -m glimmer.apply_ko_dflash2
+.\qalt-glimmer.cmd --assistant ko --chat
+# 또는 로컬 API (전원 상시 로딩 + 웜 슬립 + 스마트 자동 언로드 + KO-DFlash2):
+.\.venv\Scripts\python.exe -X utf8 -m glimmer.local_api --port 18090 --idle 0 --assistant ko --dashboard-port 8089
+```
+
+환경변수 `QALT_ASSISTANT=ko`로 기본값 고정 가능(원복은 `--assistant stock` 또는 해제). RTX 5090 Laptop `ABBA` 교차 실측(그리디 `T=0`, **토큰 100% 완전 일치**): 한글 산문 **`+20.89%`**(`78.59 → 95.00 tok/s`, 소설 **`+36.09%`**), 한글 실용 **`+9.50%`**, 영어 코딩 **`+1.50%`**, 영어 추론 `-0.46%`. 상세 안내: [docs/G16.md](docs/G16.md#optional-korean-drafter-ko-dflash2)
 
 짧은 첫 질문은 `.\qalt-glimmer.cmd --chat --effort low --limit 256`으로 시험하세요. 기본 실행은 `xhigh`이며 최대 8,192토큰입니다. 업그레이드할 때는 먼저 공유 서버를 종료하고 새 폴더에서 압축을 푼 뒤 기존 `models`를 재사용할 수 있습니다.
 

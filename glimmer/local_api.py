@@ -17,7 +17,17 @@ from jinja2 import TemplateError
 from .block_kv import BlockKvConfig, BlockKvStore
 from .guards import NonFiniteLogits, StopSequenceFilter
 from .host_prefix import EditCheckpoints, HostPrefix
-from .nvfp4 import ASSISTANT, DEFAULT, STOP, VOCAB, DecodeOptions, Engine, Sampler
+from .nvfp4 import (
+    ASSISTANT,  # noqa: F401 - preserve public re-export
+    DEFAULT,
+    KO_ASSISTANT,
+    STOP,
+    VOCAB,
+    DecodeOptions,
+    Engine,
+    Sampler,
+    resolve_assistant,
+)
 from .nvfp4_chat import TextTokenizer, prepare_chat, prepare_request, ui
 from .reasoning import DEFAULT_LIMIT, MAX_LIMIT, resolve_effort
 from .selective_prefill import SelectivePrefillConfig
@@ -614,15 +624,6 @@ def normalize(request):
         )
         messages = [{**messages[0], "content": template}, *messages[1:]]
     return messages, tools, functions, limit, effort
-
-
-def resolve_assistant(assistant=None):
-    if assistant is not None:
-        return Path(assistant)
-    env = os.environ.get("QALT_ASSISTANT", "").strip()
-    if env:
-        return Path(env)
-    return Path(ASSISTANT)
 
 
 class Runtime:
@@ -1376,9 +1377,9 @@ def main():
     )
     parser.add_argument(
         "--assistant",
-        type=Path,
+        type=str,
         default=None,
-        help="Override DFlash-2 assistant directory (or set QALT_ASSISTANT)",
+        help="DFlash-2 assistant directory, 'ko', or 'stock' (or set QALT_ASSISTANT)",
     )
     args = parser.parse_args()
     if (args.dashboard_tailnet or args.dashboard_history) and not args.dashboard_port:
@@ -1387,7 +1388,10 @@ def main():
     if (
         args.assistant is not None or os.environ.get("QALT_ASSISTANT", "").strip()
     ) and not assistant_path.is_dir():
-        parser.error(f"Assistant directory not found: {assistant_path}")
+        hint = ""
+        if assistant_path == Path(KO_ASSISTANT):
+            hint = " Run: python -m glimmer.apply_ko_dflash2"
+        parser.error(f"Assistant directory not found: {assistant_path}.{hint}")
     key = os.environ.pop("QALT_API_KEY", "")
     if len(key) < 24 or not key.isascii() or args.idle < 0:
         parser.error(

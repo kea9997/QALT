@@ -35,14 +35,27 @@ Extract the ZIP and run these two commands inside the folder. You need 64-bit Py
 .\qalt-glimmer.cmd
 ```
 
-Want to connect **Hermes, Cline, Cursor, Open WebUI, or DeepSeek Harness**? Launch the OpenAI-compatible API + EN/KO dashboard in one command:
+Want to connect **Hermes, Cline, Cursor, Open WebUI, or DeepSeek Harness**? Launch the OpenAI-compatible API + EN/KO dashboard in one command (use `--idle 0` on AC power to keep it loaded with Warm Sleep + Smart Auto-Unload):
 
 ```powershell
 $env:QALT_API_KEY = & .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
-.\.venv\Scripts\python.exe -X utf8 -m glimmer.local_api --port 18090 --idle 300 --dashboard-port 8089
+.\.venv\Scripts\python.exe -X utf8 -m glimmer.local_api --port 18090 --idle 0 --dashboard-port 8089
 ```
 
 Endpoint: `http://127.0.0.1:18090/v1` · Model ID: `muse-glimmer-1.5-30b-nvfp4` · Dashboard: `http://127.0.0.1:8089/` (supports text, SSE streaming, tool calls, and OpenAI `image_url` vision payloads).
+
+#### Optional: Korean DFlash-2 Drafter (`KO-DFlash2`, +20.9% Korean prose, lossless)
+
+Convert the Apache-2.0 Korean-distilled 5-block drafter patch from [`bjh1004/Muse-Glimmer-1.5-KO-DFlash2-Basalt-Patch`](https://huggingface.co/bjh1004/Muse-Glimmer-1.5-KO-DFlash2-Basalt-Patch) in one command (SHA256-verified against all 83 tensors; keeps the stock assistant untouched):
+
+```powershell
+.\.venv\Scripts\python.exe -m glimmer.apply_ko_dflash2
+.\qalt-glimmer.cmd --assistant ko --chat
+# Or for the local API (always-loaded on AC + Warm Sleep + Smart Auto-Unload):
+.\.venv\Scripts\python.exe -X utf8 -m glimmer.local_api --port 18090 --idle 0 --assistant ko --dashboard-port 8089
+```
+
+Set `QALT_ASSISTANT=ko` to make it your default (pass `--assistant stock` or unset to revert). Verified on RTX 5090 Laptop (`ABBA`, greedy `T=0`, **100% exact token match**): Korean prose **`+20.89%`** (`78.59 → 95.00 tok/s`, story `+36.09%`), Korean practical **`+9.50%`**, English coding **`+1.50%`**, English reasoning `-0.46%`. See [docs/G16.md](docs/G16.md#optional-korean-drafter-ko-dflash2).
 
 Try a short first turn with `.\qalt-glimmer.cmd --chat --effort low --limit 256`. The launcher defaults to `xhigh` and up to 8,192 output tokens. To upgrade, stop the shared server, extract into a fresh folder, and reuse your existing `models` directory.
 

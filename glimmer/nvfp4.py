@@ -64,6 +64,25 @@ def build_cache_prompt(prompt, spans, images):
 
 
 DEFAULT, ASSISTANT = [ROOT / repo.split("/")[1] for repo in REPOS]
+KO_ASSISTANT = ROOT / "Muse-Glimmer-1.5-30B-NVFP4-assistant-KO-DFlash2"
+
+
+def resolve_assistant(assistant=None):
+    """Resolve an assistant selector ('ko', 'stock', path, or None via QALT_ASSISTANT)."""
+    raw = assistant
+    if raw is None:
+        raw = os.environ.get("QALT_ASSISTANT", "").strip()
+    if isinstance(raw, Path):
+        return raw
+    text = str(raw or "").strip()
+    low = text.lower()
+    if not text or low == "stock":
+        return Path(ASSISTANT)
+    if low == "ko":
+        return Path(KO_ASSISTANT)
+    return Path(text)
+
+
 D, FF, VOCAB = 6656, 19968, 202048
 OUTPUT_MULTIPLIER = 0.19611613513818404
 LOGIT_SOFTCAP = 20.0
@@ -1894,7 +1913,13 @@ class Engine:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, default=DEFAULT)
-    parser.add_argument("--assistant", type=Path, nargs="?", const=ASSISTANT)
+    parser.add_argument(
+        "--assistant",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="DFlash-2 assistant directory, 'ko', 'stock', or bare flag to use QALT_ASSISTANT",
+    )
     parser.add_argument("--ctx", type=int, default=4096)
     parser.add_argument("--chunk", type=int, default=None)
     parser.add_argument("--limit", type=int)
@@ -1975,6 +2000,15 @@ def main():
         args.limit = min(DEFAULT_LIMIT, args.ctx // 2)
     if args.repeat < 1:
         parser.error("--repeat must be positive")
+    assistant_path = None
+    if args.assistant is not None:
+        selector = None if args.assistant == "auto" else args.assistant
+        assistant_path = resolve_assistant(selector)
+        if not assistant_path.is_dir():
+            hint = ""
+            if assistant_path == Path(KO_ASSISTANT):
+                hint = " Run: python -m glimmer.apply_ko_dflash2"
+            parser.error(f"Assistant directory not found: {assistant_path}.{hint}")
     from .nvfp4_chat import TextTokenizer, interact, prepare_request, ui
 
     if args.chat:
@@ -1992,7 +2026,7 @@ def main():
         args.ctx,
         args.chunk,
         not args.no_graphs,
-        args.assistant,
+        assistant_path,
         grouped=not args.scalar_decode,
         prompt_lookup=not args.no_prompt_lookup,
         residual_draft=not args.bf16_draft,
