@@ -1,8 +1,12 @@
 """Inference circuit breakers and streaming stop-sequence filtering for QALT."""
 
+import math
 import os
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 DEFAULT_MAX_REPEAT_TOKEN = 64
 
@@ -28,11 +32,18 @@ def max_repeat_token_limit():
 
 def check_finite_logits(logits, stage="logits"):
     """Reject NaN or Inf logits immediately before sampling or argmax."""
-    if not np.all(np.isfinite(logits)):
-        bad = np.flatnonzero(~np.isfinite(logits))
-        idx = int(bad[0])
+    if np is not None:
+        if not np.all(np.isfinite(logits)):
+            bad = np.flatnonzero(~np.isfinite(logits))
+            idx = int(bad[0])
+            raise NonFiniteLogits(
+                f"Non-finite logit detected at {stage} index={idx} count={len(bad)}"
+            )
+        return
+    bad = [i for i, v in enumerate(logits) if not math.isfinite(v)]
+    if bad:
         raise NonFiniteLogits(
-            f"Non-finite logit detected at {stage} index={idx} count={len(bad)}"
+            f"Non-finite logit detected at {stage} index={bad[0]} count={len(bad)}"
         )
 
 
