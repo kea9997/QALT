@@ -4,11 +4,11 @@
 
 [![QALT · Glimmer 30B on RTX 5090 Laptop or RTX 3090 · Nano 95B on dual RTX 3090](docs/assets/banner.svg)](https://kea9997.github.io/QALT/)
 
-[![Glimmer](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml) [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![QALT v1.10.0](https://img.shields.io/badge/release-v1.10.0-006979?labelColor=21142f)](https://github.com/kea9997/QALT/releases/tag/v1.10.0)
+[![Glimmer](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml) [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![QALT v1.11.0](https://img.shields.io/badge/release-v1.11.0-006979?labelColor=21142f)](https://github.com/kea9997/QALT/releases/tag/v1.11.0)
 
-**QALT v1.10.0** brings RTX 5090 Laptop (SM120) and RTX 3090 (SM86) support together in one open-source CUDA inference engine. Run Glimmer on a single 24 GB GPU or use two RTX 3090s for Nano with GPU sampling.
+**QALT v1.11.0** brings **100% Glimmer feature parity** to a single RTX 3090 (Linux, SM86 INT4) and the RTX 5090 Laptop (Windows, SM120 NVFP4). Both support on-demand vision, `KO-DFlash2` (`--assistant ko`), Warm Sleep, persistent `HostPrefix`, 262K context, GPU sampling, generation guards and the dashboard.
 
-[Website](https://kea9997.github.io/QALT/) · [Truth 200 #1 (#68)](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Nano 256K results](docs/NANO_256K.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.10.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.10.0)
+[Website](https://kea9997.github.io/QALT/) · [3090 vs 5090 Laptop](#rtx-3090-vs-rtx-5090-laptop) · [Truth 200 #1 (#68)](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Nano 256K results](docs/NANO_256K.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.11.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.11.0)
 
 ## Hardware Support Matrix
 
@@ -26,7 +26,7 @@ On Windows, **Glimmer NVFP4 ranked #1 among 30B models** on [Truth Benchmark 200
 
 **Adaptive drafting** uses `auto` by default. It keeps DFlash-2 active while proposals are useful and measures single-token cost after sustained misses. [Mode selection and low-acceptance results](docs/G16.md#adaptive-drafting)
 
-**[Download Windows source kit (v1.10.0)](https://github.com/kea9997/QALT/releases/download/v1.10.0/QALT-Glimmer-v1.10.0-Windows.zip)** · [Official Leaderboard](https://yunjingyu.github.io/TruthBenchmark-Results/) · [Truth 200 #68 Record](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Raw Run Gist](https://gist.github.com/kea9997/54f61a9f715088707cef333b1d41fa2d) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
+**[Download Windows source kit (v1.11.0)](https://github.com/kea9997/QALT/releases/download/v1.11.0/QALT-Glimmer-v1.11.0-Windows.zip)** · [Official Leaderboard](https://yunjingyu.github.io/TruthBenchmark-Results/) · [Truth 200 #68 Record](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Raw Run Gist](https://gist.github.com/kea9997/54f61a9f715088707cef333b1d41fa2d) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
 
 | Truth Benchmark 200 (#68) · Single RTX 5090 Laptop 24 GB | Result | Highlights |
 |---|---:|---|
@@ -87,7 +87,7 @@ One interleaved December 23 run used the same decoder, user text and 192 or 256 
 
 ### Linux Single-GPU RTX 3090 Quick Start
 
-**New in v1.10.0** · Serve Glimmer INT4 QAT with stock INT4 DFlash-2 at **262K** on one RTX 3090. The measured footprint was **20.9–21.6 GiB**. A second GPU stays free.
+Serve Glimmer INT4 QAT with stock INT4 DFlash-2 at **262K** on one RTX 3090. The measured footprint was **20.9–21.6 GiB**. Both Meta’s stock INT4 and `electroglyph/Muse-Glimmer-1.5-30B-INT4-uncensored` are supported.
 
 Follow the [Linux prerequisites](glimmer/README.md#build-and-run), set `MODEL` and `ASSISTANT` to the two local weight directories, then run from the repository root.
 
@@ -100,15 +100,42 @@ python -m glimmer.local_api --backend int4 --device 0 --ctx 262144 --port 18090 
 
 Use `http://127.0.0.1:18090/v1` with model `muse-glimmer-1.5-30b-int4` and the generated key. Open the dashboard at `http://127.0.0.1:8089/`.
 
-With FP16 GPU sampling and CUDA graph replay (`T=0.5`, `top_p=0.95`, `top_k=64`), math reasoning (`effort=high`) reached **247–252 tok/s**, Python coding **211.8 tok/s** (5.04× the 42.0 tok/s baseline without DFlash-2), and Korean SSE streaming **144–150 tok/s**. [Serving options and measurements](glimmer/README.md#single-gpu-api)
+With FP16 GPU sampling and CUDA graph replay (`T=0.5`, `top_p=0.95`, `top_k=64`), math reasoning (`effort=high`) reached **247–252 tok/s**, Python coding **211.8 tok/s** (5.04× the 42.0 tok/s baseline without DFlash-2), and Korean SSE streaming **144–150 tok/s**. Fixed seeds reproduced the same tokens in 100% of tested runs. [Serving options and measurements](glimmer/README.md#single-gpu-api)
 
-`KO-DFlash2` and on-demand ViT vision require SM120 NVFP4. The SM86 INT4 server handles text and tools.
+#### Glimmer feature parity on a single RTX 3090
+
+- **On-demand local vision** uses a 50-layer BF16 ViT (`glimmer/vision_sm86.py`) that streams 1,309 tensors from `model-00004-of-00004.safetensors` only when needed. Send a base64 data URL in an OpenAI `image_url` part. Image encoding and the answer took **1.06 s** end to end (305.3 tok/s decode), with **0.0 MiB** of permanent vision VRAM.
+- **Warm Sleep and persistent `HostPrefix`** (`glimmer/sm86_warm.py`) reduced VRAM use from **20,784 to 764 MiB** during sleep. Wake from host RAM took **1.44 s**. Restoring the KV cache for **1,990/2,006** tokens took **19.5 ms** with a 4 GiB LRU budget. v1.11.0 fixes Linux `MemAvailable` detection in `/proc/meminfo`.
+- **`KO-DFlash2`** increased Korean prose speed by **8.8%** (125.19 → 136.22 tok/s). The output matched the stock assistant token for token (**768/768**, 100% lossless).
+
+To try the Korean drafter, stop the stock server and keep `MODEL` and `QALT_API_KEY` set. The first command converts the 83-tensor Apache-2.0 patch to SM86 fractional INT4. The second starts the API with the converted assistant.
+
+```bash
+python -m glimmer.apply_ko_dflash2 --format int4
+python -m glimmer.local_api --backend int4 --device 0 --ctx 262144 --model "$MODEL" \
+  --assistant ko --port 18090 --dashboard-port 8089 --warm-sleep --host-prefix-mib 4096
+```
+
+The converter looks for `~/.local/share/muse-glimmer-15/models/INT4-assistant` first, then `models/INT4-assistant`. For a custom location, add `--stock-dir "$ASSISTANT" --out-dir "$PWD/ko-int4"` to the conversion command and replace `--assistant ko` with `--assistant "$PWD/ko-int4"`.
+
+#### RTX 3090 vs RTX 5090 Laptop
+
+Muse Glimmer 1.5 30B + DFlash-2, same prompts on both 24 GB GPUs. Speeds are pooled decode in tok/s.
+
+| Workload | RTX 3090 · SM86 INT4 QAT | RTX 5090 Laptop · SM120 NVFP4 | RTX 3090 relative to Laptop |
+|---|---:|---:|---:|
+| [v1.9.2](docs/G16.md#v192-measurements) · 6 cases · `auto` | 193.58 | 204.59 | 94.6% |
+| [v1.9.2](docs/G16.md#v192-measurements) · 6 cases · `off` | 49.15 | 41.32 | +19% |
+| `fresh100` · 100 prompts · `low` | **183.00** | 169.09 | **+8.2%** |
+| `fresh100` · exact checks | **19/19** | **19/19** | Tie |
+
+The RTX 3090 stopped naturally on **99/100** prompts. The remaining hardware advantage for SM120 is FP4 prefill, about **1.5×** as fast as the RTX 3090’s **1,785.5 tok/s at 4K** and **1,735.6 tok/s at 16K**.
 
 ## Mistral Nano 95B · 256K on two RTX 3090s
 
 **[Truth Benchmark 200 #80](https://github.com/yunjingyu/TruthBenchmark-Results/issues/80) · 181/200 (90.5%)** with IQ3_XXS + MTP. Nano scored **42/50 Coding**, 48/50 Math, 44/50 Science and 47/50 IFEval at **132.4 tok/s weighted** (134.6 tok/s mean). `limits=0`, `loops=0`, `flags: []`.
 
-QALT v1.10.0 ships the Nano v1.9.0 API with [GPU sampling](nano/README.md#gpu-sampling-and-guards) at no extra VRAM cost. Nano reuses the 4,096-row draft probe, reserves tokens for the answer and guards against repetition and tool loops. Responses include `timings` and `effective_settings`.
+QALT v1.11.0 ships the Nano v1.9.0 API with [GPU sampling](nano/README.md#gpu-sampling-and-guards) at no extra VRAM cost. Nano reuses the 4,096-row draft probe, reserves tokens for the answer and guards against repetition and tool loops. Responses include `timings` and `effective_settings`.
 
 In a separate [256K test](docs/NANO_256K.md), Nano averaged **195.4 tok/s** across 12 completed requests. The fastest request generated CSV at **219.3 tok/s**.
 

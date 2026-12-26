@@ -2,13 +2,13 @@
 
 # QALT Glimmer on one or two RTX 3090s
 
-**QALT v1.10.0** serves Muse Glimmer 1.5 30B INT4 QAT with DFlash-2 and a **262K context on one 24 GB RTX 3090** (Linux, SM86). Use the [single-GPU API](#single-gpu-api) for chat, streaming and tools, or the [CLI](#command-line-inference) for greedy generation on one or two GPUs.
+**QALT v1.11.0** brings **100% Glimmer feature parity** to a single RTX 3090 (Linux, SM86 INT4) and the RTX 5090 Laptop (Windows, SM120 NVFP4). Both support on-demand vision, `KO-DFlash2` (`--assistant ko`), Warm Sleep, persistent `HostPrefix`, 262K context, GPU sampling, generation guards and the dashboard.
 
-For Windows on an RTX 5090 Laptop, see the [NVFP4 guide](../docs/G16.md). The optional `KO-DFlash2` patch and on-demand ViT vision are exclusive to SM120 NVFP4. Use the stock INT4 DFlash-2 assistant on SM86.
+On Linux, use the [single-GPU API](#single-gpu-api) for Muse Glimmer 1.5 30B INT4 QAT + DFlash-2 on one 24 GB RTX 3090, or the [CLI](#command-line-inference) for greedy generation on one or two GPUs. Both Meta’s stock INT4 and `electroglyph/Muse-Glimmer-1.5-30B-INT4-uncensored` are supported. For Windows, see the [NVFP4 guide](../docs/G16.md).
 
 ## Build and run
 
-Run from the QALT root on Linux with CUDA 13.2, the CCCL CUB headers, PyTorch 2.14.0+cu132, safetensors and a Transformers tokenizer compatible with Glimmer's chat template. Set `MODEL` to the original INT4 QAT safetensors and tokenizer directory and `ASSISTANT` to the matching INT4 DFlash-2 directory. Replace the example paths before building.
+Run from the QALT root on Linux with CUDA 13.2, the CCCL CUB headers, PyTorch 2.14.0+cu132, safetensors, Pillow for vision and a Transformers tokenizer compatible with Glimmer's chat template. Set `MODEL` to the original INT4 QAT safetensors, Pillow for vision and tokenizer directory and `ASSISTANT` to the matching INT4 DFlash-2 directory. Replace the example paths before building.
 
 ```bash
 export MODEL=/path/to/INT4
@@ -44,11 +44,40 @@ Connect to `http://127.0.0.1:18090/v1` with `QALT_API_KEY` as the bearer token a
 | Python coding | **211.8 tok/s** (5.04× vs. 42.0 tok/s without DFlash-2) |
 | Korean SSE streaming | **144–150 tok/s** |
 
-The INT4 API carries over the G16 v1.9.2 text-serving features, including GPU prefix reuse and the following controls.
+The INT4 API supports GPU prefix reuse and these generation controls.
 
 - `DraftPolicy` adapts to recent acceptance with `"draft_mode":"auto"`. Use `"on"` or `"off"` to force drafting on or off with the assistant loaded.
 - `AnswerBudget` reserves 4,096 tokens for the final answer on standard long requests with output limits of at least 32K. `NumberGrammar` constrains supported numeric answers.
 - `RepeatTokenGuard` and `PhraseLoopGuard` detect repeated tokens and phrases. A phrase loop during private reasoning can trigger recovery into the final answer. `StopSequenceFilter` keeps stop strings out of streamed text.
+
+#### Glimmer feature parity on a single RTX 3090
+
+- **On-demand local vision** uses a 50-layer BF16 ViT (`glimmer/vision_sm86.py`) that streams 1,309 tensors from `model-00004-of-00004.safetensors` only when needed. Send a base64 data URL in an OpenAI `image_url` part. Image encoding and the answer took **1.06 s** end to end (305.3 tok/s decode), with **0.0 MiB** of permanent vision VRAM.
+- **Warm Sleep and persistent `HostPrefix`** (`glimmer/sm86_warm.py`) reduced VRAM use from **20,784 to 764 MiB** during sleep. Wake from host RAM took **1.44 s**. Restoring the KV cache for **1,990/2,006** tokens took **19.5 ms** with a 4 GiB LRU budget. v1.11.0 fixes Linux `MemAvailable` detection in `/proc/meminfo`.
+- **`KO-DFlash2`** increased Korean prose speed by **8.8%** (125.19 → 136.22 tok/s). The output matched the stock assistant token for token (**768/768**, 100% lossless).
+
+To try the Korean drafter, stop the stock server and keep `MODEL` and `QALT_API_KEY` set. The first command converts the 83-tensor Apache-2.0 patch to SM86 fractional INT4. The second starts the API with the converted assistant.
+
+```bash
+python -m glimmer.apply_ko_dflash2 --format int4
+python -m glimmer.local_api --backend int4 --device 0 --ctx 262144 --model "$MODEL" \
+  --assistant ko --port 18090 --dashboard-port 8089 --warm-sleep --host-prefix-mib 4096
+```
+
+The converter looks for `~/.local/share/muse-glimmer-15/models/INT4-assistant` first, then `models/INT4-assistant`. For a custom location, add `--stock-dir "$ASSISTANT" --out-dir "$PWD/ko-int4"` to the conversion command and replace `--assistant ko` with `--assistant "$PWD/ko-int4"`.
+
+#### RTX 3090 vs RTX 5090 Laptop
+
+Muse Glimmer 1.5 30B + DFlash-2, same prompts on both 24 GB GPUs. Speeds are pooled decode in tok/s.
+
+| Workload | RTX 3090 · SM86 INT4 QAT | RTX 5090 Laptop · SM120 NVFP4 | RTX 3090 relative to Laptop |
+|---|---:|---:|---:|
+| [v1.9.2](../docs/G16.md#v192-measurements) · 6 cases · `auto` | 193.58 | 204.59 | 94.6% |
+| [v1.9.2](../docs/G16.md#v192-measurements) · 6 cases · `off` | 49.15 | 41.32 | +19% |
+| `fresh100` · 100 prompts · `low` | **183.00** | 169.09 | **+8.2%** |
+| `fresh100` · exact checks | **19/19** | **19/19** | Tie |
+
+The RTX 3090 stopped naturally on **99/100** prompts. The remaining hardware advantage for SM120 is FP4 prefill, about **1.5×** as fast as the RTX 3090’s **1,785.5 tok/s at 4K** and **1,735.6 tok/s at 16K**.
 
 ### Command-line inference
 
