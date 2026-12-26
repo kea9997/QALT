@@ -2,6 +2,7 @@
 
 import gc
 import time
+from pathlib import Path
 
 from .draft_policy import DraftPolicy
 from .guards import (
@@ -14,6 +15,7 @@ from .host_prefix import reusable
 from .number_grammar import NumberGrammar, load_vocabulary
 from .nvfp4 import _FINAL, _SELF, STOP, VOCAB, AnswerBudget, DecodeOptions, Sampler
 from .selective_prefill import select_prompt_tokens
+from .vision import IMAGE_TOKEN_ID
 
 try:
     import torch
@@ -39,11 +41,14 @@ class Sm86Engine:
         number_grammar=True,
         answer_budget=True,
         prefill_cache=False,
+        warm_snapshot=None,
     ):
         if Glimmer is None:
             raise RuntimeError(
                 "SM86 INT4 requires torch and a loadable glimmer/kernels.so"
             ) from _backend_error
+        self.model_path = Path(model)
+        self.assistant_path = Path(assistant) if assistant else None
         self.ctx = ctx
         self.chunk = min(ctx, 2048) if chunk is None else chunk
         self.local_cap = local_capacity(ctx, self.chunk)
@@ -60,6 +65,11 @@ class Sm86Engine:
         )
         self.host_prefix = self.edit_cache = self.block_kv = None
         self._clear_active()
+        if warm_snapshot is not None and warm_snapshot.matches(
+            model, assistant, ctx, self.chunk, device
+        ):
+            self.inner = warm_snapshot.build_inner(device=device, graphs=graphs)
+            return
         self.inner = Glimmer(
             model,
             ctx=ctx,
@@ -107,28 +117,45 @@ class Sm86Engine:
         self.written = self.draft_floor = 0
 
     def clear_prefix(self):
+        if self.host_prefix is not None:
+            self.host_prefix.clear()
         self._clear_active()
 
-    def prefix_length(self, prompt):
+    def prefix_length(self, prompt, *, recompute_short=False):
         if self.previous_draft != self._draft_key:
             return 0
+        previous = self.previous
+        if recompute_short and len(prompt) <= 512:
+            # Preserve the complete live turn for host archival.
+            previous = previous[: max(0, len(prompt) - 65)]
         return reusable(
-            self.previous, prompt, self.written, self.local_cap, self.draft_floor
+            previous, prompt, self.written, self.local_cap, self.draft_floor
         )
 
-    def _prefill(self, prompt, cached, sampling, grammar):
+    def _prefill(self, prompt, cached, sampling, grammar, encoded=None):
         pos = len(prompt)
         begin = max(cached, pos - 2048)
         saved = []
         draft = self.inner.draft
+        img_off = 0
         for offset in range(cached, pos, self.chunk):
             ids = prompt[offset : offset + self.chunk]
+            chunk_embeds = None
+            if encoded is not None:
+                count = ids.count(IMAGE_TOKEN_ID)
+                if count:
+                    chunk_embeds = encoded[img_off : img_off + count]
+                    img_off += count
             end = offset + len(ids)
             last = end == pos
             if last:
-                token, taps = self._last_token(ids, offset, sampling, (), grammar)
+                token, taps = self._last_token(
+                    ids, offset, sampling, (), grammar, image_embeds=chunk_embeds
+                )
             else:
-                _, taps = self.inner.run(ids, offset, skip_head=True)
+                _, taps = self.inner.run(
+                    ids, offset, skip_head=True, image_embeds=chunk_embeds
+                )
             if draft is not None and end > begin:
                 saved.append([t[max(0, begin - offset) :] for t in taps])
         if draft is None:
@@ -164,10 +191,12 @@ class Sm86Engine:
             buffers = stage.sample_bufs
             return buffers.finish(buffers(scores), sampling, recent).tolist()
 
-    def _last_token(self, ids, pos, sampling, recent, grammar):
+    def _last_token(self, ids, pos, sampling, recent, grammar, *, image_embeds=None):
         # G16 preserves greedy stops at prefill and at the forced user boundary.
         raw = sampling is not None or grammar is not None
-        result, taps = self.inner.run(ids, pos, return_logits=raw)
+        result, taps = self.inner.run(
+            ids, pos, return_logits=raw, image_embeds=image_embeds
+        )
         if not raw:
             return result[0], taps
         token = self._choose(result[0], sampling, recent, grammar, preserve_stop=True)
@@ -193,14 +222,16 @@ class Sm86Engine:
         # Publish a prefix only after the final flush. Even callback failures
         # must invalidate the previous turn, whose ring may now be overwritten.
         try:
-            if images:
-                raise ValueError(
-                    "Local vision is not supported on the SM86 INT4 backend yet."
-                )
+            # Patch IDs alone cannot distinguish two images with the same grid.
+            reuse = reuse and not images
             if draft_mode not in ("auto", "on", "off"):
                 raise ValueError("draft_mode must be auto, on or off")
             selected = False
-            if selective_prefill is not None and selective_prefill.enabled:
+            if (
+                not images
+                and selective_prefill is not None
+                and selective_prefill.enabled
+            ):
                 selection = select_prompt_tokens(prompt, selective_prefill)
                 if selection.applied:
                     prompt, selected = selection.tokens, True
@@ -208,14 +239,27 @@ class Sm86Engine:
                 raise ValueError("Prompt and generation must fit --ctx")
             if min(prompt) < 0 or max(prompt) >= VOCAB:
                 raise ValueError("Invalid prompt tokens")
-            if not concise and len(prompt) <= 512:
-                self.previous = self.previous[: max(0, len(prompt) - 65)]
-            cached = self.prefix_length(prompt) if reuse else 0
+            start = time.perf_counter()
+            cached = (
+                self.prefix_length(prompt, recompute_short=not concise) if reuse else 0
+            )
+            host_action, host_bytes, host_ms = None, 0, 0
+            if self.host_prefix is not None:
+                if cached < len(self.previous):
+                    before = time.perf_counter()
+                    host_bytes = self.host_prefix.save(self)
+                    if host_bytes:
+                        host_action = "save"
+                        host_ms = (time.perf_counter() - before) * 1000
+                if reuse:
+                    restored = self.host_prefix.maybe_restore(self, prompt, cached)
+                    if restored is not None:
+                        cached, host_bytes, host_ms = restored
+                        host_action = "restore"
         finally:
             written, floor = self.written, self.draft_floor
             self._clear_active()
 
-        start = time.perf_counter()
         if on_prefix is not None:
             on_prefix(cached)
         pos = len(prompt)
@@ -249,7 +293,18 @@ class Sm86Engine:
         # The device sampler is limited to 256 candidates. Numeric requests
         # also retain raw rows so masking never needs to replay a KV write.
         raw = grammar is not None or (sampling is not None and sampling.top_k > 256)
-        token, taps, begin = self._prefill(prompt, cached, sampling, grammar)
+        encoded = None
+        if images:
+            from .vision_sm86 import encode_images
+
+            count = prompt.count(IMAGE_TOKEN_ID)
+            if not count:
+                raise ValueError("Missing image tokens in prompt")
+            encoded = encode_images(self.model_path, images, self.device)
+            if count != len(encoded):
+                raise ValueError("Image token count does not match embedding rows")
+        token, taps, begin = self._prefill(prompt, cached, sampling, grammar, encoded)
+        del encoded
         if draft is not None and begin > cached:
             floor = begin
         first = time.perf_counter()
@@ -405,9 +460,9 @@ class Sm86Engine:
             "decode_s": end - first,
             "pp": round((len(prompt) - cached) / max(first - start, 1e-6), 2),
             "tg": round((len(out) - 1) / max(end - first, 1e-6), 2),
-            "host_action": None,
-            "host_bytes": 0,
-            "host_ms": 0,
+            "host_action": host_action,
+            "host_bytes": host_bytes,
+            "host_ms": host_ms,
             "allocated_gib": round(torch.cuda.memory_allocated(self.device) / 2**30, 3)
             if torch.cuda.is_available()
             and 0 <= self.device < torch.cuda.device_count()

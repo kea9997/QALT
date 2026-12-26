@@ -35,7 +35,7 @@ def main():
         "--check", action="store_true", help="Run numerical checks before loading"
     )
     ap.add_argument("--model", required=True, type=Path)
-    ap.add_argument("--assistant", type=Path, help="matching DFlash-2 directory")
+    ap.add_argument("--assistant", help="DFlash-2 directory, 'ko', 'stock', or 'none'")
     ap.add_argument("--ctx", type=int, default=131072)
     ap.add_argument("--single-gpu", action="store_true", help="Use only --lead-gpu")
     ap.add_argument(
@@ -95,6 +95,13 @@ def main():
         ap.error("Missing prompt")
     if args.single_gpu:
         os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    if args.assistant is not None or os.getenv("QALT_ASSISTANT", "").strip():
+        from .local_api import int4_assistant
+
+        try:
+            args.assistant = int4_assistant(args.assistant)
+        except ValueError as exc:
+            ap.error(str(exc))
     from transformers import AutoTokenizer
 
     from .engine import Glimmer

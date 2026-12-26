@@ -1,24 +1,32 @@
 """INT4 serving tests with scripted target rows, no model weights or CUDA context."""
 
+import base64
 import importlib.util
+import io
 import json
 import os
 import sys
 import threading
 import time
 import unittest
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from http.client import HTTPConnection
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from glimmer import dashboard, smart_unload
+import numpy as np
+from PIL import Image
+
+from glimmer import dashboard, sm86_warm, smart_unload
 from glimmer import local_api as api
 from glimmer import sm86_engine as sm
 from glimmer.nvfp4 import _FINAL, _SELF, STOP, AnswerBudget, Sampler
 from glimmer.selective_prefill import SelectivePrefillConfig
+from glimmer.vision import IMAGE_TOKEN_ID
 
 HAS_TORCH = importlib.util.find_spec("torch") is not None
 HAS_KERNELS_SO = Path("glimmer/kernels.so").is_file()
@@ -159,6 +167,110 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(e.generate(ids, 1, reuse=True, concise=True)[1]["cached"], 99)
         e.clear_prefix()
         self.assertEqual((e.previous, e.written, e.draft_floor), ((), 0, 0))
+
+    def test_image_chunks_and_no_prefix_reuse(self):
+        e = self.engine([7, 7, STOP[0]], chunk=2)
+        ids = [1, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, 2, 3, 4, IMAGE_TOKEN_ID]
+        e.generate(ids, 1, reuse=True, concise=True)
+        self.target.calls.clear()
+        e.host_prefix = Mock()
+        e.host_prefix.save.return_value = 64
+        seen = []
+        images = [object(), object()]
+        with (
+            patch(
+                "glimmer.vision_sm86.encode_images", return_value=[11, 12, 13]
+            ) as encode,
+            patch.object(sm, "select_prompt_tokens") as select,
+        ):
+            out, stats = e.generate(
+                ids,
+                2,
+                images=images,
+                reuse=True,
+                concise=True,
+                on_prefix=seen.append,
+                selective_prefill=SimpleNamespace(enabled=True),
+            )
+        encode.assert_called_once_with(Path("dummy"), images, 1)
+        select.assert_not_called()
+        e.host_prefix.save.assert_called_once_with(e)
+        e.host_prefix.maybe_restore.assert_not_called()
+        self.assertEqual((stats["host_action"], stats["host_bytes"]), ("save", 64))
+        self.assertEqual((seen, stats["cached"], e.previous), ([0], 0, ()))
+        self.assertEqual(out, [7, STOP[0]])
+        self.assertEqual(
+            [kw["image_embeds"] for _, _, kw in self.target.calls[:-1]],
+            [[11], [12], None, [13]],
+        )
+        decode = self.target.calls[-1][2]
+        self.assertTrue(decode["decode"])
+        self.assertNotIn("image_embeds", decode)
+        with (
+            patch("glimmer.vision_sm86.encode_images", return_value=[11]),
+            self.assertRaisesRegex(ValueError, "Image token count"),
+        ):
+            e.generate(ids, 1, images=images)
+
+    def test_image_storage_released_before_decode(self):
+        e = self.engine()
+        refs = []
+
+        def encode(*args):
+            rows = np.ones((2, 6656), dtype=np.float32)
+            refs.append(weakref.ref(rows))
+            return rows
+
+        def run(ids, pos, **kwargs):
+            if kwargs.get("decode"):
+                self.assertIsNone(refs[0]())
+                return [STOP[0]], []
+            return [7], []
+
+        self.target.run = run
+        with patch("glimmer.vision_sm86.encode_images", encode):
+            out, _ = e.generate([IMAGE_TOKEN_ID] * 2, 2, images=[object()])
+        self.assertEqual(out, [7, STOP[0]])
+
+    @unittest.skipUnless(HAS_TORCH and HAS_KERNELS_SO, "Requires engine import")
+    def test_image_residual_scatter_and_graph_guard(self):
+        from glimmer import engine
+
+        inner = object.__new__(engine.Glimmer)
+        stage = object.__new__(engine.Stage)
+        inner.ctx, inner.devices, inner.stages, inner.graphs = (
+            32,
+            ("cpu",),
+            [stage],
+            True,
+        )
+        stage.first = stage.last = True
+        stage.local_cap, stage.dev, stage.taps, stage.trig = 32, "cpu", False, None
+        stage.embed = lambda ids: torch.zeros(len(ids), 6656)
+        stage.layers = [Mock(i=0, pre=1)]
+        ids = [IMAGE_TOKEN_ID, 1, IMAGE_TOKEN_ID]
+        rows = torch.tensor([2, 3], dtype=torch.half)[:, None].expand(2, 6656)
+        with (
+            patch.object(torch.cuda, "device", return_value=nullcontext()),
+            patch.object(engine, "rms", side_effect=lambda r: r),
+        ):
+            r, _ = inner.run(ids, 0, skip_head=True, image_embeds=rows)
+            self.assertEqual(r.dtype, torch.float32)
+            self.assertTrue(torch.equal(r[[0, 2]], rows.float()))
+            self.assertFalse(r[1].any())
+            with self.assertRaisesRegex(ValueError, "Image token count"):
+                inner.run(ids, 0, skip_head=True, image_embeds=rows[:1])
+            with self.assertRaisesRegex(ValueError, "prefill"):
+                inner.run(ids, 0, decode=True, image_embeds=rows)
+
+    def test_warm_snapshot_mismatch_uses_cold_loader(self):
+        snapshot = Mock()
+        snapshot.matches.return_value = False
+        e = self.engine(assistant=True, warm_snapshot=snapshot)
+        snapshot.matches.assert_called_once_with("dummy", "a", 262144, 2048, 1)
+        snapshot.build_inner.assert_not_called()
+        self.assertEqual(e.assistant_path, Path("a"))
+        self.ctor.assert_called_once()
 
     @unittest.skipUnless(HAS_TORCH, "Requires torch tensors")
     def test_trailing_window_rewind_and_disabled_draft(self):
@@ -445,7 +557,9 @@ class RuntimeTests(unittest.TestCase):
         with (
             patch.object(api, "TextTokenizer"),
             patch.object(sm, "Sm86Engine") as engine,
-            patch.object(api.WarmSnapshot, "capture") as capture,
+            patch.object(sm86_warm.Sm86WarmSnapshot, "capture") as capture,
+            patch.object(sm86_warm.Sm86HostPrefix, "archive_for_sleep") as archive,
+            patch.object(api, "available_ram_mib", return_value=32768),
         ):
             rt = api.Runtime(
                 262144,
@@ -462,14 +576,100 @@ class RuntimeTests(unittest.TestCase):
                 engine.call_args.args, (api.INT4_DEFAULT, 262144, None, True, None)
             )
             self.assertEqual(engine.call_args.kwargs["device"], 1)
-            self.assertFalse(
-                rt.host_prefix or rt.warm_sleep_enabled or rt.block_kv_cfg.enabled
-            )
+            self.assertTrue(rt.host_prefix and rt.warm_sleep_enabled)
+            self.assertFalse(rt.block_kv_cfg.enabled)
+            self.assertIsInstance(rt._host_prefix, sm86_warm.Sm86HostPrefix)
             api.LocalServer.service_actions(SimpleNamespace(runtime=rt, dashboard=None))
-            capture.assert_not_called()
+            capture.assert_called_once_with(engine.return_value)
+            archive.assert_called_once_with(engine.return_value)
             engine.return_value.g.close.assert_called_once()
             self.assertIsNone(rt.engine)
             self.assertEqual(rt.last_unload_reason, "idle_timeout")
+            rt.load()
+            self.assertIs(
+                engine.call_args.kwargs["warm_snapshot"], capture.return_value
+            )
+            self.assertIs(rt.engine.host_prefix, rt._host_prefix)
+            rt.unload(cold=False)
+            self.assertEqual(archive.call_count, 2)
+            self.assertIs(rt.warm_snapshot, capture.return_value)
+            rt.unload(cold=True, reason="shutdown")
+            capture.return_value.release.assert_called_once()
+
+    @unittest.skipUnless(HAS_TORCH, "Requires torch tensors")
+    def test_runtime_warm_wake_restores_host_kv(self):
+        # Real snapshot traversal and KV transfers, with a tiny CPU target.
+        target = Target()
+        stage = target.stages[0]
+        t = torch.ones(1)
+        linear = SimpleNamespace(w=t, meta=t, mt=t, bits=16, n=1, k=1)
+        stage.local_cap, stage.trig, stage.head = 4096, t, linear
+        stage.embed = SimpleNamespace(q=t, z=t, s=t)
+        stage.layers = [
+            SimpleNamespace(
+                i=0,
+                window=0,
+                cap=4096,
+                k=torch.full((4096,), 7),
+                v=torch.full((4096,), 9),
+                pre=t,
+                post=t,
+                middle=t,
+                end=t,
+                next=t,
+                qkvg=linear,
+                out=linear,
+                gu=linear,
+                down=linear,
+            )
+        ]
+        with (
+            patch.object(api, "TextTokenizer"),
+            patch.object(sm, "Glimmer", return_value=target) as cold,
+            patch.object(sm, "local_capacity", return_value=4096, create=True),
+            patch.object(sm.Sm86Engine, "free_memory", return_value=0),
+            patch.object(torch.cuda, "device", return_value=nullcontext()),
+            patch.object(torch.cuda, "empty_cache"),
+            patch.object(torch.cuda, "is_available", return_value=False),
+            patch.object(sm86_warm, "enough_warm_ram", return_value=True),
+            patch.object(sm86_warm, "available_ram_mib", return_value=32768),
+            patch.object(api, "available_ram_mib", return_value=32768),
+        ):
+            rt = api.Runtime(
+                4096,
+                0,
+                backend="int4",
+                device="cpu",
+                model="dummy",
+                assistant="none",
+                warm_sleep=True,
+                host_prefix_mib=1,
+                number_grammar=False,
+            )
+            ids = [1] * 1024
+            rt.load().generate(ids, 1, reuse=True)
+            rt.sleep()
+            self.assertIsInstance(rt.warm_snapshot, sm86_warm.Sm86WarmSnapshot)
+            self.assertEqual(rt._host_prefix.budget, 1 << 20)
+            self.assertIsNotNone(rt._host_prefix.saved)
+            e = rt.load()
+            cold.assert_called_once()
+            self.assertIsNot(e.inner, target)
+            e.inner.calls, e.inner.tokens = [], iter(())
+            layer = e.inner.stages[0].layers[0]
+            layer.k.zero_()
+            layer.v.zero_()
+            seen = []
+            _, stats = e.generate(ids + [2], 1, reuse=True, on_prefix=seen.append)
+            self.assertEqual((seen, stats["cached"]), ([1024], 1024))
+            self.assertEqual(e.inner.calls[0][:2], ([2], 1024))
+            self.assertEqual(stats["host_action"], "restore")
+            self.assertEqual(stats["host_bytes"], 1024 * 2 * layer.k.element_size())
+            self.assertGreaterEqual(stats["host_ms"], 0)
+            self.assertTrue((layer.k[:1024] == 7).all() and (layer.v[:1024] == 9).all())
+            e.clear_prefix()
+            self.assertIsNone(rt._host_prefix.saved)
+            rt.unload()
 
     def test_linux_auto_device_selection(self):
         torch = Mock()
@@ -490,6 +690,54 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(api.resolve_backend("auto", None), ("nvfp4", 0))
         with patch.object(sys, "platform", "win32"):
             self.assertEqual(api.resolve_backend("auto", None), ("nvfp4", 0))
+
+    def test_int4_assistant_selectors_and_missing_ko(self):
+        from glimmer import __main__ as cli
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(api, "INT4_ASSISTANT", Path(tmp) / "INT4-assistant") as stock,
+            patch.dict(os.environ, {"QALT_ASSISTANT": "ko"}),
+            patch.object(api, "TextTokenizer"),
+        ):
+            ko = stock.with_name("INT4-assistant-KO-DFlash2")
+            stock.mkdir()
+            self.assertEqual(api.int4_assistant("stock"), stock)
+            self.assertIsNone(api.int4_assistant("none"))
+            self.assertEqual(api.int4_assistant("custom"), Path("custom"))
+            for main, argv in [
+                (api.main, ["glimmer.local_api", "--backend", "int4"]),
+                (
+                    cli.main,
+                    [
+                        "glimmer",
+                        "--model",
+                        "fake",
+                        "--assistant",
+                        "ko",
+                        "--prompt",
+                        "hi",
+                    ],
+                ),
+            ]:
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.dict(sys.modules, {"torch": None}),
+                    patch.object(sys, "stderr", new_callable=io.StringIO) as err,
+                    self.assertRaises(SystemExit),
+                ):
+                    main()
+                self.assertIn(
+                    "Run: python -m glimmer.apply_ko_dflash2 --format int4",
+                    err.getvalue(),
+                )
+            ko.mkdir()
+            self.assertEqual(api.int4_assistant("KO"), ko)
+            self.assertEqual(
+                api.Runtime(4096, 0, backend="int4", device=1).assistant, ko
+            )
+            os.environ["QALT_ASSISTANT"] = "none"
+            self.assertIsNone(api.int4_assistant(None))
 
     def test_single_gpu_cli(self):
         from glimmer import __main__ as cli
@@ -514,7 +762,9 @@ class RuntimeTests(unittest.TestCase):
                 sys.modules,
                 {"transformers": fake, "glimmer.engine": SimpleNamespace(Glimmer=ctor)},
             ),
-            patch.dict(os.environ),
+            TemporaryDirectory() as tmp,
+            patch.object(api, "INT4_ASSISTANT", Path(tmp) / "INT4-assistant") as stock,
+            patch.dict(os.environ, {"QALT_ASSISTANT": "none"}),
             patch.object(sys, "argv", argv),
             patch("builtins.print"),
         ):
@@ -523,6 +773,15 @@ class RuntimeTests(unittest.TestCase):
                 {"prompt": 2, "pp": 1, "tg": 1, "total": 1},
             )
             cli.main()
+            self.assertIsNone(ctor.call_args.kwargs["assistant"])
+            for selector, path in [
+                ("ko", stock.with_name("INT4-assistant-KO-DFlash2")),
+                ("stock", stock),
+            ]:
+                path.mkdir()
+                with patch.object(sys, "argv", argv + ["--assistant", selector]):
+                    cli.main()
+                self.assertEqual(ctor.call_args.kwargs["assistant"], path)
         self.assertEqual(ctor.call_args.kwargs["devices"], (1,))
         self.assertFalse(ctor.call_args.kwargs["parallel"])
         self.assertFalse(ctor.call_args.kwargs["pipeline"])
@@ -719,6 +978,26 @@ class HttpTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_image_url_data_payload(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (56, 28), "red").save(buf, format="PNG")
+        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        content = [
+            {"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": "What color?"},
+        ]
+        self.rt.tok.apply_chat_template.return_value = "see <|patch|>"
+        ids = [1, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID, 2]
+        self.rt.tok.encode.return_value = ids
+        reply = self.request(body={"messages": [{"role": "user", "content": content}]})
+        self.assertEqual(reply["choices"][0]["message"]["content"], "OK")
+        self.rt.tok.encode.assert_called_once_with(
+            "see <|image_start|><|patch|><|patch|><|image_end|>"
+        )
+        self.assertEqual(self.engine.generate.call_args.args[0], ids)
+        (image,) = self.engine.generate.call_args.kwargs["images"]
+        self.assertEqual((image.grid_thw, image.num_tokens), ((1, 2, 4), 2))
+
     def test_health_auth_and_models(self):
         self.assertEqual(
             self.request("/health", auth=False),
@@ -730,14 +1009,14 @@ class HttpTests(unittest.TestCase):
                 "backend": "int4",
                 "device": 1,
                 "max_context": 262144,
-                "version": "1.10.0",
+                "version": "1.11.0",
             },
         )
         self.rt.engine = self.engine
         self.assertTrue(self.request("/health", auth=False)["loaded"])
         self.request("/v1/models", auth=False, status=401)
         model = self.request("/v1/models")["data"][0]
-        self.assertEqual(model["engine_version"], "1.10.0")
+        self.assertEqual(model["engine_version"], "1.11.0")
         self.assertEqual((model["id"], model["kv_cache_dtype"]), ("local-int4", "fp16"))
         self.request(body={**self.body, "model": api.MODEL}, status=400)
         self.rt.backend, self.rt.model_id = "nvfp4", api.MODEL
@@ -832,7 +1111,7 @@ class HttpTests(unittest.TestCase):
             data = self.request("/metrics", auth=False)
             self.assertEqual(
                 data["engine"],
-                {"model": "local-int4", "version": "1.10.0", "backend": "int4"},
+                {"model": "local-int4", "version": "1.11.0", "backend": "int4"},
             )
             self.assertEqual(
                 data["hardware"],

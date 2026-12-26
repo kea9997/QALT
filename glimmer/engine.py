@@ -10,6 +10,7 @@ from safetensors import safe_open
 
 from . import tree
 from .ops import Q4, SampleBuffers, flash, invoke, lib, norm, resume, rms
+from .vision import IMAGE_TOKEN_ID
 
 PREFIX = "model.language_model."
 STOP = {200001, 200008}
@@ -245,6 +246,7 @@ class Stage:
         *,
         offset=None,
         capture=False,
+        image_embeds=None,
     ):
         if offset is None:
             offset = int(pos.item())
@@ -268,6 +270,11 @@ class Stage:
             lengths[1].fill_(count)
             local = (k, torch.empty_like(k), lengths, None if capture else end - count)
         r = self.embed(data) if self.first else data.clone()
+        if self.first and image_embeds is not None:
+            mask = data == IMAGE_TOKEN_ID
+            if int(mask.sum().item()) != len(image_embeds):
+                raise ValueError("Image token count does not match embedding rows")
+            r[mask] = image_embeds.to(r.device, dtype=r.dtype)
         # Keep the original layer-24 RMS reduction independent of placement.
         start = self.layers[0]
         x = (
@@ -340,6 +347,7 @@ class Stage:
         sampling=None,
         recent=(),
         return_logits=False,
+        image_embeds=None,
     ):
         if not self.last or skip_head or return_logits:
             sampling = None
@@ -356,6 +364,7 @@ class Stage:
                     recent=recent,
                     return_logits=return_logits,
                     offset=offset,
+                    image_embeds=image_embeds,
                 )
             capacity = None
             if self.fast_attn and info is not None:
@@ -604,8 +613,11 @@ class Glimmer:
         sampling=None,
         recent=(),
         return_logits=False,
+        image_embeds=None,
     ):
         """Return target IDs or, with return_logits, raw device FP16 scores."""
+        if decode and image_embeds is not None:
+            raise ValueError("Image embeddings are only valid during prefill")
         if not 0 <= offset or offset + len(ids) > self.ctx or not len(ids):
             raise ValueError("Context exceeded")
         if tree_info is not None and (
@@ -633,6 +645,7 @@ class Glimmer:
                 sampling=sampling,
                 recent=recent,
                 return_logits=return_logits,
+                image_embeds=image_embeds if stage.first else None,
             )
             taps.extend(feats)
         return (x if return_logits or skip_head else x.tolist()), taps

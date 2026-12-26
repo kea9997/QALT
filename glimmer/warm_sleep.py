@@ -20,6 +20,22 @@ AUTO_ENABLE_TOTAL_RAM_MIB = 40960
 def memory_status_mib():
     """Return (total_mib, avail_mib) of physical RAM, or (None, None)."""
     if sys.platform != "win32":
+        if sys.platform.startswith("linux"):
+            try:
+                meminfo = {}
+                with open("/proc/meminfo", encoding="ascii", errors="ignore") as f:
+                    for line in f:
+                        key, _, rest = line.partition(":")
+                        if key in ("MemTotal", "MemAvailable"):
+                            parts = rest.split()
+                            if parts:
+                                meminfo[key] = int(parts[0])
+                        if len(meminfo) == 2:
+                            break
+                if "MemTotal" in meminfo and "MemAvailable" in meminfo:
+                    return meminfo["MemTotal"] >> 10, meminfo["MemAvailable"] >> 10
+            except (OSError, ValueError):
+                pass
         try:
             pages = os.sysconf("SC_PHYS_PAGES")
             avail = os.sysconf("SC_AVPHYS_PAGES")

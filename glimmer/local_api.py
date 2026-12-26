@@ -19,6 +19,7 @@ from pathlib import Path
 
 from jinja2 import TemplateError
 
+from .apply_ko_dflash2 import INT4_ASSISTANT, resolve_int4_assistant
 from .block_kv import BlockKvConfig, BlockKvStore
 from .guards import NonFiniteLogits, StopSequenceFilter
 from .host_prefix import EditCheckpoints, HostPrefix
@@ -52,8 +53,7 @@ from .warm_sleep import (
 MODEL = "muse-glimmer-1.5-30b-nvfp4"
 INT4_MODEL = "muse-glimmer-1.5-30b-int4"
 INT4_DEFAULT = Path("/home/k/.local/share/muse-glimmer-15/models/INT4")
-INT4_ASSISTANT = INT4_DEFAULT.with_name("INT4-assistant")
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 MAX_BODY = 32 << 20
 _TEXT_PART_TYPES = ("text", "input_text", "output_text")
 _IMAGE_PART_TYPES = ("image_url", "input_image", "image")
@@ -648,9 +648,8 @@ def resolve_backend(backend, device):
         try:
             import torch
         except ImportError:
-            if backend == "auto":
-                return "nvfp4", device or 0
-            raise
+            # Defer the INT4 dependency error to model load, even without --device.
+            return ("nvfp4" if backend == "auto" else backend), device or 0
         count = torch.cuda.device_count()
         if device is None:
             device = 1 if sys.platform.startswith("linux") and count >= 2 else 0
@@ -670,9 +669,20 @@ def resolve_backend(backend, device):
 
 
 def int4_assistant(value):
-    if value is None:
-        return INT4_ASSISTANT if INT4_ASSISTANT.is_dir() else None
-    return None if str(value).lower() == "none" else Path(value)
+    selector = str(
+        value if value is not None else os.getenv("QALT_ASSISTANT", "")
+    ).strip()
+    if selector.lower() == "none":
+        return None
+    path = resolve_int4_assistant(selector, INT4_ASSISTANT)
+    if not selector and not path.is_dir():
+        return None
+    if selector.lower() == "ko" and not path.is_dir():
+        raise ValueError(
+            f"Assistant directory not found: {path}. "
+            "Run: python -m glimmer.apply_ko_dflash2 --format int4"
+        )
+    return path
 
 
 def active_model(rt):
@@ -752,12 +762,6 @@ class Runtime:
         self.assistant = (
             int4_assistant(assistant) if int4 else resolve_assistant(assistant)
         )
-        if int4:
-            host_prefix = warm_sleep = block_kv = False
-            print(
-                "INT4 uses GPU prefix reuse. Host prefix, warm sleep and block KV disabled.",
-                flush=True,
-            )
         self.legacy_decode = legacy_decode
         self.host_prefix = host_prefix
         self.host_prefix_mib = host_prefix_mib
@@ -768,8 +772,16 @@ class Runtime:
                 if self.host_prefix_mib is None
                 else max(0, int(self.host_prefix_mib)) << 20
             )
-            self._host_prefix = HostPrefix(budget)
+            if int4:
+                from .sm86_warm import Sm86HostPrefix
+
+                self._host_prefix = Sm86HostPrefix(budget)
+            else:
+                self._host_prefix = HostPrefix(budget)
         self.block_kv_cfg = BlockKvConfig.from_env(enabled=block_kv)
+        if int4 and self.block_kv_cfg.enabled:
+            print("Block KV is unavailable on INT4 and has been disabled.", flush=True)
+            self.block_kv_cfg = BlockKvConfig.from_env(enabled=False)
         self.selective_prefill_cfg = SelectivePrefillConfig.from_env(
             enabled=selective_prefill
         )
@@ -861,7 +873,7 @@ class Runtime:
                 from .sm86_engine import Sm86Engine
 
                 engine_type = Sm86Engine
-                options = {"device": self.device}
+                options["device"] = self.device
             self.engine = engine_type(
                 self.model,
                 self.ctx,
@@ -876,7 +888,8 @@ class Runtime:
                 self.engine.decode_options = DecodeOptions()
             if self.host_prefix:
                 self.engine.host_prefix = self._host_prefix
-                self.engine.edit_cache = EditCheckpoints()
+                if self.backend != "int4":
+                    self.engine.edit_cache = EditCheckpoints()
             if self.block_kv_cfg.enabled:
                 self.engine.block_kv = BlockKvStore(self.block_kv_cfg)
             self.sleep_since = 0.0
@@ -909,13 +922,16 @@ class Runtime:
             print(f"warm snapshot dropped ({reason})", flush=True)
 
     def sleep(self, reason="idle"):
-        if self.backend == "int4":
-            return self.unload(cold=True, reason=reason)
         if self.engine is not None:
             if self._host_prefix is not None:
                 self._host_prefix.archive_for_sleep(self.engine)
             if self.warm_sleep_enabled and self.warm_snapshot is None:
-                self.warm_snapshot = WarmSnapshot.capture(self.engine)
+                snapshot_type = WarmSnapshot
+                if self.backend == "int4":
+                    from .sm86_warm import Sm86WarmSnapshot
+
+                    snapshot_type = Sm86WarmSnapshot
+                self.warm_snapshot = snapshot_type.capture(self.engine)
             has_warm = self.warm_snapshot is not None
             if hasattr(self.engine, "host_prefix"):
                 self.engine.host_prefix = None
@@ -1209,14 +1225,6 @@ class Handler(BaseHTTPRequestHandler):
                 req, model_id=active_model(rt), int4=int4
             )
             image_urls = extract_image_urls(messages)
-            if int4 and image_urls:
-                return self.reply(
-                    400,
-                    api_error(
-                        "unsupported_vision",
-                        "Local vision is not supported on the SM86 INT4 backend yet.",
-                    ),
-                )
             if int4 and not functions and req.get("temperature") is None:
                 req = {**req, "temperature": 0.5}
             images = preprocess_images(image_urls) if image_urls else None
@@ -1698,7 +1706,7 @@ def main():
         "--assistant",
         type=str,
         default=None,
-        help="DFlash-2 directory, 'none' (INT4), or 'ko'/'stock' (NVFP4)",
+        help="DFlash-2 directory, 'ko', 'stock', or 'none' (INT4 only)",
     )
     args = parser.parse_args()
     if (args.dashboard_tailnet or args.dashboard_history) and not args.dashboard_port:
@@ -1710,7 +1718,10 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     if backend == "int4":
-        assistant_path = int4_assistant(args.assistant)
+        try:
+            assistant_path = int4_assistant(args.assistant)
+        except ValueError as exc:
+            parser.error(str(exc))
         check_assistant = assistant_path is not None
         if args.model is None and not INT4_DEFAULT.is_dir():
             parser.error("Specify --model for INT4 weights")
