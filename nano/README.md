@@ -6,6 +6,16 @@
 
 [Build and run](#build-and-run) · [256K results and data](../docs/NANO_256K.md) · [Earlier 128K benchmarks](#controlled-ab-results)
 
+## Truth Benchmark 200
+
+[Official submission #80](https://github.com/yunjingyu/TruthBenchmark-Results/issues/80) scored **181/200 (90.5%)** with Mistral Nano 95B IQ3_XXS + MTP on two RTX 3090s (Linux, SM86). Decode speed was **132.4 tok/s weighted** and **134.6 tok/s mean**, matching the top IQ3 Nano score at about 1.5× the speed. The run reported `limits=0`, `loops=0` and `flags: []`.
+
+| Math | Coding | Science | IFEval |
+|---:|---:|---:|---:|
+| 48/50 | **42/50** | 44/50 | 47/50 |
+
+See [GPU sampling and guards](#gpu-sampling-and-guards) for the v1.10.0 API changes. The [256K benchmarks](../docs/NANO_256K.md) below used a separate set of requests.
+
 | 256K profile · IQ3_XXS + MTP | Prefill | Decode |
 |---|---:|---:|
 | 12 completed requests · mean | — | **195.4 tok/s** |
@@ -48,8 +58,8 @@ indexed prefill. The IQ3_XXS and IQ3_S expert kernels expand both weight
 blocks into register fragments before multiplying the routed input panels.
 
 In dual-GPU MTP mode, the draft head scores 4,096 vocabulary rows first.
-A peak logit of 27 or more selects a proposal. Lower peaks trigger full
-draft scoring. This empirical threshold is specific to the Nano profile.
+A peak logit of 27 or more selects a proposal. For lower peaks, v1.10.0 reuses the best result from those rows
+and scores only the remaining vocabulary. This empirical threshold is specific to the Nano profile.
 The target still scores the entire vocabulary and verifies every proposal.
 At a forced reasoning boundary the draft advances its KV state directly
 and proposes the closing token. Set `QALT_FULL_DRAFT=1` before launch
@@ -102,7 +112,24 @@ curl -N http://127.0.0.1:18196/v1/chat/completions \
   -d '{"model":"mistral-5-nano-uncensored","messages":[{"role":"user","content":"What is 6 times 7?"}],"temperature":0,"max_tokens":128,"stream":true,"stream_options":{"include_usage":true}}'
 ```
 
-Omit `stream` for a single JSON reply with timings. The streaming endpoint sends UTF-8 text as server-sent events, a finish reason, optional usage and timing data, then `[DONE]`. An error after streaming begins appears in an `error` event payload. The server uses greedy decoding. Set temperature to zero. JSON object and JSON schema requests guide the model. Validate returned data in your client.
+Omit `stream` for a single JSON reply with timings. The streaming endpoint sends UTF-8 text as server-sent events, a finish reason, optional usage and timing data, then `[DONE]`. An error after streaming begins appears in an `error` event payload. JSON object and JSON schema requests guide the model. Validate returned data in your client.
+
+### GPU sampling and guards
+
+QALT v1.10.0 ships the Nano v1.9.0 API (reported by `/health`). The native functions `prefix_sample_nano` and `step_sample_nano` sample on the GPU without extra VRAM. Rebuild the native library when upgrading, including any custom `NANO_LIB`. The example above uses greedy decoding. To sample, set a positive `temperature` in the same chat request.
+
+| Request field | Default | Behavior |
+|---|---|---|
+| `temperature` | `0` | Zero selects greedy decoding. Positive values enable sampling. |
+| `top_p` | `1.0` | Keep cumulative probability mass in (0, 1]. |
+| `top_k` | `0` | Zero disables the cutoff. A positive integer limits candidates. |
+| `repetition_penalty` | `1.0` | Values above 1 penalize tokens from the last 128 generated tokens. |
+| `seed` | `null` | Supply an integer to repeat a sampling run. Omit it for a fresh seed at positive temperature. |
+
+- **AnswerBudget** caps `reasoning_budget_tokens` to leave space for the final answer within the output limit. Nano's `answer_reserve` reserves 4,096 tokens at limits of 32,768 or more.
+- `RepeatTokenGuard` catches repeated tokens. `PhraseLoopGuard` can close private reasoning early once to recover from a loop. `StopSequenceFilter` suppresses stop strings even across streamed chunks.
+- The cross-turn tool-loop guard checks recent tool calls since the last user message. When it detects a loop, it suppresses the repeated calls and returns `finish_reason: "stop"`.
+- The v1.9+ response fields include `effective_settings` for reasoning and sampling and `timings` for performance. Set `"stream_options":{"include_usage":true}` to receive timings in the final usage chunk during streaming.
 
 ### Separate reasoning for Hermes
 

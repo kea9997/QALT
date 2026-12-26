@@ -2,23 +2,35 @@
 
 # QALT
 
-[![QALT · Glimmer 30B on RTX 5090 Laptop · Nano 95B on dual RTX 3090](docs/assets/banner.svg)](https://kea9997.github.io/QALT/)
+[![QALT · Glimmer 30B on RTX 5090 Laptop or RTX 3090 · Nano 95B on dual RTX 3090](docs/assets/banner.svg)](https://kea9997.github.io/QALT/)
 
-[![Glimmer](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml) [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
+[![Glimmer](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml) [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![QALT v1.10.0](https://img.shields.io/badge/release-v1.10.0-006979?labelColor=21142f)](https://github.com/kea9997/QALT/releases/tag/v1.10.0)
 
-[Website](https://kea9997.github.io/QALT/) · [Truth 200 #1 (#68)](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Nano 256K results](docs/NANO_256K.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.9.2 release notes](https://github.com/kea9997/QALT/releases/tag/v1.9.2)
+**QALT v1.10.0** brings RTX 5090 Laptop (SM120) and RTX 3090 (SM86) support together in one open-source CUDA inference engine. Run Glimmer on a single 24 GB GPU or use two RTX 3090s for Nano with GPU sampling.
 
-## Muse Glimmer 1.5 30B on one RTX 5090 Laptop
+[Website](https://kea9997.github.io/QALT/) · [Truth 200 #1 (#68)](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Nano 256K results](docs/NANO_256K.md) · [Hardware guide](#what-runs-on-your-hardware) · [Benchmarks](#benchmarks) · [Connect agents](#connect-agents--tools) · [v1.10.0 release notes](https://github.com/kea9997/QALT/releases/tag/v1.10.0)
 
-**World #1 for `Muse-Glimmer-1.5` (30B) and Joint #2 across all models on [Truth Benchmark 200](https://yunjingyu.github.io/TruthBenchmark-Results/) — `184/200 (92.00%)` with `0` limit hits and `0` loops.** Run it locally on a single 24 GB laptop GPU with CUDA, NVFP4 weights, adaptive DFlash-2 speculative decoding, up to **262K context**, **131K max output**, **zero-permanent-VRAM on-demand local vision**, and **Warm Sleep (`~1.3s` wake, persistent `HostPrefix` KV) + Smart Auto-Unload (`--idle 0` always-loaded on AC, auto-yield on games/CUDA/battery)**. For two RTX 3090s, see [Mistral Nano 95B](#mistral-nano-95b--256k-on-two-rtx-3090s).
+## Hardware Support Matrix
 
-**v1.9.2 · Adaptive drafting** — The default `auto` mode keeps drafting while proposals are useful and measures single-token cost after sustained misses. On one RTX 5090 Laptop, six greedy cases run twice reached **204.59 tok/s** on auto, **204.55** with drafting on and **41.32** with drafting off. All 12 comparisons matched token for token. [Mode selection and low-acceptance results](docs/G16.md#adaptive-drafting)
+| GPU | Platform | Model | Context | Setup |
+|---|---|---|---|---|
+| RTX 5090 Laptop · 24 GB | Windows · SM120 | Muse Glimmer 1.5 30B NVFP4 + DFlash-2 | 262K | [Windows quick start](#2-command-windows-quick-start) |
+| Single RTX 3090 · 24 GB | Linux · SM86 | Muse Glimmer 1.5 30B INT4 QAT + DFlash-2 | 262K | [Linux quick start](#linux-single-gpu-rtx-3090-quick-start) |
+| Dual RTX 3090 · 48 GB (2 × 24 GB) | Linux · SM86 | Mistral Nano 95B IQ3_XXS + MTP · GPU sampling | 256K | [Nano setup](#mistral-nano-95b--256k-on-two-rtx-3090s) |
 
-**[Download Windows source kit (v1.9.2)](https://github.com/kea9997/QALT/releases/download/v1.9.2/QALT-Glimmer-v1.9.2-Windows.zip)** · [Official Leaderboard](https://yunjingyu.github.io/TruthBenchmark-Results/) · [Truth 200 #68 Record](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Raw Run Gist](https://gist.github.com/kea9997/54f61a9f715088707cef333b1d41fa2d) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
+## Glimmer
+
+### Muse Glimmer 1.5 30B on one RTX 5090 Laptop
+
+On Windows, **Glimmer NVFP4 ranked #1 among 30B models** on [Truth Benchmark 200](https://yunjingyu.github.io/TruthBenchmark-Results/). Warm Sleep wakes in about **1.3 seconds** and retains the `HostPrefix` KV cache. With `--idle 0`, the model stays loaded on AC power until Smart Auto-Unload frees VRAM for a game, another CUDA job or a switch to battery.
+
+**Adaptive drafting** uses `auto` by default. It keeps DFlash-2 active while proposals are useful and measures single-token cost after sustained misses. [Mode selection and low-acceptance results](docs/G16.md#adaptive-drafting)
+
+**[Download Windows source kit (v1.10.0)](https://github.com/kea9997/QALT/releases/download/v1.10.0/QALT-Glimmer-v1.10.0-Windows.zip)** · [Official Leaderboard](https://yunjingyu.github.io/TruthBenchmark-Results/) · [Truth 200 #68 Record](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Raw Run Gist](https://gist.github.com/kea9997/54f61a9f715088707cef333b1d41fa2d) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
 
 | Truth Benchmark 200 (#68) · Single RTX 5090 Laptop 24 GB | Result | Highlights |
 |---|---:|---|
-| **Overall Score** | **184 / 200 (92.00%)** | **#1 Muse-Glimmer-1.5 (30B)** · Joint #2 all models · `limits=0`, `loops=0` |
+| **Overall Score** | **184 / 200 (92.00%)** | **#1 Muse-Glimmer-1.5 (30B)** · `limits=0`, `loops=0` |
 | **By Category** | Math **50/50** · IFEval **49/50** | Science **45/50 (90%)** · Coding **40/50 (80%)** |
 | **Decode Speed** | **185.74 tok/s** mean | Weighted **169.63 tok/s** · Peak **296.87 tok/s** · `1.58M` tokens (`~266 tok/s` short chat) |
 | **Prefill Speed** | **2,400–2,850+ tok/s** | Dense global attention default · 262K context · `131K` max output |
@@ -73,9 +85,32 @@ One interleaved December 23 run used the same decoder, user text and 192 or 256 
 
 [Compare the 100 prompts](https://kea9997.github.io/QALT/?suite=v180#results) · [Cumulative CSV](docs/glimmer-v180.csv) · [Method and reproduction](docs/G16.md#glimmer-v180-results) · [v1.7.0 results](docs/G16.md#glimmer-v170-results) · [Earlier Basalt comparison](docs/G16.md#streaming-nvfp4-mlp-weights)
 
+### Linux Single-GPU RTX 3090 Quick Start
+
+**New in v1.10.0** · Serve Glimmer INT4 QAT with stock INT4 DFlash-2 at **262K** on one RTX 3090. The measured footprint was **20.9–21.6 GiB**. A second GPU stays free.
+
+Follow the [Linux prerequisites](glimmer/README.md#build-and-run), set `MODEL` and `ASSISTANT` to the two local weight directories, then run from the repository root.
+
+```bash
+export QALT_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+bash glimmer/build.sh
+python -m glimmer.local_api --backend int4 --device 0 --ctx 262144 --port 18090 --dashboard-port 8089 --idle 0 --smart-unload \
+  --model "$MODEL" --assistant "$ASSISTANT"
+```
+
+Use `http://127.0.0.1:18090/v1` with model `muse-glimmer-1.5-30b-int4` and the generated key. Open the dashboard at `http://127.0.0.1:8089/`.
+
+With FP16 GPU sampling and CUDA graph replay (`T=0.5`, `top_p=0.95`, `top_k=64`), math reasoning (`effort=high`) reached **247–252 tok/s**, Python coding **211.8 tok/s** (5.04× the 42.0 tok/s baseline without DFlash-2), and Korean SSE streaming **144–150 tok/s**. [Serving options and measurements](glimmer/README.md#single-gpu-api)
+
+`KO-DFlash2` and on-demand ViT vision require SM120 NVFP4. The SM86 INT4 server handles text and tools.
+
 ## Mistral Nano 95B · 256K on two RTX 3090s
 
-QALT is an open-source CUDA engine for local inference. On two 24 GB RTX 3090s, QALT Native generated **195.4 tok/s on average** across 12 requests, from Python and JSON to Korean explanations. The fastest request produced CSV at **219.3 tok/s**.
+**[Truth Benchmark 200 #80](https://github.com/yunjingyu/TruthBenchmark-Results/issues/80) · 181/200 (90.5%)** with IQ3_XXS + MTP. Nano scored **42/50 Coding**, 48/50 Math, 44/50 Science and 47/50 IFEval at **132.4 tok/s weighted** (134.6 tok/s mean). `limits=0`, `loops=0`, `flags: []`.
+
+QALT v1.10.0 ships the Nano v1.9.0 API with [GPU sampling](nano/README.md#gpu-sampling-and-guards) at no extra VRAM cost. Nano reuses the 4,096-row draft probe, reserves tokens for the answer and guards against repetition and tool loops. Responses include `timings` and `effective_settings`.
+
+In a separate [256K test](docs/NANO_256K.md), Nano averaged **195.4 tok/s** across 12 completed requests. The fastest request generated CSV at **219.3 tok/s**.
 
 | 256K profile · CUDA source | Prefill (tok/s) | Decode (tok/s) |
 |---|---:|---:|
@@ -90,7 +125,8 @@ The table uses separate code prompts, zero prefix reuse and 128 forced output to
 | What do you want to run? | Tested setup | Start here |
 |---|---|---|
 | **Mistral Nano 95B** with MTP · 128K or 256K | Linux · 2 × RTX 3090 24 GB | [Nano setup](nano/README.md#build-and-run) |
-| **Muse Glimmer 1.5 30B NVFP4** with DFlash-2 · 256K | Windows · RTX 5090 Laptop 24 GB | [Run locally](docs/G16.md#windows-single-gpu-nvfp4) · [Basalt comparison](docs/G16.md#streaming-nvfp4-mlp-weights) |
+| **Muse Glimmer 1.5 30B NVFP4** with DFlash-2 · 262K | Windows · RTX 5090 Laptop 24 GB | [Run locally](docs/G16.md#windows-single-gpu-nvfp4) · [Basalt comparison](docs/G16.md#streaming-nvfp4-mlp-weights) |
+| **Muse Glimmer 1.5 30B INT4 QAT** with DFlash-2 · 262K | Linux · RTX 3090 24 GB | [Single-GPU API](glimmer/README.md#single-gpu-api) |
 | **DeepSeek V4.1 Flash or Qwen3.8 Flash-Next** with a local chat UI and agent APIs | Windows · RTX 5090 Laptop 24 GB · 64 GB RAM · 2 NVMe drives | [Windows setup](#quick-start) |
 | **DeepSeek V4.1 Flash 1214** on two GPUs | Linux · 2 × RTX 3090 24 GB · 128 GB RAM | [DeepSeek setup](docs/LINUX_MULTIGPU.md#install-or-update) |
 
@@ -440,7 +476,7 @@ For a paired test, start a dedicated server with `.\qalt-server.cmd --port 8096 
 
 ## Linux and multi-GPU
 
-**Mistral Nano 128K / 256K** has its own [CUDA backend and build instructions](nano/README.md). The commands below install **DeepSeek 1214**.
+For **Glimmer INT4** on one RTX 3090, see the [Linux quick start](#linux-single-gpu-rtx-3090-quick-start). **Mistral Nano 128K / 256K** has its own [CUDA backend and build instructions](nano/README.md). The commands below install **DeepSeek 1214**.
 
 For two 24 GB RTX 3090s, see [Linux installation and upgrades](docs/LINUX_MULTIGPU.md). Wave 3 `turbo` is the default, with `speed` and `split` available separately. Set `CUDA_HOME` to CUDA 13.2. On first install, [prepare the external model directory](linux3090/README.md#prepare-the-model) from seven GGUF shards after installing the acceleration assets.
 

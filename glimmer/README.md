@@ -1,17 +1,65 @@
-# QALT Glimmer for dual RTX 3090
+<a id="qalt-glimmer-for-dual-rtx-3090"></a>
 
-For Windows on one RTX 5090 Laptop GPU, see the [NVFP4 setup and benchmarks](../docs/G16.md). The Linux INT4 build below uses two RTX 3090s.
+# QALT Glimmer on one or two RTX 3090s
 
-Experimental, single-request text inference for the original Muse Glimmer 1.5 30B INT4 QAT safetensors and optional matching DFlash-2 assistant. This module is independent of the Mistral Nano worker. It does not stop other servers, download weights or bind a port. Reserve both GPUs before running the commands below.
+**QALT v1.10.0** serves Muse Glimmer 1.5 30B INT4 QAT with DFlash-2 and a **262K context on one 24 GB RTX 3090** (Linux, SM86). Use the [single-GPU API](#single-gpu-api) for chat, streaming and tools, or the [CLI](#command-line-inference) for greedy generation on one or two GPUs.
+
+For Windows on an RTX 5090 Laptop, see the [NVFP4 guide](../docs/G16.md). The optional `KO-DFlash2` patch and on-demand ViT vision are exclusive to SM120 NVFP4. Use the stock INT4 DFlash-2 assistant on SM86.
 
 ## Build and run
 
-Tested on Linux with two 24 GiB RTX 3090s, CUDA 13.2, PyTorch 2.14.0+cu132, safetensors and a Transformers tokenizer compatible with the model's chat template. The CUDA build targets SM86 and needs the CUB headers shipped with CCCL. Set MODEL and ASSISTANT to trusted local model directories. Run from the QALT root.
+Run from the QALT root on Linux with CUDA 13.2, the CCCL CUB headers, PyTorch 2.14.0+cu132, safetensors and a Transformers tokenizer compatible with Glimmer's chat template. Set `MODEL` to the original INT4 QAT safetensors and tokenizer directory and `ASSISTANT` to the matching INT4 DFlash-2 directory. Replace the example paths before building.
 
-```sh
+```bash
+export MODEL=/path/to/INT4
+export ASSISTANT=/path/to/INT4-assistant
 export CUDA_HOME=/usr/local/cuda
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 bash glimmer/build.sh
+```
+
+### Single-GPU API
+
+Use `--device 0` on a single-card host. The example below selects the second visible CUDA device and leaves GPU 0 free.
+
+```bash
+export QALT_API_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+python -m glimmer.local_api --backend int4 --device 1 --ctx 262144 --port 18090 --dashboard-port 8089 --idle 0 --smart-unload \
+  --model "$MODEL" --assistant "$ASSISTANT"
+```
+
+Connect to `http://127.0.0.1:18090/v1` with `QALT_API_KEY` as the bearer token and `muse-glimmer-1.5-30b-int4` as the model ID. The Linux dashboard runs at `http://127.0.0.1:8089/`.
+
+- Add `--preload` to load the weights at startup. Use `--no-auth` only with a trusted loopback proxy. Otherwise set a random ASCII key of at least 24 characters.
+- `--idle 0` disables the idle timeout. On Linux, `--smart-unload` watches for competing compute jobs on the selected GPU.
+- Check `GET /health` for the active device and context and `GET /metrics` for runtime statistics. On a two-card host, `POST /v1/vram` with `{"peer":true}` reports free memory on the peer. Glimmer allocates no weights or KV there.
+
+**Memory at 262K.** The 39 local layers use bounded 4K sliding KV rings. The 13 global layers retain 262K FP16 KV. The target and assistant share `lm_head`. Together they used **20.9–21.6 GiB** on one 24 GiB card.
+
+**Measured generation speed.** FP16 target sampling ran on the GPU with CUDA graph replay, `temperature=0.5`, `top_p=0.95` and `top_k=64`. Fixed-seed checks reproduced the same tokens in 100% of the tested runs. The card ran at 52–55°C with the fan at 61%.
+
+| Workload | Decode with DFlash-2 |
+|---|---:|
+| Math reasoning · `effort=high` | **247–252 tok/s** |
+| Python coding | **211.8 tok/s** (5.04× vs. 42.0 tok/s without DFlash-2) |
+| Korean SSE streaming | **144–150 tok/s** |
+
+The INT4 API carries over the G16 v1.9.2 text-serving features, including GPU prefix reuse and the following controls.
+
+- `DraftPolicy` adapts to recent acceptance with `"draft_mode":"auto"`. Use `"on"` or `"off"` to force drafting on or off with the assistant loaded.
+- `AnswerBudget` reserves 4,096 tokens for the final answer on standard long requests with output limits of at least 32K. `NumberGrammar` constrains supported numeric answers.
+- `RepeatTokenGuard` and `PhraseLoopGuard` detect repeated tokens and phrases. A phrase loop during private reasoning can trigger recovery into the final answer. `StopSequenceFilter` keeps stop strings out of streamed text.
+
+### Command-line inference
+
+Use `--single-gpu` with `--lead-gpu` to select one card. For two cards, omit `--single-gpu` to split the layers. The optional [TP52 verifier](#optional-tensor-parallel-verifier) requires both GPUs.
+
+```bash
+# One GPU
+python -m glimmer --single-gpu --lead-gpu 0 --ctx 262144 --model "$MODEL" --assistant "$ASSISTANT" \
+  --prompt "Calculate 39+52. Reply only with the number."
+
+# Two GPUs
 python -m glimmer --model "$MODEL" --assistant "$ASSISTANT" --check \
   --prompt "Calculate 39+52. Reply only with the number."
 ```
@@ -20,20 +68,22 @@ Omit the assistant for ordinary greedy generation. Use stdin for a private promp
 
 ## Implementation
 
+The placement and pipeline details below describe the default dual-GPU CLI configuration.
+
 * QALT reads the original fractional INT4 safetensors in groups of 256. It packs signed nibbles for SM86 integer Tensor Cores. During short verification passes the target and draft both use four 4-bit planes per activation (16 bits). Group maxima determine the activation scales. Integer dot products are rescaled into FP32. Target residuals stay in FP32. The FFN gate and up projections share activation loads.
 * GPU 1 owns the assistant and the first 36 target layers during generation. GPU 0 owns the last 16. These are CUDA ordinals after any visibility remapping. Set `--lead-gpu` and `--split` to change placement.
 * With the parallel assistant, prompts longer than one 2,048-token chunk default to a 32/20 pipeline. Two copy streams overlap transfers through pinned slots without requiring peer access. Four replicated layers transfer only their valid KV ranges to GPU 1 before generation. The layer-24 residual normalization keeps its original reduction order. Use `--prefill-split` for a custom split or `--serial` to disable the pipeline.
 * The gate/up projection and down projection have separate partitions during 16-node verification. On the second stage the lead computes 22 of 78 gate groups. It returns two of those as activated FP16 columns through a separate stream while computing the first of four FP32 down-projection accumulators from the other 20 groups. The owner consumes the columns in the original order, computes the other three accumulators and restores the original sum. Set `--gate-groups` from 0 to 16 to control how many extra groups are sent back. The lead processes its own stage alone by default. Use `--helper-layers` to delegate work on its final layers.
 * The verifier scores the first 102,400 vocabulary entries on the second stage and the remaining 99,648 on the lead. Each side needs just one winner per row, with ties going to the smaller token ID. The assistant keeps its separate top-16 path. Use `--stage-only` to disable both FFN and vocabulary sharding. To reproduce the previous layer and FFN placement use `--split 32 --prefill-split 32 --gate-groups 0`. Rebuild the CUDA library after updating.
 * The assistant normalizes 40 heads together. The draft cache kernel rotates queries and keys, then writes K/V pairs to the current slots. In the commit pass, all five layers share one launch over their 40 KV heads. FP32 product rounding follows the reference. The projections for committed target features and proposed tokens remain separate.
-* The assistant uses a fused two-tap convolution and an 8,192-slot KV cache per layer. The output convolution rounds to FP16 before the FP32 residual addition. When this conversion would overflow, it retains the FP32 sum for that element. Sliding by 4,096 slots retains the full 2,048-token local window. This bound applies only to the assistant. The target context remains 131,072 tokens.
+* The assistant uses a fused two-tap convolution and an 8,192-slot KV cache per layer. The output convolution rounds to FP16 before the FP32 residual addition. When this conversion would overflow, it retains the FP32 sum for that element. Sliding by 4,096 slots retains the full 2,048-token local window. This bound applies only to the assistant. The CLI target context defaults to 131,072 tokens and supports up to 262,144.
 * The draft consumes the outputs of zero-based target layers 1, 13, 25, 37 and 49. Its top-16 candidates are scored conditionally on the predecessor. The CPU selector builds a 16-node tree using the candidate logits and suffix matches in the current request. Each node attends to its ancestors and itself. The target picks the next token at each visited node. QALT commits only the matching path and reorders the corresponding KV slots and hidden states.
 * During 16-node verification, each second-stage feature tap starts its own FP16 copy to the draft GPU. Separate streams transfer through reusable pinned memory while later target layers run. The verification stream joins these copies before either vocabulary path. Each graph assumes a single in-flight request.
 * For 16-bit activations, the small 6,656 and 8,704 output projections use two tiles per block on SM86. A fused attention gate rounds to FP16 before packing the activation planes. The four-way FP32 reduction order and target weights stay unchanged.
 * The CPU selector keeps a bounded heap for the 15 expansion steps. Starting at depth seven, it increases the estimator's entropy feature by 0.7 and scales the branch priority by 1.05. This is a proposal heuristic. As with any change to the tree, different numerical groupings can change a near-tied target score.
 * Up to a prefix length of 8,192 tokens, the SM86 tree kernel shares each KV tile across four candidate rows. Beyond that, QALT uses Flash Attention over the common prefix, then merges the branch and sliding-window boundary using the prefix log-sum-exp. KV data stays in FP16.
 * Torch supplies allocation, graph capture and ATen Flash Attention. Large prefill projections use cuBLAS. When enough VRAM is available, QALT caches up to 6 GiB of expanded matrices per GPU, reserving 5 GiB for workspaces at allocation time. Set `prefill_cache=False` to disable it. The private ATen interface can change with PyTorch versions.
-* Text only, one sequence at a time. No vision, sampling or shared KV cache. Use an exclusive process per configuration and keep its captured graphs alive. The first generation pays capture costs. Near-tied logits may change with numerical precision and reduction order. The draft cannot bypass target verification.
+* The CLI processes one text sequence at a time with greedy decoding. Use the API for GPU sampling and prefix reuse. Use an exclusive process per configuration and keep its captured graphs alive. The first generation pays capture costs. Near-tied logits may change with numerical precision and reduction order. The draft cannot bypass target verification.
 
 ## Checks and controls
 

@@ -8,6 +8,12 @@ const starts = {
     note:["Windows · Python 3.13 x64 with py · CUDA 13 driver · 24 GB VRAM. Allow 25 GB on disk. Setup checks your GPU before offering the 19.3 GB model download.", "Windows · Python 3.13 x64와 py · CUDA 13 드라이버 · VRAM 24GB. 디스크 25GB를 확보하세요. GPU 확인 후 모델 19.3GB 다운로드를 선택합니다."],
     url:["docs/G16.md","docs/G16.md"]
   },
+  int4: {
+    shell:"BASH", commands:"# Set MODEL and ASSISTANT to the two local weight directories.\nexport QALT_API_KEY=\"$(python -c 'import secrets; print(secrets.token_urlsafe(32))')\"\nbash glimmer/build.sh\npython -m glimmer.local_api --backend int4 --device 0 --ctx 262144 --port 18090 --dashboard-port 8089 --idle 0 --smart-unload \\\n  --model \"$MODEL\" --assistant \"$ASSISTANT\"",
+    note:["Linux · CUDA 13.2 · RTX 3090 24 GB. Set MODEL to the INT4 QAT directory and ASSISTANT to the stock INT4 DFlash-2 directory. Use QALT_API_KEY on port 18090. Dashboard on port 8089.",
+          "리눅스 · CUDA 13.2 · RTX 3090 24GB. MODEL에 INT4 QAT 경로를, ASSISTANT에 기본 INT4 DFlash-2 경로를 지정하세요. API는 18090 포트와 QALT_API_KEY를 사용하며 대시보드는 8089 포트에서 열립니다."],
+    url:["glimmer/README.md#build-and-run","README_KO.md#리눅스-rtx-3090-한-장으로-빠른-시작"]
+  },
   nano: {
     shell:"BASH", commands:"mkdir -p models\n# Download both GGUF files into models/ first.\npython3 nano/prepare_mtp.py\nQALT_NANO_CONTEXT=262144 bash nano/start.sh",
     note:["Linux · CUDA 13.2 · Python 3.11+. Save both GGUF files in QALT/models/ before preparing MTP. The last command selects the experimental 256K build. Omit QALT_NANO_CONTEXT for 128K.", "리눅스 · CUDA 13.2 · Python 3.11 이상. MTP 준비 전에 GGUF 두 개를 QALT/models/에 저장하세요. 마지막 명령은 실험용 256K 빌드를 선택합니다. QALT_NANO_CONTEXT를 생략하면 기본값은 128K입니다."],
@@ -204,7 +210,7 @@ function render(){
   words.forEach(el=>el.textContent=ko?el.dataset.ko:el.dataset.en);
   get("lang").textContent=ko?"English":"한국어";
   document.querySelector("[data-doc]").href=ko?docs+"README_KO.md":repo+"#readme";
-  document.querySelector(".version").href=repo+"/releases/tag/v1.9.2";
+  document.querySelector(".version").href=repo+"/releases/tag/v1.10.0";
   guide(); chart();
 }
 get("lang").onclick=()=>{
