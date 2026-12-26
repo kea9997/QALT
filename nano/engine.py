@@ -1,4 +1,4 @@
-"""Single-user QALT Nano reader and exact-greedy speculative loop."""
+"""Single-user QALT Nano reader with speculative target verification."""
 
 import ctypes as ct
 import hashlib
@@ -15,7 +15,20 @@ import regex
 if __package__:
     from .gguf_index import directory
 else:
+    import sys
+
     from gguf_index import directory
+
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+
+from glimmer.guards import (
+    NonFiniteLogits,
+    PhraseLoopGuard,
+    RepeatTokenGuard,
+    max_repeat_token_limit,
+)
 
 HERE = Path(__file__).resolve().parent
 MODEL_NAME = "NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ3_XXS.gguf"
@@ -92,8 +105,15 @@ class Tekken:
 
 
 def check(err):
+    # CUDA validates the argmax before returning its score to Python.
+    if err == b"invalid argmax score or token id":
+        raise NonFiniteLogits(err.decode())
     if err:
         raise RuntimeError(err.decode())
+
+
+class SamplingUnavailable(RuntimeError):
+    """The loaded native library only supports greedy decoding."""
 
 
 def loadlib(so):
@@ -117,6 +137,17 @@ def loadlib(so):
         getattr(lib, k + "_nano").restype = ct.c_char_p
     lib.reserve_nano.restype = None
     lib.lend_nano.argtypes = [ct.c_int, ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
+    ip, fp = ct.POINTER(ct.c_int), ct.POINTER(ct.c_float)
+    sampling = [ct.c_float, ct.c_float, ct.c_int, ct.c_float, ip, ct.c_int,
+                ct.c_ulonglong, ct.c_ulonglong]
+    for name, args in (
+        ("step_sample_nano", [ip, ct.c_int, ct.c_int, ip, fp]),
+        ("prefix_sample_nano", [ip, ct.c_int, ct.c_int, ct.c_int, ip, ct.c_int, ip, fp]),
+    ):
+        fn = getattr(lib, name, None)
+        if fn is not None:
+            fn.restype = ct.c_char_p
+            fn.argtypes = args + sampling
     return lib
 
 
@@ -239,7 +270,7 @@ class Engine:
         check(self.lib.step_nano(self._tokens(t), len(t), nout, o, v))
         for i in range(nout):
             if not math.isfinite(v[i]):
-                raise ValueError("non-finite argmax")
+                raise NonFiniteLogits("non-finite argmax")
         return o[:nout]
 
     def draft(self, t, logits):
@@ -248,10 +279,53 @@ class Engine:
         return o[0] if logits else 0
 
     def generate(
-        self, ids, limit=100, mtp=False, emit=None, force=False, budget=None, prefix_cache=False
+        self,
+        ids,
+        limit=100,
+        mtp=False,
+        emit=None,
+        force=False,
+        budget=None,
+        prefix_cache=False,
+        *,
+        stop_when=None,
+        guards=True,
+        max_repeat_token=None,
+        temperature=0.0,
+        top_p=1.0,
+        top_k=0,
+        repetition_penalty=1.0,
+        seed=0,
     ):
         if not ids or len(ids) + limit > self.context_length or limit < 1 or min(ids) < 0 or max(ids) >= 262144:
             raise ValueError("context or token range")
+        out = []
+        sampling = temperature > 0 or repetition_penalty > 1
+        step = self.step
+        if sampling:
+            if not (hasattr(self.lib, "step_sample_nano") and hasattr(self.lib, "prefix_sample_nano")):
+                raise SamplingUnavailable("Sampling requires updated libnano.so")
+
+            # Clamp before conversion to C int. Larger limits include every token.
+            top_k = min(top_k, 262144)
+
+            def sample_args():
+                recent = out[-128:]
+                return (temperature, top_p, top_k, repetition_penalty,
+                        ints(recent), len(recent), seed, len(out))
+
+            def sampled_step(t, nout):
+                if not nout:
+                    return self.step(t, 0)
+                o, v = self._step_out, self._step_val
+                check(self.lib.step_sample_nano(self._tokens(t), len(t), nout, o, v, *sample_args()))
+                for row in range(nout):
+                    if not math.isfinite(v[row]):
+                        raise NonFiniteLogits("non-finite sampled logits")
+                return o[:nout]
+
+            step = sampled_step
+
         self.lib.reserve_nano(len(ids) + limit)
         use_df = mtp and getattr(self, "flash", False)
         if use_df:
@@ -281,92 +355,111 @@ class Engine:
                 hit = ct.c_int()
                 first_id = ints([0]) if complete else None
                 prefix = ids + [0] if complete else ids[: i + 1]
-                check(
-                    self.lib.prefix_nano(
-                        ints(prefix), i, width, int(mtp), ct.byref(hit), int(cache), first_id
-                    )
-                )
+                args = (ints(prefix), i, width, int(mtp), ct.byref(hit), int(cache), first_id)
+                if complete and sampling:
+                    check(self.lib.prefix_sample_nano(*args, self._step_val, *sample_args()))
+                    if not math.isfinite(self._step_val[0]):
+                        raise NonFiniteLogits("non-finite sampled prefix logits")
+                else:
+                    check(self.lib.prefix_nano(*args))
                 cached = hit.value
                 if complete:
                     got = [first_id[0]]
-                    if mtp and limit >= 3 and (force or got[0] != 2):
-                        proposal = self.draft(got, True)
+                    draft_tokens = got
         while i < len(ids):
             rem = size - i
             n = 8 if rem >= 8 else 4 if rem >= 4 else 2 if rem >= 2 else 1
             j = i + n
             last = j == len(ids)
-            got = self.step(ids[i:j], int(last))
-            if mtp and limit >= 3 and (not last or force or got[0] != 2):
-                proposal = self.draft(ids[i + 1 : j + 1] + got, last)
+            got = step(ids[i:j], int(last))
+            if mtp and limit >= 3:
+                if last:
+                    draft_tokens = ids[i + 1 : j] + got
+                else:
+                    self.draft(ids[i + 1 : j + 1], False)
             i = j
         first = time.perf_counter()
-        out = got
         acc = tries = 0
-        if emit:
-            emit(out[0])
+        in_think = force_close_think = False
+        think_tokens = 0
+        repeat_breaker = phrase_recovered = stopped_early = False
+        if guards:
+            repeat_guard = RepeatTokenGuard(
+                max_repeat_token_limit() if max_repeat_token is None else max_repeat_token
+            )
+            phrase_guard = PhraseLoopGuard(min_repeats=12, min_total_tokens=160)
 
-        # Token 35 is the standard end of the optional reasoning segment.
-        # Apply the same budget at the same token position in both modes.
-        def select(tok, offset=0):
-            if (
-                budget is not None
-                and out[0] == 34
-                and len(out) + offset == budget + 1
-                and 35 not in out
-            ):
-                return 35
-            return tok
+        def closing():
+            return in_think and (
+                force_close_think or (budget is not None and think_tokens >= budget)
+            )
 
-        while len(out) < limit and (force or out[-1] != 2):
+        def select(tok):
+            return 35 if closing() else tok
+
+        def commit(tok):
+            nonlocal in_think, think_tokens, force_close_think
+            nonlocal repeat_breaker, phrase_recovered, stopped_early
+            out.append(tok)
+            if tok == 34:
+                in_think = True
+                think_tokens = 0
+            elif tok == 35:
+                in_think = force_close_think = False
+            elif in_think:
+                think_tokens += 1
+            if guards:
+                repeat_breaker = repeat_guard.observe(tok)
+                if phrase_guard.observe(tok):
+                    if in_think and not phrase_recovered and len(out) < limit:
+                        force_close_think = phrase_recovered = True
+                        phrase_guard.reset()
+                    else:
+                        repeat_breaker = True
+            if emit:
+                emit(tok)
+            if stop_when is not None and stop_when(out):
+                stopped_early = True
+            if repeat_breaker or stopped_early:
+                check(self.lib.reset_nano())
+                return False
+            return True
+
+        running = commit(got[0])
+        while running and len(out) < limit and (force or out[-1] != 2):
+            proposals = []
             if use_df and limit - len(out) >= 2:
                 want = getattr(self, "width", 1)
                 if want not in (1, 3, 7):
                     raise ValueError("width must be 1, 3 or 7")
                 k = max(i for i in (1, 3, 7) if i <= want and i < limit - len(out))
-                proposal = ints([0] * k)
-                check(self.lib.block_nano(out[-1], k, proposal))
-                verified = self.step([out[-1]] + list(proposal), k + 1)
-                new = []
-                tries += k
-                for j, y in enumerate(verified):
-                    if 35 not in new:
-                        y = select(y, j)
-                    new.append(y)
-                    if j == k or y != proposal[j] or (not force and y == 2):
-                        break
-                    acc += 1
-                if len(new) < k + 1:
-                    check(self.lib.keep_nano(len(new)))
+                block = ints([0] * k)
+                check(self.lib.block_nano(out[-1], k, block))
+                proposals = list(block)
             elif mtp and len(out) + 2 <= limit:
-                y, z = self.step([out[-1], proposal], 2)
-                tries += 1
-                y = select(y)
-                if y != 35:
-                    z = select(z, 1)
-                if y == proposal and (force or y != 2):
-                    new = [y, z]
-                    acc += 1
-                else:
-                    check(self.lib.undo_nano())
-                    new = [y]
-                if len(out) + len(new) + 1 < limit and (force or new[-1] != 2):
-                    # At the forced reasoning boundary the next token is known.
-                    # Advance MTP KV but leave the full verification step intact.
-                    closing = (
-                        budget is not None and out[0] == 34
-                        and len(out) + len(new) == budget + 1
-                        and 35 not in new and 35 not in out
-                    )
-                    proposal = self.draft(new, not closing)
-                    if closing:
-                        proposal = 35
-            else:
-                new = [select(self.step([out[-1]], 1)[0])]
-            out += new
-            if emit:
-                for x in new:
-                    emit(x)
+                # Prime the head even when the next successor is already known.
+                proposal = self.draft(draft_tokens, not closing())
+                proposals = [select(proposal)]
+
+            start = len(out)
+            tries += len(proposals)
+            verified = step([out[-1]] + proposals, len(proposals) + 1)
+            # Only committed tokens may influence the next selection, even within
+            # one speculative block. Discard rows after the first mismatch.
+            for j, candidate in enumerate(verified):
+                tok = select(candidate)
+                running = commit(tok)
+                if j == len(proposals):
+                    break
+                if tok != proposals[j] or (not force and tok == 2):
+                    if running:  # A guard or stop already reset both caches.
+                        check(self.lib.keep_nano(j + 1) if use_df else self.lib.undo_nano())
+                    break
+                acc += 1
+                if not running:
+                    break
+            if mtp:
+                draft_tokens = out[start:]
         end = time.perf_counter()
         return out, {
             "prompt": len(ids),
@@ -378,4 +471,10 @@ class Engine:
             "tg": (len(out) - 1) / max(end - first, 1e-8),
             "accepted": acc,
             "drafts": tries,
+            "repeat_breaker": repeat_breaker,
+            "phrase_recovered": phrase_recovered,
+            "stopped_early": stopped_early,
+            "ttft_ms": (first - st) * 1000,
+            "draft_n": tries,
+            "draft_n_accepted": acc,
         }

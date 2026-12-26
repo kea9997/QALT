@@ -1,4 +1,4 @@
-// QALT Nano SM86 backend. Exact greedy target, pipeline prefill and optional verified drafts.
+// QALT Nano SM86 backend. Greedy or sampled target, pipeline prefill and verified drafts.
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cuda_bf16.h>
@@ -10,6 +10,10 @@ struct Weight { uint64_t offset,bytes; int file,type,in,out,count; tc::Byte* ptr
 #include "qalt_math.cuh"
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/block/block_scan.cuh>
+#include <cub/block/block_reduce.cuh>
+#include <algorithm>
+#include <cstdint>
+#include <vector>
 #include <map>
 #include <memory>
 #include <cstring>
@@ -458,6 +462,109 @@ __global__ void pick(F logits,int* idx,F val,int vocab){
 struct Predictions {int ids[8];float vals[8];};
 static_assert(sizeof(Predictions)==64);
 struct Candidate {float val;int id;};
+constexpr int SampleK=256,HalfV=V/2;
+struct Sampling{
+ float temperature,top_p;
+ int top_k;
+ float penalty;
+ const int *recent;
+ int n_recent;
+ uint64_t seed,pos;
+};
+struct SampleHalf{
+ double sum_exp;
+ float max_logit;
+ int nonfinite;
+ Candidate top[SampleK];
+ Candidate omitted; // first excluded entry bounds the exact global prefix
+};
+struct SampleHistory{int ids[128+7];};
+
+// A token incurs the penalty once, even if it occurs repeatedly in the
+// history or the proposed successors. Each block writes just one row.
+__global__ void apply_rep_penalty_kernel(F logits,int offset,float pen,SampleHistory history,int n_recent){
+ int r=blockIdx.x,i=threadIdx.x;
+ if(i>=n_recent+r)return;
+ int id=history.ids[i];
+ if(id<offset||id>=offset+HalfV)return;
+ for(int j=0;j<i;j++)if(history.ids[j]==id)return;
+ float &v=logits[r*HalfV+id-offset];
+ v=v>0?v/pen:v*pen;
+}
+
+// Stable descending radix sort on ascending ids resolves equal logits by
+// smaller token id. Canonicalize signed zero without changing the source.
+__global__ void sample_keys(const float *row,F keys,int *ids,int offset){
+ int i=blockIdx.x*blockDim.x+threadIdx.x;
+ keys[i]=row[i]==0.f?0.f:row[i];ids[i]=offset+i;
+}
+__global__ void sample_topk_kernel(const float *sorted,const int *ids,double temperature,
+                                   double *partial,SampleHalf *out){
+ int i=threadIdx.x;
+ if(!blockIdx.x){
+  out->top[i]={sorted[i],ids[i]};
+  if(!i){
+   out->max_logit=sorted[0];
+   out->omitted={sorted[SampleK],ids[SampleK]};
+  }
+ }
+ double sum=0;
+ for(int j=blockIdx.x*blockDim.x+i;j<HalfV;j+=gridDim.x*blockDim.x){
+  double v=sorted[j];
+  sum+=isfinite(v)?exp((v-double(sorted[0]))/temperature):CUDART_NAN;
+ }
+ using Reduce=cub::BlockReduce<double,SampleK>;
+ __shared__ typename Reduce::TempStorage temp;
+ double s=Reduce(temp).Sum(sum);
+ if(!i)partial[blockIdx.x]=s;
+}
+__global__ void sample_finish(const double *partial,SampleHalf *out){
+ using Reduce=cub::BlockReduce<double,SampleK>;
+ __shared__ typename Reduce::TempStorage temp;
+ double s=Reduce(temp).Sum(partial[threadIdx.x]);
+ if(!threadIdx.x){out->sum_exp=s;out->nonfinite=!isfinite(s);}
+}
+
+// SplitMix64 at an absolute output position. Rejected speculative rows
+// never consume random numbers from subsequent steps.
+static double u01(uint64_t seed,uint64_t pos){
+ uint64_t z=seed+0x9e3779b97f4a7c15ULL*(pos+1);
+ z=(z^(z>>30))*0xbf58476d1ce4e5b9ULL;
+ z=(z^(z>>27))*0x94d049bb133111ebULL;
+ return double((z^(z>>31))>>11)*0x1.0p-53;
+}
+static bool higher(Candidate a,Candidate b){
+ return a.val>b.val||(a.val==b.val&&a.id<b.id);
+}
+static int merge_sample(const SampleHalf &a,const SampleHalf &b,Candidate *merged){
+ // The two local top-256 lists need not contain the global top 512.
+ // Stop before either half could contribute an unseen higher-ranked id.
+ Candidate bound=higher(a.omitted,b.omitted)?a.omitted:b.omitted;
+ auto end=std::merge(a.top,a.top+SampleK,b.top,b.top+SampleK,merged,higher);
+ return int(std::lower_bound(merged,end,bound,higher)-merged);
+}
+// Return false if this ranked prefix cannot prove the requested cutoff.
+// With top-k, nucleus probabilities use the top-k partition function.
+static bool sample_ranked(const Candidate *ranked,int count,double total,double temperature,
+                          double top_p,int top_k,double uniform,Candidate &chosen){
+ auto weight=[&](int i){return std::exp((double(ranked[i].val)-ranked[0].val)/temperature);};
+ if(top_k>0){
+  int k=min(top_k,V);
+  if(count<k)return false;
+  count=k;total=0;
+  for(int i=0;i<count;i++)total+=weight(i);
+ }else if(top_p==1.0&&count<V)return false;
+ double retained=0;
+ int keep=0;
+ do {retained+=weight(keep++);}while(keep<count&&(top_p==1.0||retained<top_p*total));
+ if(!top_k&&count<V&&retained<top_p*total)return false;
+ double draw=uniform*retained,cumulative=0;
+ for(int i=0;i<keep;i++){
+  cumulative+=weight(i);
+  if(draw<cumulative||i==keep-1){chosen=ranked[i];break;}
+ }
+ return true;
+}
 constexpr int VocabRows=8;
 // pick starts at (-inf,V) and ignores NaNs and -inf, including all-invalid rows.
 __device__ __forceinline__ void consider(Candidate &a,float v,int id){
@@ -1185,7 +1292,8 @@ struct Engine{
   }
   next-=last-keep;last=keep;can_undo=false;
  }
- void target(int *tok,int count,int outputs,int *result,float *scores){
+ template<bool Sample=false>
+ void target(int *tok,int count,int outputs,int *result,float *scores,const Sampling *params=nullptr){
   NP_CPU(total_time,target_total);
   if((count>2&&outputs>=2&&!flash)||count>C-next||
      !(count==1||count==2||count==4||count==8)||
@@ -1223,7 +1331,11 @@ struct Engine{
 #endif
    if(g==1&&outputs){
     NP_CPU(output_time,dual_output_target);
-    dual_output(c.hid+(count-outputs)*D,outputs,result,scores);
+    if constexpr(Sample){
+     const auto &p=*params;
+     dual_output_sample(count,outputs,result,scores,p.temperature,p.top_p,p.top_k,p.penalty,
+                        p.recent,p.n_recent,tok,p.seed,p.pos);
+    }else dual_output(c.hid+(count-outputs)*D,outputs,result,scores);
    }
    else{CK(cudaGetLastError());CK(cudaStreamSynchronize(c.s));}
   }
@@ -1231,10 +1343,92 @@ struct Engine{
   NP_STOP(total_time);
   NP_DRAIN();
  }
+ void dual_output_sample(int n,int nout,int *out,float *scores,float temperature,float top_p,
+                         int top_k,float rep_penalty,const int *recent,int n_recent,
+                         const int *tok,uint64_t seed,uint64_t pos){
+  if(n_recent<0||n_recent>128||(n_recent&&!recent))throw runtime_error("invalid sample history");
+  SampleHistory history{};
+  bool penalize=rep_penalty>1.f&&(n_recent||nout>1);
+  if(penalize){
+   if(n_recent)copy_n(recent,n_recent,history.ids);
+   if(nout>1)copy_n(tok+n-nout+1,nout-1,history.ids+n_recent);
+  }
+  auto &c=dev[1];
+  F hidden=c.hid+(n-nout)*D;
+  CK(cudaMemcpyAsync(host,hidden,nout*D*sizeof(float),cudaMemcpyDeviceToHost,c.s));
+  CK(cudaEventRecord(hid_ready,c.s));
+  // prepare() pins 8*3*D floats. The first 8*D are the hidden relay.
+  static_assert(16*sizeof(SampleHalf)<=16*D*sizeof(float));
+  auto halves=reinterpret_cast<SampleHalf*>(host+8*D);
+  for(int g=1;g>=0;--g){
+   auto &card=dev[g];auto stream=card.s;
+   int offset=g?0:HalfV;
+   if(!g){
+    CK(cudaSetDevice(0));CK(cudaStreamWaitEvent(stream,hid_ready,0));
+    CK(cudaMemcpyAsync(card.hid,host,nout*D*sizeof(float),cudaMemcpyHostToDevice,stream));
+   }
+   W w=root[g]("output");w.m=HalfV;
+   card.mm(w,g?hidden:card.hid,card.logits,false,0,nout);
+   if(penalize)apply_rep_penalty_kernel<<<nout,256,0,stream>>>(
+     card.logits,offset,rep_penalty,history,n_recent);
+   // Reuse the indexer's sort workspace and the unused half of logits.
+   // Preserve all source rows for a possible exact host fallback.
+   static_assert(C>=HalfV&&SampleK*sizeof(double)+8*sizeof(SampleHalf)<=4*V*sizeof(float));
+   auto partial=reinterpret_cast<double*>(card.logits+4*V);
+   auto rows=reinterpret_cast<SampleHalf*>(partial+SampleK);
+   for(int r=0;r<nout;r++){
+    sample_keys<<<HalfV/256,256,0,stream>>>(card.logits+r*HalfV,card.score,card.order,offset);
+    size_t bytes=card.bytes;
+    CK(cub::DeviceRadixSort::SortPairsDescending(card.aux,bytes,card.score,card.sorted,
+                                                card.order,card.ranks,HalfV,0,32,stream));
+    sample_topk_kernel<<<SampleK,SampleK,0,stream>>>(card.sorted,card.ranks,temperature,partial,rows+r);
+    sample_finish<<<1,SampleK,0,stream>>>(partial,rows+r);
+   }
+   CK(cudaMemcpyAsync(halves+8*g,rows,nout*sizeof(SampleHalf),cudaMemcpyDeviceToHost,stream));
+   CK(cudaGetLastError());
+  }
+  CK(cudaStreamSynchronize(dev[0].s));
+  CK(cudaSetDevice(1));CK(cudaStreamSynchronize(c.s));
+  for(int r=0;r<nout;r++){
+   const auto &a=halves[8+r],&b=halves[r];
+   if(a.nonfinite||b.nonfinite){scores[r]=NAN;out[r]=0;continue;}
+   double peak=max(a.max_logit,b.max_logit);
+   double total=a.sum_exp*std::exp((a.max_logit-peak)/temperature)
+               +b.sum_exp*std::exp((b.max_logit-peak)/temperature);
+   Candidate merged[2*SampleK],chosen;
+   int count=merge_sample(a,b,merged);
+   double u=u01(seed,pos+r);
+   if(!sample_ranked(merged,count,total,temperature,top_p,top_k,u,chosen)){
+    vector<float> row(V);
+    for(int g=0;g<2;g++){
+     CK(cudaSetDevice(g));
+     CK(cudaMemcpy(row.data()+(g?0:HalfV),dev[g].logits+r*HalfV,HalfV*sizeof(float),cudaMemcpyDeviceToHost));
+    }
+    vector<Candidate> ranked(V);
+    for(int i=0;i<V;i++)ranked[i]={row[i],i};
+    if(top_k>0&&top_k<V)partial_sort(ranked.begin(),ranked.begin()+top_k,ranked.end(),higher);
+    else sort(ranked.begin(),ranked.end(),higher);
+    sample_ranked(ranked.data(),V,total,temperature,top_p,top_k,u,chosen);
+   }
+   out[r]=chosen.id;scores[r]=chosen.val;
+  }
+ }
  void stage_predictions(Card &c){
   CK(cudaMemcpyAsync(staging+c.id,c.pred,sizeof(Predictions),cudaMemcpyDeviceToHost,c.s));
  }
- void dual_output(F hidden,int outputs,int *result,float *scores){
+ static constexpr int ProbeRows=4096;
+ bool tail_graph[2]={};
+ // Keep the seq/seq+D graph keys even if QALT_FULL_DRAFT changes at runtime.
+ void check_draft_graph(int key,bool skip){
+  bool &tail=tail_graph[key-2502];
+  if(tail==skip)return;
+  auto &graphs=dev[1].graphs;
+  auto it=graphs.find(key);
+  if(it!=graphs.end()){CK(cudaGraphExecDestroy(it->second));graphs.erase(it);}
+  tail=skip;
+ }
+ template<bool Draft=false>
+ void dual_output(F hidden,int outputs,int *result,float *scores,const Candidate *probe=nullptr){
   auto &c=dev[1];auto &other=dev[0];
   CK(cudaMemcpyAsync(host,hidden,outputs*D*sizeof(float),cudaMemcpyDeviceToHost,c.s));
   CK(cudaEventRecord(hid_ready,c.s));
@@ -1246,9 +1440,15 @@ struct Engine{
    if(outputs==1){
     if(hidden==c.hid)key=2500;
     else if(hidden==c.hid+D)key=2501;
-    else if(hidden==seq)key=2502;
-    else if(seq&&hidden==seq+D)key=2503;
+    else if(hidden==seq){key=2502;check_draft_graph(key,probe!=nullptr);}
+    else if(seq&&hidden==seq+D){key=2503;check_draft_graph(key,probe!=nullptr);}
    }else if(outputs==2&&hidden==c.hid)key=2504;
+  }
+  if constexpr(Draft){
+   if(probe){
+    w.p+=size_t(ProbeRows)*(D/256*272); // same packed Q8 pitch as vocab_argmax_part
+    w.m-=ProbeRows;
+   }
   }
   auto lower_half=[&](){c.predict(w,hidden,outputs);stage_predictions(c);};
   if(key)c.run(key,lower_half);else lower_half();
@@ -1265,6 +1465,12 @@ struct Engine{
   CK(cudaSetDevice(1));CK(cudaStreamSynchronize(c.s));
   for(int j=0;j<outputs;j++){
    result[j]=staging[1].ids[j];scores[j]=staging[1].vals[j];
+   if constexpr(Draft){
+    if(probe){
+     result[j]+=ProbeRows;
+     if(probe->val>=scores[j]){result[j]=probe->id;scores[j]=probe->val;}
+    }
+   }
    if(staging[0].vals[j]>scores[j]){
     scores[j]=staging[0].vals[j];result[j]=staging[0].ids[j]+V/2;
    }
@@ -1288,12 +1494,14 @@ struct Engine{
    if(!full){W v=root[1]("output");v.m=65536;c.predict(v,hidden,1);}
   },logits);
   if(full){
-   // A quick proposal only. The greedy target always verifies the
+   // A quick proposal only. The target always verifies the
    // proposed token over the entire vocabulary before committing it.
    // Keep this graph separate from both full and 65K draft graphs.
    W v=root[1]("output");
-   if(v.t==8&&v.k==D&&v.m>=4096&&!getenv("QALT_FULL_DRAFT")){
-    v.m=4096;
+   Candidate probe;
+   bool probed=false;
+   if(v.t==8&&v.k==D&&v.m>=ProbeRows&&!getenv("QALT_FULL_DRAFT")){
+    v.m=ProbeRows;
     c.run(2700+n,[&](){c.predict(v,hidden,1);stage_predictions(c);});
     CK(cudaStreamSynchronize(c.s));
     const float peak=staging[1].vals[0];
@@ -1303,10 +1511,11 @@ struct Engine{
      dp+=n;
      return;
     }
+    probe={peak,staging[1].ids[0]};probed=true;
    }
    float score;
    NP_CPU(output_time,dual_output_draft);
-   dual_output(hidden,1,out,&score); // validates the winning token and score
+   dual_output<true>(hidden,1,out,&score,probed?&probe:nullptr);
   }else{
    if(logits)stage_predictions(c);
    CK(cudaGetLastError());CK(cudaStreamSynchronize(c.s));
@@ -1360,6 +1569,29 @@ extern "C" void reserve_nano(int limit){engine.high_water=limit>0?limit:C;}
 extern "C" const char *reset_nano(){SAFE(engine.reset())}
 extern "C" const char *undo_nano(){SAFE(engine.undo())}
 extern "C" const char *step_nano(int *tok,int n,int nout,int *out,float *scores){SAFE(engine.target(tok,n,nout,out,scores))}
+extern "C" const char *step_sample_nano(int *tok,int n,int nout,int *out,float *scores,
+ float temperature,float top_p,int top_k,float rep_penalty,const int *recent,int n_recent,
+ unsigned long long seed,unsigned long long pos){
+ if(temperature<=0.f||!nout)return step_nano(tok,n,nout,out,scores);
+ Sampling params{temperature,top_p,top_k,rep_penalty,recent,n_recent,seed,pos};
+ SAFE(engine.target<true>(tok,n,nout,out,scores,&params))
+}
+extern "C" const char *prefix_sample_nano(int *p,int n,int width,int mtp,int *hit,int cache,
+ int *out,float *score,float temperature,float top_p,int top_k,float rep_penalty,
+ const int *recent,int n_recent,unsigned long long seed,unsigned long long pos){
+ if(temperature<=0.f||!out){
+  const char *err=prefix_nano(p,n,width,mtp,hit,cache,out);
+  if(!err&&out)*score=engine.staging[engine.overlap&&*out>=HalfV?0:1].vals[0];
+  return err;
+ }
+ SAFE(if(cache)engine.cached(p,n,width,mtp,hit,true);
+      else{engine.prefill(p,n,width,mtp);engine.remember();}
+      engine.recall();engine.dev[1].n=1;
+      engine.dual_output_sample(1,1,out,score,temperature,top_p,top_k,rep_penalty,
+                                recent,n_recent,nullptr,seed,pos);
+      if(engine.flash)engine.last=0;
+      if(mtp)engine.dp=engine.next-1)
+}
 extern "C" const char *draft_nano(int *tok,int n,int *out,int final){SAFE(engine.draft(tok,n,out,final))}
 }
 namespace nano {

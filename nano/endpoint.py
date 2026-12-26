@@ -1,7 +1,9 @@
-"""Loopback, one request at a time, streaming greedy QALT server."""
+"""Loopback, one request at a time, streaming QALT server."""
 
 import argparse
+import ctypes as ct
 import json
+import math
 import os
 import secrets
 import time
@@ -9,13 +11,47 @@ import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 if __package__:
-    from .chat import Result, dump, encode, reasoning_effort
-    from .engine import Engine
+    from . import chat
+    from .engine import Engine, SamplingUnavailable
 else:
-    from chat import Result, dump, encode, reasoning_effort
-    from engine import Engine
+    import chat
+    from engine import Engine, SamplingUnavailable
+
+from glimmer.guards import NonFiniteLogits
 
 alias = "mistral-5-nano-uncensored"
+
+
+def sampling_settings(data):
+    def number(name, default):
+        value = data.get(name, default)
+        if type(value) not in (int, float) or value < 0:
+            raise ValueError(f"{name} must be a finite nonnegative float")
+        try:
+            native = ct.c_float(value).value
+        except OverflowError as exc:
+            raise ValueError(f"{name} is out of range") from exc
+        if not math.isfinite(native) or (value and native == 0):
+            raise ValueError(f"{name} is out of range")
+        return float(value)
+
+    temperature = number("temperature", 0.0)
+    top_p = number("top_p", 1.0)
+    penalty = number("repetition_penalty", 1.0)
+    top_k = data.get("top_k", 0)
+    seed = data.get("seed")
+    if not 0 < top_p <= 1:
+        raise ValueError("top_p must be in (0, 1]")
+    if type(top_k) is not int or top_k < 0:
+        raise ValueError("top_k must be a nonnegative integer")
+    if penalty < 1:
+        raise ValueError("repetition_penalty must be at least 1")
+    if seed is not None and type(seed) is not int:
+        raise ValueError("seed must be an integer or null")
+    if seed is None:
+        seed = secrets.randbits(64) if temperature > 0 else 0
+    return dict(temperature=temperature, top_p=top_p, top_k=top_k,
+                repetition_penalty=penalty, seed=seed)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -26,15 +62,15 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(120)
 
     def event(self, record):
-        self.wfile.write(("data: " + dump(record) + "\n\n").encode())
+        self.wfile.write(("data: " + chat.dump(record) + "\n\n").encode())
 
-    def fail(self, reason, code):
-        data = {"error": {"message": str(reason), "code": code}}
+    def fail(self, reason, status, code=None):
+        data = {"error": {"message": str(reason), "code": code or status}}
         if self.streaming:
             self.event(data)
             self.wfile.write(b"data: [DONE]\n\n")
         else:
-            self.send_json(data, code)
+            self.send_json(data, status)
 
     def loan(self, data):
         # Opt-in, loopback only. Never interpret a public chat API key as admin access.
@@ -109,6 +145,9 @@ class Handler(BaseHTTPRequestHandler):
                     "streaming": True,
                     "tools": True,
                     "lent": getattr(self.server, "lent", 0),
+                    "version": "1.9.0",
+                    "guards": True,
+                    "stop_sequences": True,
                 }
             )
         if self.path == "/v1/models":
@@ -147,18 +186,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("expected one completion and boolean stream")
             if data.get("model", alias) != alias:
                 raise ValueError("unknown model")
-            if data.get("temperature", 0) not in (0, None):
-                raise ValueError("only greedy decoding (temperature 0) is supported")
-            ids, allowed, kind = encode(model.tok, data, model.context_length)
+            sampling = sampling_settings(data)
+            stops = chat.resolve_stop_sequences(data)
+            ids, allowed, kind = chat.encode(model.tok, data, model.context_length)
             limit = data.get("max_completion_tokens", data.get("max_tokens", 4096))
             if type(limit) is not int or limit < 1:
                 raise ValueError("expected a positive token limit")
             limit = min(limit, model.context_length - len(ids))
-            budget = max(
-                0, min(int(data.get("reasoning_budget_tokens", 1024)), limit // 3)
-            )
-            if reasoning_effort(data) == "off":
-                budget = 0
+            requested_budget = int(data.get("reasoning_budget_tokens", 1024))
+            effort = chat.reasoning_effort(data)
+            if effort == "off":
+                requested_budget = 0
+            budget = max(0, min(requested_budget, limit - chat.answer_reserve(limit)))
             mtp = data.get("mtp", model.mtp)
             if not isinstance(mtp, bool):
                 raise TypeError("mtp must be boolean")
@@ -180,6 +219,12 @@ class Handler(BaseHTTPRequestHandler):
                 "id": "chatcmpl-" + uuid.uuid4().hex,
                 "created": int(time.time()),
                 "model": alias,
+                "effective_settings": {
+                    "reasoning_effort": effort,
+                    "enable_thinking": budget > 0,
+                    "temperature": sampling["temperature"],
+                    "top_p": sampling["top_p"],
+                },
             }
 
             def chunk(delta, finish=None):
@@ -199,15 +244,24 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("include_reasoning must be boolean")
             reasoning = data.get("reasoning")
             exclude = isinstance(reasoning, dict) and reasoning.get("exclude") is True
-            result = Result(model.tok, allowed, chunk, trace=trace and budget > 0 and not exclude)
-            if stream:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.streaming = True
-                chunk({"role": "assistant", "content": ""})
+            result = chat.Result(
+                model.tok, allowed, chunk,
+                trace=trace and requested_budget > 0 and not exclude,
+                stop_sequences=stops,
+            )
+
+            def emit(token):
+                # Leave the HTTP status open until the first successful prediction.
+                if stream and not self.streaming:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.streaming = True
+                    chunk({"role": "assistant", "content": ""})
+                result.add(token)
+
             original = model.width
             try:
                 model.width = width
@@ -217,14 +271,27 @@ class Handler(BaseHTTPRequestHandler):
                     mtp or flash,
                     budget=budget,
                     prefix_cache=cache,
-                    emit=result.add,
+                    emit=emit,
+                    **(sampling if sampling["temperature"] > 0 or sampling["repetition_penalty"] > 1 else {}),
+                    **({"stop_when": lambda out: result.stop_matched} if stops else {}),
                 )
             finally:
                 model.width = original
-            msg, finish = result.finish(output[-1] == 2, kind)
+            msg, finish = result.finish(output[-1] == 2, kind, emit_calls=False)
+            if finish == "tool_calls":
+                calls = msg["tool_calls"]
+                if chat.is_cross_turn_tool_loop(data["messages"], calls):
+                    del msg["tool_calls"]
+                    finish = "stop"
+                    if not msg["content"]:
+                        msg["content"] = "Stopped a repeated tool-call loop."
+                        chunk({"content": msg["content"]})
+                else:
+                    result.emit_calls(calls)
+            cached = s["cached_tokens"]
             usage = {
                 "prompt_tokens": len(ids),
-                "prompt_tokens_details": {"cached_tokens": s["cached_tokens"]},
+                "prompt_tokens_details": {"cached_tokens": cached},
                 "completion_tokens": len(output),
                 "completion_tokens_details": {"reasoning_tokens": result.reasoning},
                 "total_tokens": len(ids) + len(output),
@@ -233,6 +300,13 @@ class Handler(BaseHTTPRequestHandler):
                 s,
                 prompt_per_second=s["pp"],
                 predicted_per_second=s["tg"],
+                prompt_n=max(0, len(ids) - cached),
+                cache_n=cached,
+                draft_n=s.get("draft_n", s.get("drafts", 0)),
+                draft_n_accepted=s.get("draft_n_accepted", s.get("accepted", 0)),
+                ttft_ms=s.get("ttft_ms", s.get("prompt_s", 0) * 1000),
+                repeat_breaker=s.get("repeat_breaker", False),
+                phrase_recovered=s.get("phrase_recovered", False),
                 backend="qalt-native",
                 tensor_prefill=model.fast,
                 mtp=mtp,
@@ -277,6 +351,10 @@ class Handler(BaseHTTPRequestHandler):
             self.fail(e, 400)
         except (ConnectionError, TimeoutError):
             pass
+        except NonFiniteLogits as e:
+            self.fail(e, 500, "non_finite_logits")
+        except SamplingUnavailable as e:
+            self.fail(e, 500)
         except RuntimeError as e:
             self.fail(e, 500)
             raise SystemExit(1)

@@ -4,6 +4,80 @@ import codecs
 import json
 import uuid
 
+if not __package__:
+    import sys
+    from pathlib import Path
+
+    root = str(Path(__file__).resolve().parents[1])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+
+from glimmer.guards import StopSequenceFilter
+
+
+def resolve_stop_sequences(request):
+    raw = request.get("stop")
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        raw = [raw]
+    if not (
+        isinstance(raw, list)
+        and 1 <= len(raw) <= 4
+        and all(isinstance(item, str) and item for item in raw)
+    ):
+        raise ValueError("stop must be a non-empty string or 1..4 non-empty strings")
+    return tuple(raw)
+
+
+def answer_reserve(limit):
+    for threshold, reserve in ((32768, 4096), (16384, 2048), (4096, 1024), (256, 128)):
+        if limit >= threshold:
+            return reserve
+    return max(16, limit // 4)
+
+
+_IDEMPOTENT_TOOLS = {
+    "web_fetch", "web_search", "read", "grep", "glob", "search_files", "list_dir", "todo_write",
+}
+
+
+def _tool_signature(calls):
+    items = []
+    for call in calls:
+        fn = call.get("function") or {}
+        args = fn.get("arguments")
+        if isinstance(args, (str, dict)):
+            try:
+                parsed = json.loads(args) if isinstance(args, str) else args
+                canon = json.dumps(parsed, ensure_ascii=False, sort_keys=True)
+            except (ValueError, TypeError, RecursionError):
+                canon = str(args).strip()
+        else:
+            canon = str(args)
+        items.append((str(fn.get("name") or ""), canon))
+    return tuple(sorted(items))
+
+
+def is_cross_turn_tool_loop(messages, calls):
+    """Compare the proposed batch with up to three batches since the last user turn."""
+    if not calls:
+        return False
+    current = _tool_signature(calls)
+    recent = []
+    for msg in reversed(messages or ()):
+        if msg.get("role") == "user":
+            break
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            recent.append(_tool_signature(msg["tool_calls"]))
+            if len(recent) == 3:
+                break
+    if recent and recent[0] == current:
+        return all(name in _IDEMPOTENT_TOOLS for name, _ in current) or (
+            len(recent) >= 2 and recent[1] == current
+        )
+    return len(recent) == 3 and recent[1] == current and recent[0] == recent[2]
+
 
 def dump(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
@@ -166,7 +240,7 @@ def encode(tok, request, context_length=131072):
 class Result:
     """Stream complete UTF-8, optionally return separate reasoning, publish calls only after EOS."""
 
-    def __init__(self, tok, allowed, emit, *, trace=False):
+    def __init__(self, tok, allowed, emit, *, trace=False, stop_sequences=()):
         self.tok = tok
         self.allowed = allowed
         self.emit = emit
@@ -177,6 +251,11 @@ class Result:
         self.reasoning = 0
         self.parts = []
         self.pending = []
+        self.stop_filter = StopSequenceFilter(stop_sequences)
+
+    @property
+    def stop_matched(self):
+        return self.stop_filter.stopped
 
     def _trace(self, data, final=False):
         if self.trace_decoder is None:
@@ -189,6 +268,8 @@ class Result:
             self.emit({"reasoning_content": text})
 
     def add(self, t):
+        if self.stop_matched:
+            return
         # Tekken control IDs delimit reasoning. Never parse user-visible text as tags.
         if t == 34:
             self.hidden = True
@@ -206,17 +287,22 @@ class Result:
             if self.pending:
                 self.pending[-1].append(t)
             else:
-                self.write(self.decoder.decode(self.tok.raw[t]))
+                self.write(self.stop_filter.push(self.decoder.decode(self.tok.raw[t])))
 
     def write(self, s):
         if s:
             self.parts.append(s)
             self.emit({"content": s})
 
-    def finish(self, ended, kind):
+    def emit_calls(self, calls):
+        self.emit({"tool_calls": [dict(index=i, **c) for i, c in enumerate(calls)]})
+
+    def finish(self, ended, kind, *, emit_calls=True):
         if self.hidden:
             self._trace(b"", final=True)
-        self.write(self.decoder.decode(b"", final=True))
+        self.write(self.stop_filter.push(self.decoder.decode(b"", final=True)))
+        self.write(self.stop_filter.finish())
+        ended = ended or self.stop_matched
         calls = []
         if ended:
             for ids in self.pending:
@@ -240,7 +326,8 @@ class Result:
             message["reasoning_content"] = "".join(self.trace_parts)
         if calls:
             message["tool_calls"] = calls
-            self.emit({"tool_calls": [dict(index=i, **c) for i, c in enumerate(calls)]})
+            if emit_calls:
+                self.emit_calls(calls)
         elif ended and kind != "text":
             obj = json.loads(answer)
             if kind == "json_object" and not isinstance(obj, dict):
