@@ -2,6 +2,7 @@
 
 import ctypes as C
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
 
@@ -9,7 +10,15 @@ import numpy as np
 
 from glimmer.dashboard import Dashboard
 from glimmer.host_prefix import HostPrefix
-from glimmer.local_api import DEFAULT, MODEL, Handler, LocalServer, Runtime
+from glimmer.local_api import (
+    ASSISTANT,
+    DEFAULT,
+    MODEL,
+    Handler,
+    LocalServer,
+    Runtime,
+    resolve_assistant,
+)
 from glimmer.nvfp4 import Engine
 from glimmer.smart_unload import (
     ProbeState,
@@ -334,6 +343,29 @@ class WarmSlabAndRuntimeTests(unittest.TestCase):
                 self.assertIsNotNone(rt.engine)
                 rt.unload(cold=True, reason="shutdown")
                 self.assertIsNone(rt._host_prefix.saved)
+
+    def test_assistant_override_priority_and_forwarding(self):
+        env_path = Path("env-assistant")
+        cli_path = Path("cli-assistant")
+        with patch.dict("os.environ", {}, clear=False):
+            with patch("os.environ.get", return_value=""):
+                self.assertEqual(resolve_assistant(None), Path(ASSISTANT))
+            with patch.dict("os.environ", {"QALT_ASSISTANT": str(env_path)}):
+                self.assertEqual(resolve_assistant(None), env_path)
+                self.assertEqual(resolve_assistant(cli_path), cli_path)
+        seen = {}
+
+        def fake_engine(model, ctx, chunk, graphs, assistant, **kw):
+            seen["assistant"] = assistant
+            return _fake_engine(100, 2000, 5000, ())
+
+        with (
+            patch("glimmer.local_api.TextTokenizer"),
+            patch("glimmer.local_api.Engine", side_effect=fake_engine),
+        ):
+            rt = Runtime(262144, 0, assistant=cli_path)
+            rt.load()
+        self.assertEqual(seen["assistant"], cli_path)
 
 
 if __name__ == "__main__":

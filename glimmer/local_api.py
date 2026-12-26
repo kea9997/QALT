@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 from jinja2 import TemplateError
 
@@ -615,6 +616,15 @@ def normalize(request):
     return messages, tools, functions, limit, effort
 
 
+def resolve_assistant(assistant=None):
+    if assistant is not None:
+        return Path(assistant)
+    env = os.environ.get("QALT_ASSISTANT", "").strip()
+    if env:
+        return Path(env)
+    return Path(ASSISTANT)
+
+
 class Runtime:
     def __init__(
         self,
@@ -630,7 +640,9 @@ class Runtime:
         selective_prefill=None,
         legacy_decode=False,
         warm_sleep=None,
+        assistant=None,
     ):
+        self.assistant = resolve_assistant(assistant)
         self.legacy_decode = legacy_decode
         self.host_prefix = host_prefix
         self.host_prefix_mib = host_prefix_mib
@@ -676,7 +688,7 @@ class Runtime:
                 self.ctx,
                 None,
                 True,
-                ASSISTANT,
+                self.assistant,
                 number_grammar=self.number_grammar,
                 answer_budget=self.answer_budget,
                 warm_snapshot=self.warm_snapshot,
@@ -1362,9 +1374,20 @@ def main():
         action="store_true",
         help="Disable the final answer constraint for explicit number-only requests",
     )
+    parser.add_argument(
+        "--assistant",
+        type=Path,
+        default=None,
+        help="Override DFlash-2 assistant directory (or set QALT_ASSISTANT)",
+    )
     args = parser.parse_args()
     if (args.dashboard_tailnet or args.dashboard_history) and not args.dashboard_port:
         parser.error("Dashboard options require --dashboard-port")
+    assistant_path = resolve_assistant(args.assistant)
+    if (
+        args.assistant is not None or os.environ.get("QALT_ASSISTANT", "").strip()
+    ) and not assistant_path.is_dir():
+        parser.error(f"Assistant directory not found: {assistant_path}")
     key = os.environ.pop("QALT_API_KEY", "")
     if len(key) < 24 or not key.isascii() or args.idle < 0:
         parser.error(
@@ -1386,6 +1409,7 @@ def main():
             selective_prefill=True if args.selective_prefill else None,
             legacy_decode=args.legacy_decode,
             warm_sleep=args.warm_sleep,
+            assistant=assistant_path,
         )
         smart_enabled = (
             default_smart_unload_enabled()
@@ -1428,7 +1452,8 @@ def main():
         print(
             f"QALT local server ready (idle={args.idle}s "
             f"warm_sleep={'on' if server.runtime.warm_sleep_enabled else 'off'} "
-            f"smart_unload={'on' if smart_enabled else 'off'})",
+            f"smart_unload={'on' if smart_enabled else 'off'} "
+            f"assistant={assistant_path.name})",
             flush=True,
         )
         try:

@@ -144,6 +144,7 @@ class Dashboard:
             t.last_activity_ts = time.perf_counter() - (time.monotonic() - rt.last)
             reason = getattr(rt, "last_unload_reason", None)
             t.last_unload_reason = reason if isinstance(reason, str) else None
+            assistant = getattr(rt, "assistant", None)
             t.engine.update(
                 state="idle" if loaded else "standby",
                 loaded=loaded,
@@ -151,6 +152,7 @@ class Dashboard:
                 warm_sleep=bool(
                     getattr(rt, "warm_snapshot", None) is not None and not loaded
                 ),
+                assistant=assistant.name if isinstance(assistant, Path) else None,
             )
 
     def reset_measurements(self):
