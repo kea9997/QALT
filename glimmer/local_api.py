@@ -856,7 +856,7 @@ class Handler(BaseHTTPRequestHandler):
                         "n_ctx": ctx,
                         "total_slots": 1,
                         "kv_cache_dtype": "int8",
-                        "engine_version": "1.9.0",
+                        "engine_version": "1.9.1",
                     }
                 ],
             },
