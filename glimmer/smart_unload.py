@@ -58,7 +58,7 @@ def parse_preempt_apps(raw):
     else:
         items = str(raw).split(",")
     return frozenset(
-        os.path.basename(str(item).strip()).lower()
+        str(item).strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
         for item in items
         if str(item).strip()
     )
