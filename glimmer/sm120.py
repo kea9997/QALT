@@ -15,7 +15,16 @@ def check(code, name="CUDA"):
         raise RuntimeError(f"{name} error {code}")
 
 
+_CUBIN_CACHE = {}
+
+
 def compile_cuda():
+    src_path = Path(__file__).with_name("blackwell.cu")
+    st = src_path.stat()
+    cache_key = (str(src_path.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _CUBIN_CACHE.get(cache_key)
+    if cached is not None:
+        return C.create_string_buffer(cached)
     if sys.platform == "win32":
         root = Path(sys.prefix) / "Lib/site-packages/nvidia/cu13/bin/x86_64"
         with os.add_dll_directory(str(root)):
@@ -24,7 +33,7 @@ def compile_cuda():
     else:
         lib = C.CDLL("libnvrtc.so.13")
     prog = P()
-    src = Path(__file__).with_name("blackwell.cu").read_bytes()
+    src = src_path.read_bytes()
     check(
         lib.nvrtcCreateProgram(C.byref(prog), src, b"blackwell.cu", 0, None, None),
         "NVRTC",
@@ -41,6 +50,7 @@ def compile_cuda():
         check(lib.nvrtcGetCUBINSize(prog, C.byref(size)))
         cubin = C.create_string_buffer(size.value)
         check(lib.nvrtcGetCUBIN(prog, cubin))
+        _CUBIN_CACHE[cache_key] = cubin.raw
         return cubin
     finally:
         lib.nvrtcDestroyProgram(C.byref(prog))
@@ -71,6 +81,7 @@ class GPU:
             check(d.cuEventCreate(C.byref(self.fence), 1 | 2))
         self.kernels = {}
         self.buffers = []
+        self.buffer_sizes = {}
         self.host_buffers = []
         self.graphs = {}
         self.allocated = 0
@@ -87,6 +98,7 @@ class GPU:
         p = P()
         check(self.d.cuMemAlloc_v2(C.byref(p), Z(size)), f"allocating {size} bytes")
         self.buffers.append(p)
+        self.buffer_sizes[p.value] = size
         self.allocated += size
         if zero:
             check(self.d.cuMemsetD8_v2(p, 0, Z(size)))
@@ -201,6 +213,37 @@ class GPU:
             self.graphs[key] = executable
         check(self.d.cuGraphLaunch(self.graphs[key], self.stream))
 
+    def alloc_pinned_bytes(self, size):
+        """Allocate transient pinned host memory not tracked in host_buffers."""
+        size = int(size)
+        if size <= 0:
+            raise ValueError(size)
+        p = P()
+        check(self.d.cuMemHostAlloc(C.byref(p), Z(size), 0), "cuMemHostAlloc")
+        return p
+
+    def free_pinned_bytes(self, p):
+        if p is not None and p.value:
+            check(self.d.cuMemFreeHost(p), "cuMemFreeHost")
+            p.value = None
+
+    def create_event(self):
+        ev = P()
+        # CU_EVENT_DISABLE_TIMING = 2
+        check(self.d.cuEventCreate(C.byref(ev), 2), "cuEventCreate")
+        return ev
+
+    def destroy_event(self, ev):
+        if ev is not None and ev.value:
+            check(self.d.cuEventDestroy_v2(ev), "cuEventDestroy_v2")
+            ev.value = None
+
+    def record_event(self, ev):
+        check(self.d.cuEventRecord(ev, self.stream), "cuEventRecord")
+
+    def sync_event(self, ev):
+        check(self.d.cuEventSynchronize(ev), "cuEventSynchronize")
+
     def close(self):
         self.sync()
         for graph in self.graphs.values():
@@ -214,6 +257,7 @@ class GPU:
         for p in self.buffers:
             check(self.d.cuMemFree_v2(p))
         self.buffers.clear()
+        self.buffer_sizes.clear()
         if self.fence:
             check(self.d.cuEventDestroy_v2(self.fence))
         check(self.d.cuModuleUnload(self.module))

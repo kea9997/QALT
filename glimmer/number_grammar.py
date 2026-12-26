@@ -122,6 +122,15 @@ class NumberGrammar:
         return winner
 
 
+_VOCAB_CACHE = {}
+
+
 def load_vocabulary(model):
     path = Path(model) / "tokenizer.json"
-    return vocabulary(path) if path.is_file() else None
+    if not path.is_file():
+        return None
+    st = path.stat()
+    cache_key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    if cache_key not in _VOCAB_CACHE:
+        _VOCAB_CACHE[cache_key] = vocabulary(path)
+    return _VOCAB_CACHE[cache_key]

@@ -8,6 +8,8 @@ import numpy as np
 from .nvfp4 import FF, STOP, TAPS, VOCAB, D, Linear, Shards, at, local_capacity
 from .sm120 import P
 
+_DRAFT_ORDER_CACHE = {}
+
 
 def draft_order(model):
     """Group ASCII, Hangul, punctuation and byte pieces in a contiguous prefix."""
@@ -19,6 +21,11 @@ def draft_order(model):
     path = Path(model) / "tokenizer.json"
     if not path.is_file():
         return None, None
+    st = path.stat()
+    cache_key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _DRAFT_ORDER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     tok = Tokenizer.from_file(str(path))
     # Partial UTF-8 tokens can decode to a replacement character by themselves.
     active = re.compile(
@@ -38,7 +45,9 @@ def draft_order(model):
     other = np.flatnonzero(~keep)
     keep[other[: len(other) % 64]] = True
     order = np.concatenate((np.flatnonzero(keep), np.flatnonzero(~keep)))
-    return order.astype(np.int32), frozenset(map(int, np.flatnonzero(~keep)))
+    result = (order.astype(np.int32), frozenset(map(int, np.flatnonzero(~keep))))
+    _DRAFT_ORDER_CACHE[cache_key] = result
+    return result
 
 
 def prompt_index(ids):
@@ -183,12 +192,71 @@ def dense_weights(w):
 
 
 class DraftLayer:
-    def __init__(self, e, f, i):
+    def __init__(self, e, f, i, warm=None):
         g = e.g
         p = f"layers.{i}."
         a, m = p + "self_attn.", p + "mlp."
         self.cap = local_capacity(e.ctx, e.chunk)
         self.cache = g.alloc(self.cap * 4096)
+        if warm is not None:
+            dp = f"draft.layers.{i}"
+            self.qn = warm.restore_alloc(f"{dp}.qn")
+            self.kn = warm.restore_alloc(f"{dp}.kn")
+            self.pre = warm.restore_alloc(f"{dp}.pre")
+            self.post = warm.restore_alloc(f"{dp}.post")
+            self.conv = [
+                (
+                    warm.restore_alloc(f"{dp}.conv.{ci}.0"),
+                    warm.restore_alloc(f"{dp}.conv.{ci}.1"),
+                )
+                for ci in (0, 1)
+            ]
+            self.kv = Linear(
+                g,
+                None,
+                D,
+                [(a + "k_proj", 1024), (a + "v_proj", 1024)],
+                prefill=e.grouped,
+                warm=warm,
+                key_prefix=f"{dp}.kv",
+            )
+            self.qkv = Linear(
+                g,
+                None,
+                D,
+                [(a + "q_proj", 4096), (a + "k_proj", 1024), (a + "v_proj", 1024)],
+                residual=e.residual_draft,
+                warm=warm,
+                key_prefix=f"{dp}.qkv",
+            )
+            self.o = Linear(
+                g,
+                None,
+                4096,
+                [(a + "o_proj", D)],
+                residual=e.residual_draft,
+                warm=warm,
+                key_prefix=f"{dp}.o",
+            )
+            self.gu = Linear(
+                g,
+                None,
+                D,
+                [(m + "gate_proj", FF), (m + "up_proj", FF)],
+                residual=e.residual_draft,
+                warm=warm,
+                key_prefix=f"{dp}.gu",
+            )
+            self.down = Linear(
+                g,
+                None,
+                FF,
+                [(m + "down_proj", D)],
+                residual=e.residual_draft,
+                warm=warm,
+                key_prefix=f"{dp}.down",
+            )
+            return
         self.qn, self.kn = [
             g.put(f.read(a + k + "_norm.weight", (128,), "BF16")) for k in ("q", "k")
         ]
@@ -235,19 +303,20 @@ class DraftLayer:
 
 
 class Draft:
-    def __init__(self, e, path):
+    def __init__(self, e, path, warm=None):
         self.e = e
         self.head = None
         self.excluded = None
         g = e.g
-        f = Shards(path)
-        cfg = f.config["dflash_config"]
-        if (
-            tuple(cfg["target_layer_ids"]) != TAPS
-            or cfg["block_size"] != 16
-            or cfg["mask_token_id"] != 201818
-        ):
-            raise ValueError("Expected the matching Meta NVFP4 assistant")
+        if warm is None:
+            f = Shards(path)
+            cfg = f.config["dflash_config"]
+            if (
+                tuple(cfg["target_layer_ids"]) != TAPS
+                or cfg["block_size"] != 16
+                or cfg["mask_token_id"] != 201818
+            ):
+                raise ValueError("Expected the matching Meta NVFP4 assistant")
         self.ids = g.pinned(17, np.int32)
         self.ids.fill(201818)
         self.lookup_index = None
@@ -265,6 +334,23 @@ class Draft:
         self.edges = g.alloc(15 * 272 * 4)
         self.temperature = 1.4 if e.grouped else 1.8
         self.partials = g.alloc(15 * 1024 * 8)
+        if warm is not None:
+            self.rank = warm.restore_alloc("draft.rank")
+            self.pred = warm.restore_alloc("draft.pred")
+            self.succ = warm.restore_alloc("draft.succ")
+            self.fc = Linear(
+                g,
+                None,
+                D * 5,
+                [("fc", D)],
+                prefill=e.grouped,
+                warm=warm,
+                key_prefix="draft.fc",
+            )
+            self.hidden = warm.restore_alloc("draft.hidden")
+            self.norm = warm.restore_alloc("draft.norm")
+            self.layers = [DraftLayer(e, None, i, warm=warm) for i in range(5)]
+            return
         with f.stack:
             f.prefetch()
             prefix = "candidate_selector."

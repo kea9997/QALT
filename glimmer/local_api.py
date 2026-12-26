@@ -20,7 +20,18 @@ from .nvfp4 import ASSISTANT, DEFAULT, STOP, VOCAB, DecodeOptions, Engine, Sampl
 from .nvfp4_chat import TextTokenizer, prepare_chat, prepare_request, ui
 from .reasoning import DEFAULT_LIMIT, MAX_LIMIT, resolve_effort
 from .selective_prefill import SelectivePrefillConfig
+from .smart_unload import (
+    SmartUnloadConfig,
+    SmartUnloadMonitor,
+    default_smart_unload_enabled,
+    parse_preempt_apps,
+)
 from .vision import extract_image_url, extract_image_urls, preprocess_images
+from .warm_sleep import (
+    WarmSnapshot,
+    available_ram_mib,
+    default_warm_sleep_enabled,
+)
 
 MODEL = "muse-glimmer-1.5-30b-nvfp4"
 MAX_BODY = 32 << 20
@@ -610,10 +621,19 @@ class Runtime:
         block_kv=None,
         selective_prefill=None,
         legacy_decode=False,
+        warm_sleep=None,
     ):
         self.legacy_decode = legacy_decode
         self.host_prefix = host_prefix
         self.host_prefix_mib = host_prefix_mib
+        self._host_prefix = None
+        if self.host_prefix:
+            budget = (
+                None
+                if self.host_prefix_mib is None
+                else max(0, int(self.host_prefix_mib)) << 20
+            )
+            self._host_prefix = HostPrefix(budget)
         self.block_kv_cfg = BlockKvConfig.from_env(enabled=block_kv)
         self.selective_prefill_cfg = SelectivePrefillConfig.from_env(
             enabled=selective_prefill
@@ -623,6 +643,14 @@ class Runtime:
         self.number_grammar = number_grammar
         self.ctx = ctx
         self.idle = idle
+        self.warm_sleep_enabled = (
+            default_warm_sleep_enabled() if warm_sleep is None else bool(warm_sleep)
+        )
+        self.warm_snapshot = None
+        self.sleep_since = 0.0
+        self.loaded_free_mib = None
+        self.last_unload_reason = None
+        self.smart_monitor = None
         self.engine = None
         self.on_unload = None
         self.last = 0
@@ -630,7 +658,11 @@ class Runtime:
 
     def load(self):
         if self.engine is None:
-            print("loading the model", flush=True)
+            waking = self.warm_snapshot is not None
+            print(
+                "waking model from RAM" if waking else "loading the model",
+                flush=True,
+            )
             self.engine = Engine(
                 DEFAULT,
                 self.ctx,
@@ -639,30 +671,91 @@ class Runtime:
                 ASSISTANT,
                 number_grammar=self.number_grammar,
                 answer_budget=self.answer_budget,
+                warm_snapshot=self.warm_snapshot,
             )
             if self.legacy_decode:
                 self.engine.decode_options = DecodeOptions()
             if self.host_prefix:
-                budget = (
-                    None
-                    if self.host_prefix_mib is None
-                    else max(0, int(self.host_prefix_mib)) << 20
-                )
-                self.engine.host_prefix = HostPrefix(budget)
+                self.engine.host_prefix = self._host_prefix
                 self.engine.edit_cache = EditCheckpoints()
             if self.block_kv_cfg.enabled:
                 self.engine.block_kv = BlockKvStore(self.block_kv_cfg)
+            self.sleep_since = 0.0
+            gpu = getattr(self.engine, "g", None)
+            if gpu is not None and hasattr(gpu, "free_memory"):
+                try:
+                    free_bytes = gpu.free_memory()
+                    self.loaded_free_mib = (
+                        int(free_bytes) >> 20
+                        if isinstance(free_bytes, (int, float))
+                        else None
+                    )
+                except RuntimeError:
+                    self.loaded_free_mib = None
+            else:
+                self.loaded_free_mib = None
+            if self.smart_monitor is not None:
+                self.smart_monitor.set_loaded_free_mib(self.loaded_free_mib)
+            if self.warm_snapshot is not None:
+                avail = available_ram_mib()
+                if avail is not None and avail < 16384:
+                    self.drop_warm_snapshot(reason="low_ram_after_wake")
             print("weights  loaded", flush=True)
         return self.engine
 
-    def unload(self):
+    def drop_warm_snapshot(self, reason="ram_pressure"):
+        if self.warm_snapshot is not None:
+            self.warm_snapshot.release()
+            self.warm_snapshot = None
+            print(f"warm snapshot dropped ({reason})", flush=True)
+
+    def sleep(self, reason="idle"):
         if self.engine is not None:
+            if self._host_prefix is not None:
+                self._host_prefix.archive_for_sleep(self.engine)
+            if self.warm_sleep_enabled and self.warm_snapshot is None:
+                self.warm_snapshot = WarmSnapshot.capture(self.engine)
+            has_warm = self.warm_snapshot is not None
+            if hasattr(self.engine, "host_prefix"):
+                self.engine.host_prefix = None
             self.engine.clear_prefix()
             self.engine.g.close()
             self.engine = None
+            self.loaded_free_mib = None
+            self.sleep_since = time.monotonic()
+            self.last_unload_reason = reason
+            if self.smart_monitor is not None:
+                self.smart_monitor.set_loaded_free_mib(None)
             if self.on_unload:
                 self.on_unload()
-            print("model unloaded", flush=True)
+            label = "model warm-slept" if has_warm else "model unloaded"
+            print(f"{label} ({reason})", flush=True)
+
+    def unload(self, cold=True, reason="unload"):
+        if cold:
+            self.drop_warm_snapshot(reason=reason)
+        if self.engine is not None:
+            if not cold and self._host_prefix is not None:
+                self._host_prefix.archive_for_sleep(self.engine)
+                if hasattr(self.engine, "host_prefix"):
+                    self.engine.host_prefix = None
+            self.engine.clear_prefix()
+            self.engine.g.close()
+            self.engine = None
+            self.loaded_free_mib = None
+            self.last_unload_reason = reason
+            if self.smart_monitor is not None:
+                self.smart_monitor.set_loaded_free_mib(None)
+            if self.on_unload:
+                self.on_unload()
+            print(
+                "model unloaded"
+                if reason == "unload"
+                else f"model unloaded ({reason})",
+                flush=True,
+            )
+        if cold and reason == "shutdown" and self._host_prefix is not None:
+            self._host_prefix.saved = None
 
 
 class LocalServer(HTTPServer):
@@ -679,10 +772,43 @@ class LocalServer(HTTPServer):
         if self.dashboard:
             self.dashboard.poll()
             self.dashboard.telemetry.performance.flush()
-        if rt.idle and rt.engine is not None and time.monotonic() - rt.last >= rt.idle:
-            rt.unload()
+        now = time.monotonic()
+        if rt.idle and rt.engine is not None and now - rt.last >= rt.idle:
+            if isinstance(rt, Runtime):
+                rt.sleep(reason="idle_timeout")
+            else:
+                rt.unload()
             if self.dashboard:
                 self.dashboard.sync()
+        monitor = getattr(rt, "smart_monitor", None)
+        if isinstance(monitor, SmartUnloadMonitor):
+            loaded = rt.engine is not None
+            idle_s = max(0.0, now - rt.last) if loaded else 0.0
+            has_warm = getattr(rt, "warm_snapshot", None) is not None
+            sleep_s = (
+                max(0.0, now - getattr(rt, "sleep_since", now))
+                if not loaded and has_warm
+                else 0.0
+            )
+            action, reason = monitor.evaluate(
+                loaded=loaded,
+                idle_seconds=idle_s,
+                has_warm_snapshot=has_warm,
+                warm_sleep_seconds=sleep_s,
+                loaded_free_mib=getattr(rt, "loaded_free_mib", None),
+            )
+            if action == "sleep":
+                rt.sleep(reason=reason)
+                if self.dashboard:
+                    self.dashboard.sync()
+            elif action == "cold_unload":
+                rt.unload(cold=True, reason=reason)
+                if self.dashboard:
+                    self.dashboard.sync()
+            elif action == "drop_warm":
+                rt.drop_warm_snapshot(reason=reason)
+                if self.dashboard:
+                    self.dashboard.sync()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1134,7 +1260,41 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=18090)
-    parser.add_argument("--idle", type=int, default=300)
+    parser.add_argument(
+        "--idle",
+        type=int,
+        default=300,
+        help="Idle seconds before unload/warm-sleep (0 = keep loaded on AC)",
+    )
+    parser.add_argument(
+        "--warm-sleep",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Back up pre-repacked weights in host RAM on sleep for fast wake",
+    )
+    parser.add_argument(
+        "--smart-unload",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Auto-sleep/unload when other GPU workloads, fullscreen games, or battery are detected",
+    )
+    parser.add_argument(
+        "--cold-idle",
+        type=int,
+        default=7200,
+        help="Seconds asleep before dropping the host RAM warm snapshot (0 = keep until RAM pressure)",
+    )
+    parser.add_argument(
+        "--battery-idle",
+        type=int,
+        default=30,
+        help="Seconds idle on battery before sleeping so the dGPU can power down",
+    )
+    parser.add_argument(
+        "--preempt-apps",
+        default="",
+        help="Comma-separated exe basenames that always trigger smart sleep",
+    )
     parser.add_argument(
         "--no-host-prefix",
         action="store_true",
@@ -1194,10 +1354,12 @@ def main():
     if (args.dashboard_tailnet or args.dashboard_history) and not args.dashboard_port:
         parser.error("Dashboard options require --dashboard-port")
     key = os.environ.pop("QALT_API_KEY", "")
-    if len(key) < 24 or not key.isascii() or args.idle < 1:
+    if len(key) < 24 or not key.isascii() or args.idle < 0:
         parser.error(
-            "Set QALT_API_KEY to a random ASCII token of at least 24 characters and --idle to a positive value"
+            "Set QALT_API_KEY to a random ASCII token of at least 24 characters and --idle to a non-negative value"
         )
+    if args.cold_idle < 0 or args.battery_idle < 0:
+        parser.error("--cold-idle and --battery-idle must be non-negative")
     with LocalServer(("127.0.0.1", args.port), Handler) as server:
         server.auth = ("Bearer " + key).encode()
         server.runtime = Runtime(
@@ -1211,7 +1373,25 @@ def main():
             block_kv=True if args.block_kv else None,
             selective_prefill=True if args.selective_prefill else None,
             legacy_decode=args.legacy_decode,
+            warm_sleep=args.warm_sleep,
         )
+        smart_enabled = (
+            default_smart_unload_enabled()
+            if args.smart_unload is None
+            else bool(args.smart_unload)
+        )
+        preempt_apps = parse_preempt_apps(
+            os.environ.get("QALT_PREEMPT_APPS", "")
+        ) | parse_preempt_apps(args.preempt_apps)
+        monitor = SmartUnloadMonitor(
+            SmartUnloadConfig(
+                enabled=smart_enabled,
+                battery_idle_s=float(args.battery_idle),
+                cold_idle_s=float(args.cold_idle),
+                preempt_apps=preempt_apps,
+            )
+        )
+        server.runtime.smart_monitor = monitor
         if args.dashboard_port:
             from .dashboard import Dashboard
 
@@ -1225,6 +1405,7 @@ def main():
                 args.dashboard_history,
             )
             server.dashboard.start()
+        monitor.start()
         if args.exit_on_stdin_close:
 
             def watch():
@@ -1232,15 +1413,21 @@ def main():
                 server.shutdown()
 
             threading.Thread(target=watch, daemon=True).start()
-        print("QALT local server ready", flush=True)
+        print(
+            f"QALT local server ready (idle={args.idle}s "
+            f"warm_sleep={'on' if server.runtime.warm_sleep_enabled else 'off'} "
+            f"smart_unload={'on' if smart_enabled else 'off'})",
+            flush=True,
+        )
         try:
             server.serve_forever(poll_interval=0.05 if server.dashboard else 0.5)
         except KeyboardInterrupt:
             pass
         finally:
+            monitor.stop()
             if server.dashboard:
                 server.dashboard.close()
-            server.runtime.unload()
+            server.runtime.unload(cold=True, reason="shutdown")
 
 
 if __name__ == "__main__":

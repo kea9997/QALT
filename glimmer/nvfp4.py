@@ -29,6 +29,7 @@ from .reasoning import DEFAULT_EFFORT, DEFAULT_LIMIT, EFFORTS
 from .selective_prefill import select_prompt_tokens
 from .sm120 import GPU, P
 from .vision import IMAGE_TOKEN_ID, TEXT_DIM, VisionEncoder
+from .warm_sleep import WarmUploader
 
 
 def find_image_spans(prompt, token_id=IMAGE_TOKEN_ID):
@@ -311,10 +312,55 @@ class Shards:
 
 class Linear:
     def __init__(
-        self, g, f, k, parts, quant=False, *, prefill=False, residual=False, order=None
+        self,
+        g,
+        f,
+        k,
+        parts,
+        quant=False,
+        *,
+        prefill=False,
+        residual=False,
+        order=None,
+        warm=None,
+        key_prefix=None,
     ):
         if order is not None and (not residual or parts != [("lm_head", VOCAB)]):
             raise ValueError("Only the native assistant vocabulary supports a row map")
+        if warm is not None:
+            if not key_prefix:
+                raise ValueError("key_prefix is required for warm restore")
+            self.order = (
+                warm.restore_alloc(f"{key_prefix}.order")
+                if warm.has(f"{key_prefix}.order")
+                else P()
+            )
+            self.residual = residual
+            self.g, self.k, self.n = g, k, sum(n for _, n in parts)
+            if k % 64 or self.n % 64:
+                raise ValueError("Invalid projection dimensions")
+            self.w = g.alloc(self.n * k // 2)
+            self.ws = g.alloc(self.n * k // 16)
+            embedding = parts[0][0].endswith(".embed_tokens")
+            if not embedding and not hasattr(g, "repack"):
+                g.repack = (
+                    g.alloc(
+                        max(2 * FF * D // 2, min(g.chunk, 2048) * D * 10, g.panel_bytes)
+                    ),
+                    g.alloc(2 * FF * D // 16),
+                )
+            self.long = prefill and g.lt is not None
+            if self.long:
+                self.swizzled = g.alloc(self.n * k // 16)
+                warm.restore(f"{key_prefix}.swizzled", self.swizzled, self.n * k // 16)
+                self.alpha = C.c_float(warm.snapshot.alphas[key_prefix])
+            warm.restore(f"{key_prefix}.w", self.w, self.n * k // 2)
+            warm.restore(f"{key_prefix}.ws", self.ws, self.n * k // 16)
+            self.mult = warm.restore_alloc(f"{key_prefix}.mult")
+            self.activation = (
+                warm.restore_alloc(f"{key_prefix}.activation") if quant else None
+            )
+            return
         self.order = g.put(order) if order is not None else P()
         self.residual = residual
         self.g, self.k, self.n = g, k, sum(n for _, n in parts)
@@ -503,7 +549,7 @@ class Linear:
 
 
 class Layer:
-    def __init__(self, engine, f, i):
+    def __init__(self, engine, f, i, warm=None):
         g = engine.g
         self.local = int(i % 4 != 3)
         self.cap = (
@@ -513,6 +559,7 @@ class Layer:
         self.bounds = None if self.local else g.alloc(((self.cap + 63) // 64) * 1024)
         p = PREFIX + f"layers.{i}."
         a, m = p + "self_attn.", p + "mlp."
+        lp = f"layers.{i}"
         # The optional BF16-first mode preserves QKV/gate inputs through one attention
         # cycle (three local layers and the first global layer). The
         # output projections and later layers keep residual NVFP4.
@@ -527,6 +574,8 @@ class Layer:
             ],
             prefill=True,
             residual=native_qkv,
+            warm=warm,
+            key_prefix=f"{lp}.qkv",
         )
         self.o = Linear(
             g,
@@ -535,20 +584,44 @@ class Layer:
             [(a + "o_proj", D)],
             prefill=True,
             residual=engine.native_attention,
+            warm=warm,
+            key_prefix=f"{lp}.o",
         )
         self.gu = Linear(
-            g, f, D, [(m + "gate_proj", FF), (m + "up_proj", FF)], True, prefill=True
+            g,
+            f,
+            D,
+            [(m + "gate_proj", FF), (m + "up_proj", FF)],
+            True,
+            prefill=True,
+            warm=warm,
+            key_prefix=f"{lp}.gu",
         )
-        self.down = Linear(g, f, FF, [(m + "down_proj", D)], True, prefill=True)
-        self.pre, self.post, self.middle, self.end = [
-            g.put(f.read(p + name + "_layernorm.weight", (D,), "BF16") + 1)
-            for name in (
-                "input",
-                "post_attention",
-                "pre_feedforward",
-                "post_feedforward",
-            )
-        ]
+        self.down = Linear(
+            g,
+            f,
+            FF,
+            [(m + "down_proj", D)],
+            True,
+            prefill=True,
+            warm=warm,
+            key_prefix=f"{lp}.down",
+        )
+        if warm is not None:
+            self.pre, self.post, self.middle, self.end = [
+                warm.restore_alloc(f"{lp}.{name}")
+                for name in ("pre", "post", "middle", "end")
+            ]
+        else:
+            self.pre, self.post, self.middle, self.end = [
+                g.put(f.read(p + name + "_layernorm.weight", (D,), "BF16") + 1)
+                for name in (
+                    "input",
+                    "post_attention",
+                    "pre_feedforward",
+                    "post_feedforward",
+                )
+            ]
 
 
 class Engine:
@@ -578,12 +651,14 @@ class Engine:
         sparse_global=None,
         sparse_k_mid=128,
         sparse_rad_alpha=0.25,
+        warm_snapshot=None,
     ):
         auto = chunk is None
         if auto:
             chunk = min(ctx, 4608)
         if not 16 <= chunk <= 4608 or not chunk <= ctx <= 1048576:
             raise ValueError("Require 16 <= chunk <= 4608 and chunk <= ctx <= 1048576")
+        self.model_path = str(Path(model).resolve())
         self.ctx, self.graphs = ctx, graphs
         self.grouped = grouped
         self.prompt_lookup = prompt_lookup
@@ -591,26 +666,38 @@ class Engine:
         self.answer_budget = answer_budget
         self.number_vocab = load_vocabulary(model) if number_grammar else None
         self.vision = VisionEncoder(model)
-        f = Shards(model)
-        c = f.config["text_config"]
-        if (
-            c["hidden_size"],
-            c["vocab_size"],
-            c["layer_types"],
-            c["sliding_window"],
-            c["num_key_value_heads"],
-            c["head_dim"],
-            c["qk_scale_factor"],
-        ) != (
-            D,
-            VOCAB,
-            (["sliding_attention"] * 3 + ["full_attention"]) * 13,
-            2048,
-            2,
-            128,
-            3.87,
-        ):
-            raise ValueError("Expected Muse Glimmer 1.5 30B NVFP4")
+        can_warm = warm_snapshot is not None and warm_snapshot.matches(
+            model_path=model,
+            ctx=ctx,
+            has_draft=bool(assistant),
+            grouped=grouped,
+            residual_draft=self.residual_draft,
+            native_attention=bool(grouped and native_attention),
+            v160_attention=v160_attention,
+            chunk=None if auto else chunk,
+        )
+        f = None
+        if not can_warm:
+            f = Shards(model)
+            c = f.config["text_config"]
+            if (
+                c["hidden_size"],
+                c["vocab_size"],
+                c["layer_types"],
+                c["sliding_window"],
+                c["num_key_value_heads"],
+                c["head_dim"],
+                c["qk_scale_factor"],
+            ) != (
+                D,
+                VOCAB,
+                (["sliding_attention"] * 3 + ["full_attention"]) * 13,
+                2048,
+                2,
+                128,
+                3.87,
+            ):
+                raise ValueError("Expected Muse Glimmer 1.5 30B NVFP4")
         g = self.g = GPU()
         base = (14.60 + (1.85 if assistant else 0)) * 2**30 + ctx * 512 + 2**29
         free = g.free_memory()
@@ -692,6 +779,102 @@ class Engine:
         split_rows = chunk if ctx > 262144 else min(chunk, 512)
         self.attn = g.alloc(max(split_rows * 4, 16 * DECODE_SPLITS) * 32 * 132 * 4)
         self.trig = g.alloc(ctx * 512)
+        use_warm = (
+            can_warm
+            and warm_snapshot.chunk == self.chunk
+            and warm_snapshot.has_lt == (g.lt is not None)
+            and warm_snapshot.matches(
+                model_path=model,
+                ctx=ctx,
+                has_draft=bool(assistant),
+                grouped=grouped,
+                residual_draft=self.residual_draft,
+                native_attention=self.native_attention,
+                v160_attention=v160_attention,
+                chunk=self.chunk,
+            )
+        )
+        if use_warm:
+            try:
+                t_wake = time.perf_counter()
+                with WarmUploader(g, warm_snapshot) as warm:
+                    warm.restore("trig", self.trig, ctx * 512)
+                    self.embedding = Linear(
+                        g,
+                        None,
+                        D,
+                        [(PREFIX + "embed_tokens", VOCAB)],
+                        warm=warm,
+                        key_prefix="embedding",
+                    )
+                    self.head = Linear(
+                        g,
+                        None,
+                        D,
+                        [("lm_head", VOCAB)],
+                        warm=warm,
+                        key_prefix="head",
+                    )
+                    self.norm = warm.restore_alloc("norm")
+                    self.layers = [Layer(self, None, i, warm=warm) for i in range(52)]
+                    self.tree = True
+                    self.path = g.alloc(17 * 4)
+                    self.kvptrs = g.put(
+                        np.array([layer.kv.value for layer in self.layers], np.uint64)
+                    )
+                    self.draft = None
+                    if assistant:
+                        from .nvfp4_draft import Draft
+
+                        self.taps = g.alloc(self.chunk * 5 * D * 2)
+                        self.draft = Draft(self, assistant, warm=warm)
+                        if warm_snapshot.has_draft_head:
+                            self.draft.excluded = warm_snapshot.draft_excluded
+                            self.draft.head = Linear(
+                                g,
+                                None,
+                                D,
+                                [("lm_head", VOCAB)],
+                                residual=True,
+                                warm=warm,
+                                key_prefix="draft.head",
+                            )
+                    warm.finish()
+                g.sync()
+                self.clear_prefix()
+                print(
+                    f"warm wake completed in {(time.perf_counter() - t_wake) * 1000:.0f} ms",
+                    flush=True,
+                )
+                return
+            except (KeyError, ValueError, RuntimeError) as exc:
+                warnings.warn(
+                    f"Warm wake failed ({exc}); falling back to cold load.",
+                    RuntimeWarning,
+                )
+                g.close()
+                self.__init__(
+                    model,
+                    ctx,
+                    None if auto else self.chunk,
+                    graphs,
+                    assistant,
+                    grouped=grouped,
+                    prompt_lookup=prompt_lookup,
+                    residual_draft=residual_draft,
+                    compact_draft=compact_draft,
+                    native_attention=native_attention,
+                    v160_attention=v160_attention,
+                    number_grammar=number_grammar,
+                    answer_budget=answer_budget,
+                    sparse_global=sparse_global,
+                    sparse_k_mid=sparse_k_mid,
+                    sparse_rad_alpha=sparse_rad_alpha,
+                    warm_snapshot=None,
+                )
+                return
+        if f is None:
+            f = Shards(model)
         freq = np.power(500000.0, -np.arange(64, dtype=np.float64) / 64.0)
         for begin in range(0, ctx, 8192):
             phase = np.arange(begin, min(ctx, begin + 8192))[:, None] * freq

@@ -52,14 +52,35 @@ def regions(engine, count):
             yield layer.cache, layer.cap * 4096
 
 
+def layout_signature(engine):
+    draft = getattr(engine, "draft", None)
+    draft_caps = (
+        tuple(int(layer.cap) for layer in draft.layers) if draft is not None else ()
+    )
+    return (
+        len(engine.layers),
+        tuple((bool(layer.local), int(layer.cap)) for layer in engine.layers),
+        draft_caps,
+    )
+
+
+def _block_size_matches(block, expected):
+    if hasattr(block, "nbytes"):
+        return int(block.nbytes) == expected
+    if isinstance(block, (bytes, bytearray, memoryview)):
+        return len(block) == expected
+    return True
+
+
 @dataclass
 class Snapshot:
     tokens: tuple
     written: int
     floor: int
-    draft: object
+    layout: tuple
     blocks: list
     size: int
+    from_sleep: bool = False
 
 
 class HostPrefix:
@@ -91,31 +112,35 @@ class HostPrefix:
             self.slots.append(value)
             self.used_bytes = value.size
 
-    def _drop_mismatched_draft(self, draft):
+    def _drop_mismatched(self, engine):
+        sig = layout_signature(engine)
         kept = deque()
         used = 0
         for slot in self.slots:
-            if slot.draft is draft:
+            if slot.layout == sig:
                 kept.append(slot)
                 used += slot.size
         self.slots = kept
         self.used_bytes = used
 
-    def _archive_live(self, engine):
+    def _archive_live(self, engine, *, min_tokens=MIN_TOKENS, from_sleep=False):
         count = len(engine.previous)
         if (
             self.budget_bytes == 0
-            or count < MIN_TOKENS
+            or count < min_tokens
             or engine.previous_draft is not engine.draft
         ):
             return 0
+        sig = layout_signature(engine)
         # Avoid re-archiving an exact duplicate already in RAM.
         for idx, slot in enumerate(self.slots):
             if (
-                slot.tokens == engine.previous
+                slot.layout == sig
+                and slot.tokens == engine.previous
                 and slot.written == engine.written
                 and slot.floor == engine.draft_floor
             ):
+                slot.from_sleep = slot.from_sleep or from_sleep
                 del self.slots[idx]
                 self.slots.append(slot)
                 return 0
@@ -129,39 +154,51 @@ class HostPrefix:
         if self.used_bytes + size > self.budget_bytes:
             return 0
         try:
-            blocks = [(p, engine.g.get(p, n, np.uint8)) for p, n in spans]
+            blocks = [engine.g.get(p, n, np.uint8) for p, n in spans]
         except MemoryError:
             return 0
         snap = Snapshot(
             engine.previous,
             engine.written,
             engine.draft_floor,
-            engine.draft,
+            sig,
             blocks,
             size,
+            from_sleep=from_sleep,
         )
         self.slots.append(snap)
         self.used_bytes += size
         return size
 
+    def archive_for_sleep(self, engine, min_tokens=1024):
+        """Persist the live KV prefix into RAM before closing an engine for sleep."""
+        return self._archive_live(engine, min_tokens=min_tokens, from_sleep=True)
+
     def swap(self, engine, prompt, cached):
-        self._drop_mismatched_draft(engine.draft)
+        self._drop_mismatched(engine)
         min_hit = max(MIN_TOKENS, cached + 4096)
         cap = engine.layers[0].cap
         best_idx = None
         best_hit = 0
         for idx, slot in enumerate(self.slots):
-            if min(len(prompt) - 1, len(slot.tokens)) < min_hit:
+            slot_min = 1024 if (slot.from_sleep and cached == 0) else min_hit
+            if min(len(prompt) - 1, len(slot.tokens)) < slot_min:
                 continue
             hit = reusable(slot.tokens, prompt, slot.written, cap, slot.floor)
             # Break ties in favor of the most recently used (higher index) slot.
-            if hit >= min_hit and hit >= best_hit:
+            if hit >= slot_min and hit >= best_hit:
                 best_hit = hit
                 best_idx = idx
         if best_idx is not None:
             chosen = self.slots[best_idx]
             del self.slots[best_idx]
             self.used_bytes = max(0, self.used_bytes - chosen.size)
+            spans = list(regions(engine, len(chosen.tokens)))
+            if len(spans) != len(chosen.blocks) or not all(
+                _block_size_matches(block, span_len)
+                for (_, span_len), block in zip(spans, chosen.blocks)
+            ):
+                return cached, None, 0
             # Archive the displaced live GPU prefix if eligible before overwriting GPU KV.
             if cached == 0:
                 self._archive_live(engine)
@@ -169,7 +206,7 @@ class HostPrefix:
             if getattr(engine, "edit_cache", None) is not None:
                 engine.edit_cache.windows.clear()
             engine._clear_active()
-            for ptr, block in chosen.blocks:
+            for (ptr, _), block in zip(spans, chosen.blocks):
                 engine.g.put(block, ptr)
             engine.g.sync()
             engine.draft_floor = chosen.floor
