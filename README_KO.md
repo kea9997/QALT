@@ -6,13 +6,15 @@
 
 [![Glimmer](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/glimmer.yml) [![Nano API](https://github.com/kea9997/QALT/actions/workflows/nano.yml/badge.svg?branch=main)](https://github.com/kea9997/QALT/actions/workflows/nano.yml) [![License MIT](https://img.shields.io/badge/License-MIT-c01962?labelColor=21142f)](LICENSE) [![GitHub release](https://img.shields.io/github/v/release/kea9997/QALT?color=006979&labelColor=21142f)](https://github.com/kea9997/QALT/releases/latest)
 
-[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [Truth 200 1위 (#68)](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.9.1 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.9.1)
+[공식 홈페이지](https://kea9997.github.io/QALT/?lang=ko) · [Truth 200 1위 (#68)](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [Nano 256K 실측](docs/NANO_256K.md) · [하드웨어 선택](#하드웨어-선택) · [벤치마크](#벤치마크) · [에이전트 연결](#에이전트와-도구-연결) · [v1.9.2 릴리스 노트](https://github.com/kea9997/QALT/releases/tag/v1.9.2)
 
 ## RTX 5090 Laptop 한 장에서 Muse Glimmer 1.5 30B 실행
 
-**[Truth Benchmark 200](https://yunjingyu.github.io/TruthBenchmark-Results/)에서 `Muse-Glimmer-1.5`(30B) 단독 1위 · 전체 모델 공동 2위(`184/200 · 92.00%`, 한도 초과 `0`, 루프 `0`)를 달성했습니다.** Windows 24GB 노트북 GPU 한 장에서 CUDA, NVFP4 가중치, 적응형 DFlash-2 추측 디코딩, 최대 **262K 문맥**, **131K 출력 한도**, **상주 VRAM 0 MiB 온디맨드 로컬 비전**, **v1.9.1 웜 슬립(`~1.3초` 기상 · 영속 `HostPrefix` KV) + 스마트 자동 언로드(`--idle 0` AC 상시 로딩 · 게임/CUDA/배터리 자동 양보)**를 지원합니다. RTX 3090 두 장을 쓴다면 아래의 미스트랄 나노 95B 안내를 참고하세요.
+**[Truth Benchmark 200](https://yunjingyu.github.io/TruthBenchmark-Results/)에서 `Muse-Glimmer-1.5`(30B) 단독 1위 · 전체 모델 공동 2위(`184/200 · 92.00%`, 한도 초과 `0`, 루프 `0`)를 달성했습니다.** Windows 24GB 노트북 GPU 한 장에서 CUDA, NVFP4 가중치, 적응형 DFlash-2 추측 디코딩, 최대 **262K 문맥**, **131K 출력 한도**, **상주 VRAM 0 MiB 온디맨드 로컬 비전**, **웜 슬립(`~1.3초` 기상 · 영속 `HostPrefix` KV) + 스마트 자동 언로드(`--idle 0` AC 상시 로딩 · 게임/CUDA/배터리 자동 양보)**를 지원합니다. RTX 3090 두 장을 쓴다면 아래의 미스트랄 나노 95B 안내를 참고하세요.
 
-**[Windows 소스 패키지 받기 (v1.9.1)](https://github.com/kea9997/QALT/releases/download/v1.9.1/QALT-Glimmer-v1.9.1-Windows.zip)** · [공식 리더보드](https://yunjingyu.github.io/TruthBenchmark-Results/) · [Truth 200 #68 기록](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [원본 Gist](https://gist.github.com/kea9997/54f61a9f715088707cef333b1d41fa2d) · [내 GPU 실측 공유하기](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
+**v1.9.2 · 드래프터 자동 조절** — 기본값 `auto`는 수락이 이어지는 동안 드래프터를 유지하고, 연속으로 거절되면 한 토큰씩 생성하는 비용을 직접 잽니다. RTX 5090 Laptop에서 그리디 입력 6종을 두 번씩 측정한 결과 자동 **204.59 tok/s**, 상시 켜기 **204.55**, 끄기 **41.32**였습니다. 세 모드의 출력 토큰은 12회 모두 일치했습니다. [모드 선택과 저수락률 시험](docs/G16.md#adaptive-drafting)
+
+**[Windows 소스 패키지 받기 (v1.9.2)](https://github.com/kea9997/QALT/releases/download/v1.9.2/QALT-Glimmer-v1.9.2-Windows.zip)** · [공식 리더보드](https://yunjingyu.github.io/TruthBenchmark-Results/) · [Truth 200 #68 기록](https://github.com/yunjingyu/TruthBenchmark-Results/issues/68) · [원본 Gist](https://gist.github.com/kea9997/54f61a9f715088707cef333b1d41fa2d) · [내 GPU 실측 공유하기](https://github.com/kea9997/QALT/issues/new?template=benchmark.md)
 
 | Truth Benchmark 200 (#68) · 단일 RTX 5090 Laptop 24GB | 결과 | 핵심 강점 |
 |---|---:|---|

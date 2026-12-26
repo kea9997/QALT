@@ -1115,7 +1115,7 @@ class ChatTests(unittest.TestCase):
                     client.request(
                         "POST",
                         "/v1/chat/completions",
-                        json.dumps(req),
+                        json.dumps(req) if req is not None else None,
                         {"Authorization": auth, "Content-Type": "application/json"},
                     )
                     res = client.getresponse()
@@ -1128,7 +1128,9 @@ class ChatTests(unittest.TestCase):
                     "model": MODEL,
                     "messages": [{"role": "user", "content": "Hello"}],
                 }
-                self.assertEqual(request(req, "bad")[0], 401)
+                # Authentication precedes body parsing. Sending a body races
+                # the early close on Windows and can reset the test socket.
+                self.assertEqual(request(None, "bad")[0], 401)
                 status, data = request({**req, "max_tokens": 2048})
                 self.assertEqual(status, 400)
                 self.assertEqual(

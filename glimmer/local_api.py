@@ -305,6 +305,9 @@ def build_timings(stats):
     accepted = stats.get("accepted")
     if isinstance(accepted, int):
         out["draft_n_accepted"] = accepted
+    for field in ("draft_pauses", "draft_paused_steps"):
+        if isinstance(stats.get(field), int):
+            out[field] = stats[field]
     steps = stats.get("steps")
     if isinstance(steps, int):
         out["verify_rounds"] = steps
@@ -432,6 +435,9 @@ def merge_retry_stats(stats, retry, total):
     """Charge discarded work to the one API request without counting its input twice."""
     for key in ("steps", "proposed", "accepted", "lookup_steps", "fused_steps"):
         stats[key] += retry[key]
+    for key in ("draft_pauses", "draft_paused_steps"):
+        if key in retry:
+            stats[key] = stats.get(key, 0) + retry[key]
     for width, count in retry["verify_widths"].items():
         stats["verify_widths"][width] += count
     stats["generated"] = total
@@ -533,6 +539,8 @@ def resolve_stop_sequences(request):
 def normalize(request):
     if not isinstance(request, dict) or request.get("model", MODEL) != MODEL:
         raise ValueError("Invalid model")
+    if request.get("draft_mode", "auto") not in ("auto", "on", "off"):
+        raise ValueError("Invalid draft_mode")
     if not isinstance(request.get("stream", False), bool) or not isinstance(
         request.get("stream_options") or {}, dict
     ):
@@ -856,7 +864,7 @@ class Handler(BaseHTTPRequestHandler):
                         "n_ctx": ctx,
                         "total_slots": 1,
                         "kv_cache_dtype": "int8",
-                        "engine_version": "1.9.1",
+                        "engine_version": "1.9.2",
                     }
                 ],
             },
@@ -1094,6 +1102,8 @@ class Handler(BaseHTTPRequestHandler):
 
         stop_hook = stop_check if (guard is not None or stop_seqs) else None
         gen_opts = {"sampling": sampling} if sampling is not None else {}
+        if "draft_mode" in req:
+            gen_opts["draft_mode"] = req["draft_mode"]
         if images:
             gen_opts["images"] = images
         sel_cfg = getattr(rt, "selective_prefill_cfg", None)
@@ -1209,6 +1219,8 @@ class Handler(BaseHTTPRequestHandler):
             flush=True,
         )
         effective = {"reasoning_effort": effort}
+        if "draft_mode" in stats:
+            effective["draft_mode"] = stats["draft_mode"]
         timings = build_timings(stats)
         if self.streaming:
             if (

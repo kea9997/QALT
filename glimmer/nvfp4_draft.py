@@ -579,22 +579,7 @@ class Draft:
         if width not in (8, 12, 16):
             raise ValueError("Invalid verification width")
         use_sample = sampling is not None
-        use_rep = bool(use_sample and sampling.repetition_penalty > 1.0 and recent)
-        if use_sample:
-            seed = int(sampling.gpu_seed)
-            rec_len = min(128, len(recent)) if use_rep else 0
-            e.sample_cfg_host[0] = seed & 0xFFFFFFFF
-            e.sample_cfg_host[1] = (seed >> 32) & 0xFFFFFFFF
-            e.sample_cfg_host[2] = sampling.next_step()
-            e.sample_cfg_host[3] = int(sampling.top_k)
-            e.sample_cfg_host[4] = int(np.float32(sampling.temperature).view(np.uint32))
-            e.sample_cfg_host[5] = int(np.float32(sampling.top_p).view(np.uint32))
-            e.sample_cfg_host[6] = int(
-                np.float32(sampling.repetition_penalty).view(np.uint32)
-            )
-            e.sample_cfg_host[7] = rec_len
-            if rec_len:
-                e.sample_recent_host[:rec_len] = recent[-rec_len:]
+        use_rep = e.prepare_sampling(sampling, recent) if use_sample else False
         share = options.shared_kv and pos >= 4096
         native = options.native_lookup and self.head is not None
         calibration = options.calibration

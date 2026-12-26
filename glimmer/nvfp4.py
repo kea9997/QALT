@@ -17,6 +17,7 @@ from safetensors import safe_open
 from .__main__ import answer, encode  # noqa: F401 - keep the public encode helper
 from .block_kv import ComputeSegment, CopySegment
 from .download_nvfp4 import REPOS, ROOT
+from .draft_policy import DraftPolicy
 from .guards import (
     PhraseLoopGuard,
     RepeatTokenGuard,
@@ -1199,7 +1200,36 @@ class Engine:
                 call("greedy_parts", (64, scores, 1), 256, self.logits, parts)
                 call("greedy", scores, 32, parts, self.next)
 
-    def run(self, ids, offset, scores, layout=None, vis_rows=None, vis_embeds=None):
+    def prepare_sampling(self, sampling, recent):
+        use_rep = bool(sampling.repetition_penalty > 1.0 and recent)
+        seed = int(sampling.gpu_seed)
+        rec_len = min(128, len(recent)) if use_rep else 0
+        self.sample_cfg_host[0] = seed & 0xFFFFFFFF
+        self.sample_cfg_host[1] = (seed >> 32) & 0xFFFFFFFF
+        self.sample_cfg_host[2] = sampling.next_step()
+        self.sample_cfg_host[3] = int(sampling.top_k)
+        self.sample_cfg_host[4] = int(np.float32(sampling.temperature).view(np.uint32))
+        self.sample_cfg_host[5] = int(np.float32(sampling.top_p).view(np.uint32))
+        self.sample_cfg_host[6] = int(
+            np.float32(sampling.repetition_penalty).view(np.uint32)
+        )
+        self.sample_cfg_host[7] = rec_len
+        if rec_len:
+            self.sample_recent_host[:rec_len] = recent[-rec_len:]
+        return use_rep
+
+    def run(
+        self,
+        ids,
+        offset,
+        scores,
+        layout=None,
+        vis_rows=None,
+        vis_embeds=None,
+        *,
+        sampler=None,
+        recent=(),
+    ):
         n = len(ids)
         if (
             not 0 < n <= self.chunk
@@ -1252,13 +1282,30 @@ class Engine:
 
         # The graph owns both transfers. Always fence before reusing host
         # arrays, including prompt passes with no logits.
+        use_sample = sampler is not None
+        use_rep = self.prepare_sampling(sampler, recent) if use_sample else False
+
         def execute():
             g.upload(self.inputs[: 289 if layout is not None else n + 1], self.start)
-            self.forward(n, scores, tree)
+            if use_sample:
+                g.upload(self.sample_cfg_host, self.sample_cfg)
+                if use_rep:
+                    g.upload(self.sample_recent_host, self.sample_recent)
+            self.forward(n, scores, tree, sample_mode=use_sample)
+            if use_sample:
+                g.download(self.sample_status, self.sample_status_host)
             if scores:
                 g.download(self.next, self.predictions[:scores])
 
-        key = ("target", n, scores, self.draft is not None, layout is not None)
+        key = (
+            "target",
+            n,
+            scores,
+            self.draft is not None,
+            layout is not None,
+            use_sample,
+            use_rep,
+        )
         if self.graphs and (
             n in (1, 16, self.chunk) or key in g.graphs or len(g.graphs) < 32
         ):
@@ -1266,6 +1313,14 @@ class Engine:
         else:
             execute()
         g.sync()
+        if use_sample:
+            status = self.sample_status_host[0]
+            if status == 1:
+                from .guards import NonFiniteLogits
+
+                raise NonFiniteLogits("GPU sampler detected non-finite logits")
+            if status == 2:
+                return [self.sample_row(sampler, 0, recent)]
         return self.predictions[:scores].tolist()
 
     def numeric_argmax(self, grammar, row):
@@ -1292,7 +1347,10 @@ class Engine:
         tools=False,
         concise=False,
         images=None,
+        draft_mode="auto",
     ):
+        if draft_mode not in ("auto", "on", "off"):
+            raise ValueError("draft_mode must be auto, on or off")
         selective_applied = False
         has_images = bool(images)
         if (
@@ -1463,6 +1521,7 @@ class Engine:
         lookup = None
         native_head = self.draft is not None and self.draft.head is not None
         fused = bool(self.draft and self.tree and self.graphs and self.grouped)
+        policy = DraftPolicy() if fused and draft_mode == "auto" else None
         device_steps = fused_steps = lookup_steps = tail_steps = compact_steps = 0
         widths = {8: 0, 12: 0, 16: 0}
         recent = []
@@ -1482,7 +1541,13 @@ class Engine:
             and self.draft.lookup_index is not None
             and pos > 2048
         )
-        if fused and limit > 2 and out[-1] not in STOP and pos + 16 <= self.ctx:
+        if (
+            fused
+            and draft_mode != "off"
+            and limit > 2
+            and out[-1] not in STOP
+            and pos + 16 <= self.ctx
+        ):
             self.draft.begin_tree(limit - 1, prompt if copy_tree else None)
         while (
             len(out) < limit
@@ -1515,7 +1580,7 @@ class Engine:
                 steps += 1
                 pos += len(batch)
                 written = max(written, pos)
-                if fused and pos + 16 <= self.ctx:
+                if fused and draft_mode != "off" and pos + 16 <= self.ctx:
                     self.draft.begin_tree(limit - len(out))
                     compact = compact and self.draft.excluded.isdisjoint(
                         batch + [first_user]
@@ -1525,11 +1590,14 @@ class Engine:
                     on_tokens(out)
                 continue
             batch, layout, edges = [out[-1]], None, None
-            if fused and len(out) + 1 == limit and pos + 16 <= self.ctx:
+            paused = bool(policy and policy.left)
+            single = draft_mode == "off" or paused
+            tick = time.perf_counter() if policy else 0
+            if not single and fused and len(out) + 1 == limit and pos + 16 <= self.ctx:
                 # The target alone emits the last token. The common path below
                 # still updates the assistant state if this prefix will be reused.
                 tail_steps += 1
-            elif self.draft and pos + 16 <= self.ctx:
+            elif not single and self.draft and pos + 16 <= self.ctx:
                 if (
                     steps == 0
                     and self.tree
@@ -1649,7 +1717,6 @@ class Engine:
                     fused_steps += 1
                     device_steps += int(on_device)
                     proposed += width - 1
-                    accepted += len(emitted) - 1
                     for j, token in enumerate(emitted):
                         hit = repeat_guard.observe(token) or phrase_guard.observe(token)
                         if hit:
@@ -1666,8 +1733,16 @@ class Engine:
                                 repeat_guard.reset()
                                 phrase_recovered = True
                             break
+                    accepted += len(emitted) - 1
                     out.extend(emitted)
                     pos += len(emitted)
+                    if policy:
+                        policy.verified(
+                            len(emitted) - 1,
+                            time.perf_counter() - tick,
+                            limit - len(out),
+                            200023 in emitted or 200007 in emitted,
+                        )
                     if on_tokens:
                         on_tokens(out)
                     continue
@@ -1675,7 +1750,18 @@ class Engine:
                     pos, out[-1], lookup, out[-17:-1]
                 )
             written = max(written, pos + len(batch))
-            predictions = self.run(batch, pos, len(batch), layout)
+            gpu_single = bool(
+                single
+                and sampling is not None
+                and sampling.top_k <= 256
+                and getattr(self, "sample_cfg", None) is not None
+            )
+            if gpu_single:
+                predictions = self.run(
+                    batch, pos, 1, sampler=sampling, recent=out[-128:]
+                )
+            else:
+                predictions = self.run(batch, pos, len(batch), layout)
             steps += 1
             proposed += len(batch) - 1
             path = []
@@ -1684,7 +1770,7 @@ class Engine:
                 path.append(node)
                 token = (
                     self.sample_row(sampling, node, out[-128:])
-                    if sampling is not None
+                    if sampling is not None and not gpu_single
                     else predictions[node]
                 )
                 if grammar and not grammar.consume(token):
@@ -1739,6 +1825,20 @@ class Engine:
                     )
                 self.draft.commit(used)
             pos += used
+            if paused:
+                compact = compact and out[-1] not in self.draft.excluded
+                resume = policy.target(
+                    time.perf_counter() - tick, out[-1] in (200007, 200023)
+                )
+                if (
+                    resume
+                    and pos + 16 <= self.ctx
+                    and len(out) + 1 < limit
+                    and out[-1] not in STOP
+                ):
+                    # The tree's device counter did not advance while paused.
+                    # The common single-token path already committed draft KV.
+                    self.draft.begin_tree(limit - len(out))
             if on_tokens:
                 on_tokens(out)
         self.g.sync()
@@ -1771,6 +1871,9 @@ class Engine:
             and not copy_tree
             and proposed > 0,
             "device_steps": device_steps,
+            "draft_mode": draft_mode if self.draft else "off",
+            "draft_pauses": policy.pauses if policy else 0,
+            "draft_paused_steps": policy.paused_steps if policy else 0,
             "fused_steps": fused_steps,
             "lookup_steps": lookup_steps,
             "tail_steps": tail_steps,
