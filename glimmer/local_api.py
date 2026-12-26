@@ -2,14 +2,19 @@
 
 import argparse
 import html
+import ipaddress
 import json
 import os
+import queue
 import re
 import secrets
+import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from collections import deque
+from concurrent.futures import CancelledError, Future
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from jinja2 import TemplateError
@@ -45,6 +50,10 @@ from .warm_sleep import (
 )
 
 MODEL = "muse-glimmer-1.5-30b-nvfp4"
+INT4_MODEL = "muse-glimmer-1.5-30b-int4"
+INT4_DEFAULT = Path("/home/k/.local/share/muse-glimmer-15/models/INT4")
+INT4_ASSISTANT = INT4_DEFAULT.with_name("INT4-assistant")
+VERSION = "1.10.0"
 MAX_BODY = 32 << 20
 _TEXT_PART_TYPES = ("text", "input_text", "output_text")
 _IMAGE_PART_TYPES = ("image_url", "input_image", "image")
@@ -547,8 +556,9 @@ def resolve_stop_sequences(request):
     raise ValueError("Invalid stop sequences")
 
 
-def normalize(request):
-    if not isinstance(request, dict) or request.get("model", MODEL) != MODEL:
+def normalize(request, *, model_id=MODEL, int4=False):
+    allowed = (model_id, "muse-glimmer-1.5-30b") if int4 else (model_id,)
+    if not isinstance(request, dict) or request.get("model", model_id) not in allowed:
         raise ValueError("Invalid model")
     if request.get("draft_mode", "auto") not in ("auto", "on", "off"):
         raise ValueError("Invalid draft_mode")
@@ -626,6 +636,94 @@ def normalize(request):
     return messages, tools, functions, limit, effort
 
 
+def resolve_backend(backend, device):
+    if backend == "auto" and sys.platform == "win32":
+        backend = "nvfp4"
+    if backend == "nvfp4":
+        return backend, device if device is not None else 0
+    if backend not in ("auto", "int4"):
+        raise ValueError("Expected auto, int4 or nvfp4 backend")
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    if backend == "auto" or device is None:
+        try:
+            import torch
+        except ImportError:
+            if backend == "auto":
+                return "nvfp4", device or 0
+            raise
+        count = torch.cuda.device_count()
+        if device is None:
+            device = 1 if sys.platform.startswith("linux") and count >= 2 else 0
+            if (
+                backend == "auto"
+                and device
+                and torch.cuda.get_device_capability(device) != (8, 6)
+            ):
+                device = 0
+        if backend == "auto":
+            if count and device >= count:
+                raise ValueError(f"CUDA device {device} unavailable ({count} visible)")
+            if count and torch.cuda.get_device_capability(device) == (12, 0):
+                return "nvfp4", device
+            backend = "int4" if count or INT4_DEFAULT.is_dir() else "nvfp4"
+    return backend, device
+
+
+def int4_assistant(value):
+    if value is None:
+        return INT4_ASSISTANT if INT4_ASSISTANT.is_dir() else None
+    return None if str(value).lower() == "none" else Path(value)
+
+
+def active_model(rt):
+    model = getattr(rt, "model_id", None)
+    return model if isinstance(model, str) else MODEL
+
+
+def gpu_rows(fields):
+    try:
+        output = subprocess.check_output(
+            ["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=1.0,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return
+    for line in output.splitlines():
+        try:
+            row = tuple(map(int, line.split(",")))
+        except ValueError:
+            continue
+        if len(row) == fields.count(",") + 1 and min(row) >= 0:
+            yield row
+
+
+def hardware_metrics():
+    used = total = 0
+    try:
+        ram = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            name, _, value = line.partition(":")
+            if name in ("MemTotal", "MemAvailable"):
+                ram[name] = int(value.split()[0])
+        used = max(0, ram["MemTotal"] - ram["MemAvailable"]) // 1024
+        total = ram["MemTotal"] // 1024
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    return {
+        "cpu": 0.0,
+        "ram_used": used,
+        "ram_total": total,
+        "gpus": [
+            {"util": util, "temp": temp, "mem_used": used_mib, "mem_total": total_mib}
+            for util, temp, used_mib, total_mib in gpu_rows(
+                "utilization.gpu,temperature.gpu,memory.used,memory.total"
+            )
+        ],
+    }
+
+
 class Runtime:
     def __init__(
         self,
@@ -642,8 +740,24 @@ class Runtime:
         legacy_decode=False,
         warm_sleep=None,
         assistant=None,
+        backend="nvfp4",
+        device=None,
+        model=None,
+        model_id=None,
     ):
-        self.assistant = resolve_assistant(assistant)
+        self.backend, self.device = resolve_backend(backend, device)
+        int4 = self.backend == "int4"
+        self.model = Path(model) if model else (INT4_DEFAULT if int4 else DEFAULT)
+        self.model_id = model_id or (INT4_MODEL if int4 else MODEL)
+        self.assistant = (
+            int4_assistant(assistant) if int4 else resolve_assistant(assistant)
+        )
+        if int4:
+            host_prefix = warm_sleep = block_kv = False
+            print(
+                "INT4 uses GPU prefix reuse. Host prefix, warm sleep and block KV disabled.",
+                flush=True,
+            )
         self.legacy_decode = legacy_decode
         self.host_prefix = host_prefix
         self.host_prefix_mib = host_prefix_mib
@@ -675,7 +789,64 @@ class Runtime:
         self.engine = None
         self.on_unload = None
         self.last = 0
-        self.tok = TextTokenizer(DEFAULT)
+        self.requests = deque(maxlen=32)
+        self.active_since = None
+        self.first_token = None
+        self.tok_s = 0.0
+        self.tok = TextTokenizer(self.model)
+
+    def begin(self):
+        self.first_token = None
+        self.tok_s = 0.0
+        self.active_since = time.monotonic()
+
+    def progress(self, tokens):
+        now = time.monotonic()
+        if self.first_token is None:
+            self.first_token = now
+        elif now > self.first_token:
+            self.tok_s = round((tokens - 1) / (now - self.first_token), 2)
+
+    def record(self, prompt, stats, finish):
+        self.requests.appendleft(
+            {
+                "time": time.time(),
+                "duration_s": round(time.monotonic() - self.active_since, 4),
+                "prompt_ms": round(stats.get("prefill_s", 0) * 1000, 2),
+                "decode_tok_s": stats["tg"],
+                "prefill_tok_s": stats.get("pp", 0),
+                "reused": stats["cached"],
+                "prompt_tokens": prompt,
+                "finish": finish,
+            }
+        )
+        self.active_since = None
+
+    def metrics(self, queued):
+        rows = list(self.requests)
+        state = "idle" if self.engine is not None else "unloaded"
+        if self.active_since is not None:
+            state = "reading" if self.first_token is None else "generating"
+
+        def mean(field):
+            return round(sum(row[field] for row in rows) / max(len(rows), 1), 2)
+
+        return {
+            "engine": {
+                "model": self.model_id,
+                "version": VERSION,
+                "backend": self.backend,
+            },
+            "live": {
+                "state": state,
+                "queued": queued,
+                "tok_s": self.tok_s if state == "generating" else 0.0,
+                "tok_s_mean": mean("decode_tok_s"),
+                "prefill_tok_s_mean": mean("prefill_tok_s"),
+            },
+            "requests": rows,
+            "hardware": hardware_metrics(),
+        }
 
     def load(self):
         if self.engine is None:
@@ -684,15 +855,22 @@ class Runtime:
                 "waking model from RAM" if waking else "loading the model",
                 flush=True,
             )
-            self.engine = Engine(
-                DEFAULT,
+            engine_type = Engine
+            options = {"warm_snapshot": self.warm_snapshot}
+            if self.backend == "int4":
+                from .sm86_engine import Sm86Engine
+
+                engine_type = Sm86Engine
+                options = {"device": self.device}
+            self.engine = engine_type(
+                self.model,
                 self.ctx,
                 None,
                 True,
                 self.assistant,
                 number_grammar=self.number_grammar,
                 answer_budget=self.answer_budget,
-                warm_snapshot=self.warm_snapshot,
+                **options,
             )
             if self.legacy_decode:
                 self.engine.decode_options = DecodeOptions()
@@ -731,6 +909,8 @@ class Runtime:
             print(f"warm snapshot dropped ({reason})", flush=True)
 
     def sleep(self, reason="idle"):
+        if self.backend == "int4":
+            return self.unload(cold=True, reason=reason)
         if self.engine is not None:
             if self._host_prefix is not None:
                 self._host_prefix.archive_for_sleep(self.engine)
@@ -779,9 +959,52 @@ class Runtime:
             self._host_prefix.saved = None
 
 
-class LocalServer(HTTPServer):
-    # One owner thread for the CUDA context and its prefix cache.
+class LocalServer(ThreadingHTTPServer):
     dashboard = None
+    no_auth = False
+
+    def serve_forever(self, poll_interval=0.5):
+        # HTTP readers can answer telemetry during inference. Only this caller
+        # may touch the CUDA context, including dashboard and idle operations.
+        self.pending = queue.Queue(maxsize=32)
+        self.queue_lock = threading.Lock()
+        self.closing = False
+        self.listener = threading.Thread(
+            target=super().serve_forever, args=(poll_interval,), daemon=True
+        )
+        self.listener.start()
+        try:
+            while self.listener.is_alive():
+                try:
+                    handler, req, done = self.pending.get(timeout=poll_interval)
+                except queue.Empty:
+                    pass
+                else:
+                    try:
+                        handler.chat(req)
+                    except Exception as exc:  # noqa: BLE001 - propagate to HTTP worker
+                        done.set_exception(exc)
+                    else:
+                        done.set_result(None)
+                    finally:
+                        del handler, req, done
+                self.service_actions()
+        finally:
+            with self.queue_lock:
+                self.closing = True
+                while not self.pending.empty():
+                    self.pending.get_nowait()[2].cancel()
+            if self.listener.is_alive():
+                self.shutdown()
+            self.listener.join()
+
+    def submit_chat(self, handler, req):
+        done = Future()
+        with self.queue_lock:
+            if self.closing:
+                raise CancelledError
+            self.pending.put_nowait((handler, req, done))
+        done.result()
 
     def get_request(self):
         client, addr = super().get_request()
@@ -789,6 +1012,8 @@ class LocalServer(HTTPServer):
         return client, addr
 
     def service_actions(self):
+        if threading.current_thread() is getattr(self, "listener", None):
+            return
         rt = self.runtime
         if self.dashboard:
             self.dashboard.poll()
@@ -850,34 +1075,62 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def authorized(self):
-        if self.headers.get("Origin") or not secrets.compare_digest(
-            self.headers.get("Authorization", "").encode(), self.server.auth
-        ):
+        if getattr(self.server, "no_auth", False):
+            valid = ipaddress.ip_address(self.client_address[0]).is_loopback
+        else:
+            valid = secrets.compare_digest(
+                self.headers.get("Authorization", "").encode(), self.server.auth
+            )
+        if self.headers.get("Origin") or not valid:
             self.reply(401, {"error": {"message": "Local authorization required"}})
             return False
         return True
 
     def do_GET(self):
+        rt = getattr(self.server, "runtime", None)
+        ctx = getattr(rt, "ctx", 262144)
+        if self.path == "/health":
+            return self.reply(
+                200,
+                {
+                    "status": "ok",
+                    "service": "qalt-native",
+                    "loaded": getattr(rt, "engine", None) is not None,
+                    "model": active_model(rt),
+                    "backend": getattr(rt, "backend", "nvfp4"),
+                    "device": getattr(rt, "device", 0),
+                    "max_context": ctx,
+                    "version": VERSION,
+                },
+            )
+        if self.path == "/metrics":
+            if (
+                not ipaddress.ip_address(self.client_address[0]).is_loopback
+                and not self.authorized()
+            ):
+                return
+            return self.reply(200, rt.metrics(self.server.pending.qsize()))
         if not self.authorized():
             return
         if self.path != "/v1/models":
             return self.reply(404, {"error": {"message": "Unknown route"}})
-        ctx = getattr(getattr(self.server, "runtime", None), "ctx", 262144)
         self.reply(
             200,
             {
                 "object": "list",
                 "data": [
                     {
-                        "id": MODEL,
+                        "id": active_model(rt),
                         "object": "model",
                         "owned_by": "qalt",
                         "context_length": ctx,
                         "max_model_len": ctx,
                         "n_ctx": ctx,
                         "total_slots": 1,
-                        "kv_cache_dtype": "int8",
-                        "engine_version": "1.9.2",
+                        "kv_cache_dtype": "fp16"
+                        if getattr(rt, "backend", None) == "int4"
+                        else "int8",
+                        "engine_version": VERSION,
                     }
                 ],
             },
@@ -893,13 +1146,38 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized():
             return
-        if self.path != "/v1/chat/completions":
+        if self.path not in ("/v1/chat/completions", "/v1/vram"):
             return self.reply(404, {"error": {"message": "Unknown route"}})
         try:
             req = self.read_json()
         except (ValueError, RecursionError):
             return self.reply(400, {"error": {"message": "Invalid JSON"}})
-        self.chat(req)
+        if self.path == "/v1/vram":
+            return self.peer_vram(req)
+        if isinstance(req, dict) and self.headers.get(
+            "X-QALT-Include-Reasoning", ""
+        ).strip().lower() in ("1", "true"):
+            req.setdefault("include_reasoning", True)
+        try:
+            self.server.submit_chat(self, req)
+        except (queue.Full, CancelledError):
+            return self.reply(503, api_error("busy", "Chat queue unavailable"))
+
+    def peer_vram(self, req):
+        rt = self.server.runtime
+        if rt.backend != "int4":
+            return self.reply(404, {"error": {"message": "Unknown route"}})
+        if not isinstance(req, dict) or req.get("peer") is not True:
+            return self.reply(400, api_error("invalid_request", "Expected peer=true"))
+        reserve = req.get("reserve_mib")
+        if reserve is not None and (type(reserve) is not int or reserve < 0):
+            return self.reply(400, api_error("invalid_request", "Invalid reserve_mib"))
+        # Single-device INT4 never needs to release allocations on the peer.
+        free = dict(gpu_rows("index,memory.free"))
+        peer = 1 if rt.device == 0 else 0
+        if peer not in free:
+            return self.reply(503, api_error("peer_unavailable", "No peer GPU reading"))
+        self.reply(200, {"ok": True, "lent": 0, "vram_free_mib": free[peer]})
 
     def read_json(self):
         size = int(self.headers.get("Content-Length", "0"))
@@ -913,12 +1191,34 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(size))
 
     def chat(self, req):
-        self.streaming = False
         rt = self.server.runtime
+        if isinstance(rt, Runtime):
+            rt.begin()
+        try:
+            self._chat(rt, req)
+        finally:
+            if isinstance(rt, Runtime):
+                rt.active_since = None
+
+    def _chat(self, rt, req):
+        self.streaming = False
         self.monitor = self.server.dashboard
         try:
-            messages, tools, functions, limit, effort = normalize(req)
+            int4 = getattr(rt, "backend", None) == "int4"
+            messages, tools, functions, limit, effort = normalize(
+                req, model_id=active_model(rt), int4=int4
+            )
             image_urls = extract_image_urls(messages)
+            if int4 and image_urls:
+                return self.reply(
+                    400,
+                    api_error(
+                        "unsupported_vision",
+                        "Local vision is not supported on the SM86 INT4 backend yet.",
+                    ),
+                )
+            if int4 and not functions and req.get("temperature") is None:
+                req = {**req, "temperature": 0.5}
             images = preprocess_images(image_urls) if image_urls else None
             ids, short = prepare_request(
                 rt.tok,
@@ -1009,7 +1309,7 @@ class Handler(BaseHTTPRequestHandler):
         base = {
             "id": "chatcmpl-" + secrets.token_hex(12),
             "created": int(time.time()),
-            "model": MODEL,
+            "model": active_model(rt),
         }
 
         def chunk(delta, finish=None):
@@ -1037,7 +1337,7 @@ class Handler(BaseHTTPRequestHandler):
         effort, effort_src = resolve_effort(req)
         if self.monitor:
             self.monitor.begin(self.source, len(ids), effort, effort_src)
-        emit_reasoning = not functions
+        emit_reasoning = req.get("include_reasoning", not functions) is True
         sent = ""
         sent_reasoning = ""
         stop_seqs = resolve_stop_sequences(req)
@@ -1049,6 +1349,8 @@ class Handler(BaseHTTPRequestHandler):
 
         def update(out, offset=0):
             nonlocal sent, sent_reasoning, checked, last, raw_visible_len
+            if isinstance(rt, Runtime):
+                rt.progress(offset + len(out))
             if self.monitor:
                 self.monitor.progress(offset + len(out))
             if not self.streaming:
@@ -1219,6 +1521,8 @@ class Handler(BaseHTTPRequestHandler):
                 "Output limit reached. Increase the token budget or split the request.",
             )
         reason = "tool_calls" if calls else ("stop" if done else "length")
+        if isinstance(rt, Runtime):
+            rt.record(len(ids), stats, reason)
         if self.monitor:
             metrics = self.monitor.finish(stats, reason, len(calls))
         usage = {
@@ -1284,7 +1588,22 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", choices=("auto", "nvfp4", "int4"), default="auto")
+    parser.add_argument("--device", type=int, help="CUDA device ordinal")
+    parser.add_argument(
+        "--model", type=Path, help="Local weights and tokenizer directory"
+    )
+    parser.add_argument("--ctx", type=int, default=262144)
+    parser.add_argument("--model-id", help="Name advertised by the local API")
     parser.add_argument("--port", type=int, default=18090)
+    parser.add_argument(
+        "--preload", action="store_true", help="Load weights before serving"
+    )
+    parser.add_argument(
+        "--no-auth",
+        action="store_true",
+        help="Trust loopback callers without a bearer token",
+    )
     parser.add_argument(
         "--idle",
         type=int,
@@ -1379,31 +1698,53 @@ def main():
         "--assistant",
         type=str,
         default=None,
-        help="DFlash-2 assistant directory, 'ko', or 'stock' (or set QALT_ASSISTANT)",
+        help="DFlash-2 directory, 'none' (INT4), or 'ko'/'stock' (NVFP4)",
     )
     args = parser.parse_args()
     if (args.dashboard_tailnet or args.dashboard_history) and not args.dashboard_port:
         parser.error("Dashboard options require --dashboard-port")
-    assistant_path = resolve_assistant(args.assistant)
-    if (
-        args.assistant is not None or os.environ.get("QALT_ASSISTANT", "").strip()
-    ) and not assistant_path.is_dir():
+    if not 1 <= args.ctx <= 262144 or (args.device is not None and args.device < 0):
+        parser.error("Expected --ctx in 1..262144 and a non-negative --device")
+    try:
+        backend, device = resolve_backend(args.backend, args.device)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if backend == "int4":
+        assistant_path = int4_assistant(args.assistant)
+        check_assistant = assistant_path is not None
+        if args.model is None and not INT4_DEFAULT.is_dir():
+            parser.error("Specify --model for INT4 weights")
+    else:
+        if device != 0:
+            parser.error(
+                "NVFP4 uses CUDA device 0. Select it with CUDA_VISIBLE_DEVICES."
+            )
+        assistant_path = resolve_assistant(args.assistant)
+        check_assistant = (
+            args.assistant is not None or os.environ.get("QALT_ASSISTANT", "").strip()
+        )
+    if check_assistant and not assistant_path.is_dir():
         hint = ""
         if assistant_path == Path(KO_ASSISTANT):
             hint = " Run: python -m glimmer.apply_ko_dflash2"
         parser.error(f"Assistant directory not found: {assistant_path}.{hint}")
     key = os.environ.pop("QALT_API_KEY", "")
-    if len(key) < 24 or not key.isascii() or args.idle < 0:
+    if (not args.no_auth and (len(key) < 24 or not key.isascii())) or args.idle < 0:
         parser.error(
             "Set QALT_API_KEY to a random ASCII token of at least 24 characters and --idle to a non-negative value"
         )
     if args.cold_idle < 0 or args.battery_idle < 0:
         parser.error("--cold-idle and --battery-idle must be non-negative")
     with LocalServer(("127.0.0.1", args.port), Handler) as server:
-        server.auth = ("Bearer " + key).encode()
+        server.no_auth = args.no_auth
+        server.auth = None if args.no_auth else ("Bearer " + key).encode()
         server.runtime = Runtime(
-            262144,
+            args.ctx,
             args.idle,
+            backend=backend,
+            device=device,
+            model=args.model,
+            model_id=args.model_id,
             number_grammar=not args.no_number_grammar,
             answer_budget=not args.no_answer_budget,
             concise=not args.no_concise,
@@ -1413,7 +1754,7 @@ def main():
             selective_prefill=True if args.selective_prefill else None,
             legacy_decode=args.legacy_decode,
             warm_sleep=args.warm_sleep,
-            assistant=assistant_path,
+            assistant=args.assistant if backend == "int4" else assistant_path,
         )
         smart_enabled = (
             default_smart_unload_enabled()
@@ -1426,19 +1767,23 @@ def main():
         monitor = SmartUnloadMonitor(
             SmartUnloadConfig(
                 enabled=smart_enabled,
+                device_index=device,
                 battery_idle_s=float(args.battery_idle),
                 cold_idle_s=float(args.cold_idle),
                 preempt_apps=preempt_apps,
             )
         )
         server.runtime.smart_monitor = monitor
+        if args.preload:
+            server.runtime.load()
+            server.runtime.last = time.monotonic()
         if args.dashboard_port:
             from .dashboard import Dashboard
 
             server.dashboard = Dashboard(
                 server.runtime,
-                MODEL,
-                DEFAULT,
+                server.runtime.model_id,
+                server.runtime.model,
                 Handler,
                 args.dashboard_port,
                 args.dashboard_tailnet,
@@ -1457,7 +1802,7 @@ def main():
             f"QALT local server ready (idle={args.idle}s "
             f"warm_sleep={'on' if server.runtime.warm_sleep_enabled else 'off'} "
             f"smart_unload={'on' if smart_enabled else 'off'} "
-            f"assistant={assistant_path.name})",
+            f"assistant={assistant_path.name if assistant_path else 'none'})",
             flush=True,
         )
         try:

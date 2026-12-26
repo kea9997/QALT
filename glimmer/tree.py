@@ -1,4 +1,4 @@
-"""Greedy 16-node verification. Only a target-selected path is committed."""
+"""16-node verification. Only a target-selected path is committed."""
 
 import ctypes as C
 import heapq
@@ -8,9 +8,9 @@ import torch
 
 from .ops import I, P, invoke, lib
 
-lib.tree_join.argtypes = [P] * 7 + [I, I, P]
-lib.tree_move.argtypes = [P, P, I, I, I, P]
-lib.treekv.argtypes = [P] * 7 + [I, P]
+lib.tree_join.argtypes = [P] * 7 + [I, I, I, P]
+lib.tree_move.argtypes = [P, P, P, I, I, I, P]
+lib.treekv.argtypes = [P] * 7 + [I, I, P]
 
 
 def branch(ids, scores, anchor, temp=0.85):
@@ -83,7 +83,19 @@ def attend(q, k, v, cq, prefix, pos, info, window):
         raise RuntimeError(
             f"Unexpected flash metadata {lse.shape} {lse.stride()} {a.stride()}"
         )
-    invoke(lib.tree_join, q, k, v, a, lse, pos, info, int(bool(window)), lse.stride(-2))
+    invoke(
+        lib.tree_join,
+        q,
+        k,
+        v,
+        a,
+        lse,
+        pos,
+        info,
+        int(bool(window)),
+        lse.stride(-2),
+        len(k),
+    )
     return a
 
 
@@ -98,6 +110,7 @@ def commit(stages, taps, path, start):
             invoke(
                 lib.tree_move,
                 stage.kv_ptrs,
+                stage.kv_caps,
                 index,
                 len(path),
                 start,
@@ -122,16 +135,18 @@ def chain(ids, scores):
     return out
 
 
-lib.branch_attn.argtypes = [P] * 7 + [I, I, P]
+lib.branch_attn.argtypes = [P] * 7 + [I, I, I, P]
 lib.select16.argtypes = [P, P, I, P, C.c_float, C.c_float]
 
 
-def packed(q, k, v, pos, info, window, capacity):
+def packed(q, k, v, pos, info, window, capacity, cap):
     upper = min(capacity, 2047) if window else capacity
     splits = (upper + 16 + 63) // 64
     tmp = q.new_empty(512 * splits * 132, dtype=torch.float32)
     out = torch.empty_like(q)
-    invoke(lib.branch_attn, q, k, v, out, tmp, pos, info, int(bool(window)), splits)
+    invoke(
+        lib.branch_attn, q, k, v, out, tmp, pos, info, int(bool(window)), splits, cap
+    )
     return out
 
 

@@ -166,7 +166,7 @@ class Proposer:
                     for t in ("k", "v")
                 ),
             )
-            self.head = stage.head if stage.last else None
+            self.head = None  # Glimmer resolves device and precision sharing.
             self.vocab = None
             self.rank = f.read("candidate_selector.hidden_projection.weight", d).half()
             self.pred = f.read("candidate_selector.predecessor_codebook", d).float()
@@ -197,6 +197,13 @@ class Proposer:
         trig = self.stage.trig.index_select(0, positions)
         slots = positions - self.bias
         pack(kv, slots, trig, self.kn, self.cache)
+
+    def flush(self, taps, begin, pos):
+        """Commit only accepted rows when no proposal will consume these taps."""
+        with torch.cuda.device(self.d):
+            self.slide(pos)
+            features = torch.cat([t[: pos - begin].to(self.d) for t in taps], -1)
+            self.commit(features, torch.arange(begin, pos, device=self.d))
 
     def forward(self, pos, base, features):
         self.commit(features, self.arange + base)

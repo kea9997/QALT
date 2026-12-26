@@ -1,4 +1,4 @@
-"""Optional Windows console for Glimmer. Only the API thread touches CUDA."""
+"""Optional web console for Glimmer. Only the API thread touches CUDA."""
 
 import json
 import os
@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -15,11 +16,161 @@ from .reasoning import DEFAULT_EFFORT, EFFORTS
 # Reuse the existing QALT console, Windows sensors and telemetry schema.
 SRC = Path(__file__).resolve().parents[1] / "src"
 MIN_FREE_MIB = 21504
-sys.path.insert(0, str(SRC))
-try:
-    from src.server import DiskCounters, Telemetry, free_vram_mib
-finally:
-    sys.path.pop(0)
+if sys.platform == "win32":
+    sys.path.insert(0, str(SRC))
+    try:
+        from src.server import DiskCounters, Telemetry, free_vram_mib
+    finally:
+        sys.path.pop(0)
+else:
+    # The packaged INT4 server need not ship src.server or its Win32 sensors.
+    _GPU_FIELDS = {
+        "name": "name",
+        "util_pct": "utilization.gpu",
+        "mem_util_pct": "utilization.memory",
+        "vram_used_mib": "memory.used",
+        "vram_total_mib": "memory.total",
+        "vram_free_mib": "memory.free",
+        "temp_c": "temperature.gpu",
+        "power_w": "power.draw",
+        "power_limit_w": "power.limit",
+        "clock_mhz": "clocks.gr",
+    }
+
+    def _gpu_sample(device_index):
+        values = dict.fromkeys(_GPU_FIELDS)
+        try:
+            row = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    f"--id={device_index}",
+                    "--query-gpu=" + ",".join(_GPU_FIELDS.values()),
+                    "--format=csv,noheader,nounits",
+                ],
+                timeout=2,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return values
+        for key, field in zip(values, row.strip().split(",")):
+            try:
+                values[key] = field.strip() if key == "name" else float(field)
+            except ValueError:
+                pass  # Some laptop sensors report N/A.
+        return values
+
+    def free_vram_mib(device_index=0):
+        return int(_gpu_sample(device_index)["vram_free_mib"] or 0)
+
+    class Telemetry:
+        def init_monitor(self, auto_load, idle_unload_min):
+            self.started = self.last_activity_ts = time.perf_counter()
+            self.power = {"auto_load": auto_load, "idle_unload_min": idle_unload_min}
+            self.gpu = dict.fromkeys(_GPU_FIELDS)
+            self.host = dict.fromkeys(
+                ("ram_used_mib", "ram_total_mib", "ram_pct", "cpu_pct")
+            )
+            self.nvme = {
+                "drives": [],
+                "total_read_mb_s": None,
+                "total_write_mb_s": None,
+                "peak_read_mb_s": None,
+            }
+            self.series = deque(maxlen=60)
+            self.active = self.last_unload_reason = None
+
+        def monitor(self, stop):
+            while not stop.is_set():
+                gpu = _gpu_sample(self.device_index)
+                total, used = gpu["vram_total_mib"], gpu["vram_used_mib"]
+                pct = (
+                    round(100 * used / total, 2) if total and used is not None else None
+                )
+                with self.lock:
+                    self.gpu = gpu
+                    self.series.append(
+                        {
+                            "t": time.time(),
+                            "gpu_util": gpu["util_pct"],
+                            "vram_pct": pct,
+                            "temp_c": gpu["temp_c"],
+                            "ram_pct": None,
+                            "cpu_pct": None,
+                            "nvme_read_mb_s": None,
+                        }
+                    )
+                stop.wait(1)
+
+        def configure_power(self, changes):
+            with self.lock:
+                self.power.update(changes)
+
+        def snapshot(self):
+            now = time.perf_counter()
+            engine = dict(self.engine, **self.power)
+            remaining = None
+            if self.power["idle_unload_min"] and engine.get("state") == "idle":
+                remaining = max(
+                    0,
+                    self.power["idle_unload_min"] * 60 - (now - self.last_activity_ts),
+                )
+            engine.update(
+                uptime_s=round(now - self.started, 2),
+                idle_remaining_s=remaining,
+                last_unload_reason=self.last_unload_reason,
+                ctx_used_pct=round(
+                    100 * engine.get("cached_tokens", 0) / engine["ctx"], 3
+                ),
+            )
+            return {
+                "engine_name": "QALT",
+                "engine": engine,
+                "gpu": self.gpu,
+                "host": self.host,
+                "nvme": self.nvme,
+                "active": dict(self.active, elapsed_s=now - self.turn_start)
+                if self.active
+                else None,
+                "series": list(self.series),
+                "recent_turns": list(self.turns),
+                "kv_slots": [],
+                "snapshot_count": 0,
+            }
+
+        def begin(self, source, count, start):
+            self.turn_start = start
+            self.engine["state"] = "prefilling"
+            self.active = {
+                "source": source,
+                "prompt_tokens": count,
+                "cached_tokens": 0,
+                "new_tokens": count,
+                "generated_tokens": 0,
+                "phase": "prefilling",
+                "ttft_s": None,
+                "live_decode_tok_s": 0,
+            }
+
+        def prefix(self, cached):
+            with self.lock:
+                self.active.update(
+                    cached_tokens=cached,
+                    new_tokens=self.active["prompt_tokens"] - cached,
+                )
+                self.engine["cached_tokens"] = cached
+
+        def token(self, i, first, now, thinking):
+            with self.lock:
+                self.engine.update(
+                    state="generating", cached_tokens=self.active["prompt_tokens"] + i
+                )
+                self.active.update(
+                    phase="generating",
+                    generated_tokens=i + 1,
+                    ttft_s=first - self.turn_start,
+                    live_decode_tok_s=i / (now - first) if i and now > first else 0,
+                )
 
 
 def tailnet_identity():
@@ -28,9 +179,11 @@ def tailnet_identity():
         Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
         / "Tailscale/tailscale.exe"
     )
+    if sys.platform != "win32":
+        exe = Path("/usr/bin/tailscale")
     raw = subprocess.check_output(
         [exe, "status", "--json"],
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         stderr=subprocess.DEVNULL,
         timeout=5,
     )
@@ -49,13 +202,15 @@ class GlimmerTelemetry(Telemetry):
         self.lock = threading.RLock()
         self.performance = Performance(model, history)
         self.turns = self.performance.turns
-        self.drives = [(weights.resolve().drive, 100)]
-        self.nvme = DiskCounters.empty(self.drives)
+        self.device_index = getattr(runtime, "device", 0)
+        if sys.platform == "win32":
+            self.drives = [(weights.resolve().drive, 100)]
+            self.nvme = DiskCounters.empty(self.drives)
         self.engine = {
             "name": "QALT",
             "model": model,
             "arch": "glimmer",
-            "quant": "NVFP4",
+            "quant": "INT4" if getattr(runtime, "backend", None) == "int4" else "NVFP4",
             "reasoning_efforts": EFFORTS,
             "default_effort": DEFAULT_EFFORT,
             "vram_guard_mib": MIN_FREE_MIB,
@@ -272,7 +427,14 @@ class Dashboard:
         if (
             path in ("/api/model/load", "/v1/chat/completions")
             and rt.engine is None
-            and (free := free_vram_mib()) < MIN_FREE_MIB
+            and (
+                free := (
+                    free_vram_mib()
+                    if sys.platform == "win32"
+                    else free_vram_mib(self.telemetry.device_index)
+                )
+            )
+            < MIN_FREE_MIB
         ):
             return request.reply(
                 503,

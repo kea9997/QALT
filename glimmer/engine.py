@@ -9,7 +9,7 @@ import torch
 from safetensors import safe_open
 
 from . import tree
-from .ops import Q4, flash, invoke, lib, norm, resume, rms
+from .ops import Q4, SampleBuffers, flash, invoke, lib, norm, resume, rms
 
 PREFIX = "model.language_model."
 STOP = {200001, 200008}
@@ -71,13 +71,18 @@ def rotary(ctx, dev):
     return torch.stack([theta.cos(), theta.sin()], -1)
 
 
+def local_capacity(ctx, chunk):
+    return min(ctx, 2048 + max(2048, chunk))
+
+
 class Layer:
-    def __init__(self, f, dev, i, ctx):
+    def __init__(self, f, dev, i, ctx, chunk):
         self.parallel = None
         self.tp = None
         self.i = i
         self.window = 2048 if i % 4 != 3 else 0
-        self.k = torch.empty(ctx, 2, 128, device=dev, dtype=torch.half)
+        self.cap = local_capacity(ctx, chunk) if self.window else ctx
+        self.k = torch.empty(self.cap, 2, 128, device=dev, dtype=torch.half)
         self.v = torch.empty_like(self.k)
         p = f"{PREFIX}layers.{i}."
 
@@ -112,7 +117,7 @@ class Layer:
         ):
             raise ValueError("Unexpected norm size")
 
-    def __call__(self, x, r, pos, cq, ck, trig, info=None, capacity=None):
+    def __call__(self, x, r, pos, cq, ck, trig, info, capacity, local, end):
         tp = self.tp if info is not None else None
         z = tp.project(x) if tp else self.qkvg(x)
         q = z.new_empty((len(x), 32, 128))
@@ -127,17 +132,56 @@ class Layer:
                 trig,
                 info,
                 int(bool(self.window)),
+                self.cap,
             )
-            a = (
-                tree.packed(q, self.k, self.v, pos, info, self.window, capacity)
-                if capacity
-                else tree.attend(q, self.k, self.v, cq, ck, pos, info, self.window)
-            )
+            if self.window or capacity:
+                a = tree.packed(
+                    q,
+                    self.k,
+                    self.v,
+                    pos,
+                    info,
+                    self.window,
+                    2048 if self.window else capacity,
+                    self.cap,
+                )
+            else:
+                a = tree.attend(q, self.k, self.v, cq, ck, pos, info, self.window)
         else:
             invoke(
-                lib.kv, z, q, self.k, self.v, pos, trig, len(x), int(bool(self.window))
+                lib.kv,
+                z,
+                q,
+                self.k,
+                self.v,
+                pos,
+                trig,
+                len(x),
+                int(bool(self.window)),
+                self.cap,
             )
-            a = flash(q, self.k, self.v, cq, ck, self.window)
+            k, v = self.k, self.v
+            if self.window:
+                if local is not None:
+                    k, v, ck, start = local
+                    gather = (
+                        lib.gather_local_kv_graph
+                        if start is None
+                        else lib.gather_local_kv
+                    )
+                    invoke(
+                        gather,
+                        self.k,
+                        self.v,
+                        k,
+                        v,
+                        pos if start is None else start,
+                        len(k),
+                        self.cap,
+                    )
+                elif end is not None:
+                    k, v = k[:end], v[:end]
+            a = flash(q, k, v, cq, ck, self.window)
         y = tp.finish(self, z, a) if tp else self.out.attention(z, a)
         x = norm(y, r, self.post, self.middle)
         if info is not None and self.parallel is not None:
@@ -148,7 +192,7 @@ class Layer:
 
 
 class Stage:
-    def __init__(self, f, dev, start, stop, ctx, taps):
+    def __init__(self, f, dev, start, stop, ctx, taps, chunk):
         self.dev = dev
         self.vocab = None
         self.first = start == 0
@@ -157,13 +201,15 @@ class Stage:
         self.transfers = {}
         self.fast_attn = True
         self.graphs = {}
+        self.sample_bufs = None
+        self.local_cap = local_capacity(ctx, chunk)
         self.stream = torch.cuda.Stream(device=dev)
         self.ctx = ctx
         with torch.cuda.device(dev):
             self.trig = rotary(ctx, dev)
             if self.first:
                 self.embed = Embedding(f, dev)
-            self.layers = [Layer(f, dev, i, ctx) for i in range(start, stop)]
+            self.layers = [Layer(f, dev, i, ctx, chunk) for i in range(start, stop)]
             if self.last:
                 self.head = f.linear(dev, "lm_head")
                 if (self.head.n, self.head.k) != (202048, 6656):
@@ -173,14 +219,54 @@ class Stage:
                 device=dev,
                 dtype=torch.long,
             )
+            self.kv_caps = torch.tensor(
+                [l.cap for l in self.layers for _ in (l.k, l.v)],
+                device=dev,
+                dtype=torch.int32,
+            )
             torch.cuda.synchronize(dev)
 
-    def forward(self, data, pos, all_logits, skip_head=False, info=None, capacity=None):
+    def prepare_sampling(self, sampling, recent):
+        if self.sample_bufs is None:
+            self.sample_bufs = SampleBuffers(self.dev)
+        self.sample_bufs.prepare(sampling, recent)
+
+    def forward(
+        self,
+        data,
+        pos,
+        all_logits,
+        skip_head=False,
+        info=None,
+        capacity=None,
+        sampling=None,
+        recent=(),
+        return_logits=False,
+        *,
+        offset=None,
+        capture=False,
+    ):
+        if offset is None:
+            offset = int(pos.item())
+        if info is not None and capacity is None and self.fast_attn:
+            capacity = next((n for n in (512, 2048, 8192) if offset <= n), None)
         n = len(data)
         cq = pos.new_zeros(2)
         cq[1].fill_(n)
         ck = pos.new_zeros(2)
         ck[1:] = pos + n if info is None else pos
+        # Reuse one contiguous local KV scratch pair across the whole stage.
+        # After wrap n <= cap - 2047, so every needed prefix token survives.
+        local = None
+        end = offset + n
+        if info is None and end > self.local_cap:
+            count = min(offset, 2047) + n
+            if count > self.local_cap:
+                raise ValueError("Input exceeds local KV chunk capacity")
+            k = torch.empty((count, 2, 128), device=self.dev, dtype=torch.half)
+            lengths = pos.new_zeros(2)
+            lengths[1].fill_(count)
+            local = (k, torch.empty_like(k), lengths, None if capture else end - count)
         r = self.embed(data) if self.first else data.clone()
         # Keep the original layer-24 RMS reduction independent of placement.
         start = self.layers[0]
@@ -194,7 +280,18 @@ class Stage:
         for block in self.layers:
             if block.i == 24 and block is not start:
                 x = (rms(r) * block.pre).half()
-            x = block(x, r, pos, cq, ck, self.trig, info, capacity)
+            x = block(
+                x,
+                r,
+                pos,
+                cq,
+                ck,
+                self.trig,
+                info,
+                capacity,
+                local,
+                None if capture else end,
+            )
             # DFlash target_layer_ids refer to outputs of zero-based layers.
             if self.taps and block.i in TAPS:
                 transfer = self.transfers.get(block.i)
@@ -210,38 +307,99 @@ class Stage:
             if (
                 info is not None
                 and all_logits
+                and sampling is None
+                and not return_logits
                 and self.vocab is not None
                 and self.head is self.vocab.owner
             ):
                 return self.vocab(x), taps
             scores = self.head(x if all_logits else x[-1:])
-            result = scores.argmax(1)
+            if return_logits:
+                return scores, taps
+            if sampling is None:
+                result = scores.argmax(1)
+            else:
+                if not capture:
+                    self.prepare_sampling(sampling, recent)
+                result = self.sample_bufs(scores)
+                if not capture:
+                    result = self.sample_bufs.finish(result, sampling, recent)
         else:
             result = r
         return result, taps
 
-    def run(self, data, offset, graph, all_logits, info=None):
+    def run(
+        self,
+        data,
+        offset,
+        graph,
+        all_logits,
+        info=None,
+        *,
+        skip_head=False,
+        sampling=None,
+        recent=(),
+        return_logits=False,
+    ):
+        if not self.last or skip_head or return_logits:
+            sampling = None
         with torch.cuda.device(self.dev):
             if not graph:
                 pos = torch.tensor([offset], device=self.dev, dtype=torch.int32)
-                return self.forward(data, pos, all_logits, info=info)
+                return self.forward(
+                    data,
+                    pos,
+                    all_logits,
+                    skip_head,
+                    info,
+                    sampling=sampling,
+                    recent=recent,
+                    return_logits=return_logits,
+                    offset=offset,
+                )
             capacity = None
             if self.fast_attn and info is not None:
                 capacity = next((n for n in (512, 2048, 8192) if offset <= n), None)
-            key = (len(data), all_logits, info is not None, capacity)
+            wrapped = info is None and offset + len(data) > self.local_cap
+            key = (
+                len(data),
+                all_logits,
+                info is not None,
+                capacity,
+                wrapped,
+                sampling is not None,
+                return_logits,
+                skip_head,
+            )
+            if sampling is not None:
+                # Advance once per replay, including the first warmup + capture.
+                self.prepare_sampling(sampling, recent)
             if key not in self.graphs:
                 buf = data.clone()
                 nodes = info.clone() if info is not None else None
                 pos = torch.tensor([offset], device=self.dev, dtype=torch.int32)
                 graph = torch.cuda.CUDAGraph()
+
+                def execute():
+                    return self.forward(
+                        buf,
+                        pos,
+                        all_logits,
+                        skip_head,
+                        nodes,
+                        capacity,
+                        sampling=sampling,
+                        return_logits=return_logits,
+                        offset=offset,
+                        capture=True,
+                    )
+
                 self.stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(self.stream):
-                    self.forward(buf, pos, all_logits, info=nodes, capacity=capacity)
+                    execute()
                 torch.cuda.current_stream().wait_stream(self.stream)
                 with torch.cuda.graph(graph, stream=self.stream):
-                    result = self.forward(
-                        buf, pos, all_logits, info=nodes, capacity=capacity
-                    )
+                    result = execute()
                 self.graphs[key] = (graph, buf, pos, result, nodes)
             graph, buf, pos, result, nodes = self.graphs[key]
             if info is not None:
@@ -249,12 +407,26 @@ class Stage:
             buf.copy_(data)
             pos.fill_(offset)
             graph.replay()
+            if sampling is not None:
+                sampled, taps = result
+                return self.sample_bufs.finish(sampled, sampling, recent), taps
             return result
 
 
 def sync(devices):
     for i in devices:
         torch.cuda.synchronize(i)
+
+
+def handoff_kv(src, dst, end):
+    """Copy the live suffix in at most two physical slices of matching rings."""
+    count = min(end, src.window) if src.window else end
+    start = (end - count) % src.cap
+    first = min(count, src.cap - start)
+    for a, b in ((src.k, dst.k), (src.v, dst.v)):
+        b[start : start + first].copy_(a[start : start + first])
+        if count > first:
+            b[: count - first].copy_(a[: count - first])
 
 
 class Glimmer:
@@ -303,7 +475,7 @@ class Glimmer:
             or config["layer_rope_theta"] != [500000.0, 500000.0, 500000.0, 0] * 13
         ):
             raise ValueError("Requires Muse Glimmer 1.5 30B INT4")
-        if not 1 <= ctx <= 131072 or not 1 <= chunk <= 4096 or not 0 < split < 52:
+        if not 1 <= ctx <= 262144 or not 1 <= chunk <= 4096 or not 0 < split < 52:
             raise ValueError("Invalid context, chunk or split")
         if len(set(devices)) != len(devices) or len(devices) not in (1, 2):
             raise ValueError("Expected one or two distinct CUDA GPUs")
@@ -337,7 +509,7 @@ class Glimmer:
         f = Shards(path, bits)
         bounds = [0, 52] if len(devices) == 1 else [0, split, 52]
         self.stages = [
-            Stage(f, d, bounds[i], bounds[i + 1], ctx, assistant is not None)
+            Stage(f, d, bounds[i], bounds[i + 1], ctx, assistant is not None, chunk)
             for i, d in enumerate(devices)
         ]
         self.pipeline = pipeline
@@ -348,6 +520,8 @@ class Glimmer:
             from .draft import Proposer
 
             self.draft = Proposer(assistant, self.stages[0], draft_bits)
+            if len(devices) == 1 and self.draft.head is None and bits == draft_bits:
+                self.draft.head = self.stages[0].head
             if self.draft.head is None:
                 with torch.cuda.device(devices[0]):
                     f.bits = draft_bits
@@ -389,7 +563,7 @@ class Glimmer:
             f.bits = bits
             with torch.cuda.device(b.dev):
                 replicas = [
-                    Layer(f, b.dev, i, ctx) for i in range(prefill_split, split)
+                    Layer(f, b.dev, i, ctx, chunk) for i in range(prefill_split, split)
                 ]
             self.handoff = list(zip(replicas, a.layers[prefill_split:]))
             a.layers = a.layers[:prefill_split]
@@ -418,7 +592,20 @@ class Glimmer:
                     torch.cuda.synchronize(stage.dev)
             self.prefill_bytes.append(used)
 
-    def run(self, ids, offset, decode=False, all_logits=False, tree_info=None):
+    def run(
+        self,
+        ids,
+        offset,
+        decode=False,
+        all_logits=False,
+        tree_info=None,
+        *,
+        skip_head=False,
+        sampling=None,
+        recent=(),
+        return_logits=False,
+    ):
+        """Return target IDs or, with return_logits, raw device FP16 scores."""
         if not 0 <= offset or offset + len(ids) > self.ctx or not len(ids):
             raise ValueError("Context exceeded")
         if tree_info is not None and (
@@ -442,11 +629,15 @@ class Glimmer:
                 torch.tensor(tree_info, dtype=torch.int32, device=stage.dev)
                 if tree_info is not None
                 else None,
+                skip_head=skip_head,
+                sampling=sampling,
+                recent=recent,
+                return_logits=return_logits,
             )
             taps.extend(feats)
-        return x.tolist(), taps
+        return (x if return_logits or skip_head else x.tolist()), taps
 
-    def piped(self, ids, spec):
+    def piped(self, ids, spec, sampling=None):
         # Two pinned slots work even across a PCIe host bridge with P2P off.
         a, b = self.prefill_stages
         if self.buffers is None:
@@ -464,7 +655,7 @@ class Glimmer:
             last = offset + len(part) == len(ids)
             with torch.cuda.device(a.dev):
                 pos = torch.full((1,), offset, dtype=torch.int32, device=a.dev)
-                state, left = a.forward(part, pos, False)
+                state, left = a.forward(part, pos, False, offset=offset)
                 tx, rx = self.copy_streams
                 tx.wait_stream(streams[0])
                 if consumed[slot] is not None:
@@ -481,15 +672,20 @@ class Glimmer:
                 streams[1].wait_event(consumed[slot])
                 state.record_stream(streams[1])
                 pos = torch.full((1,), offset, dtype=torch.int32, device=b.dev)
-                out, right = b.forward(state, pos, False, skip_head=not last)
+                out, right = b.forward(
+                    state,
+                    pos,
+                    False,
+                    skip_head=not last,
+                    sampling=sampling,
+                    offset=offset,
+                )
             if spec and offset + len(part) > len(ids) - 2048:
                 saved.append(left + right)
         # Only layers with different owners need a copy. For local
         # attention earlier entries can no longer enter the 2K window.
         for src, dst in self.handoff:
-            start = max(0, len(ids) - src.window) if src.window else 0
-            dst.k[start : len(ids)].copy_(src.k[start : len(ids)])
-            dst.v[start : len(ids)].copy_(src.v[start : len(ids)])
+            handoff_kv(src, dst, len(ids))
         return out.tolist(), saved
 
     @torch.inference_mode()
@@ -502,7 +698,9 @@ class Glimmer:
         branching=True,
         temperature=1.0,
         fitted=True,
+        sampling=None,
     ):
+        """Use a glimmer.nvfp4.Sampler for the target. temperature tunes the selector."""
         if not 0.01 <= temperature <= 10:
             raise ValueError("Invalid selector temperature")
         if not 1 <= width <= 16:
@@ -519,10 +717,16 @@ class Glimmer:
         start = time.perf_counter()
         saved = []
         if self.pipeline and len(self.stages) == 2 and len(ids) > self.chunk:
-            output, saved = self.piped(ids, spec)
+            output, saved = self.piped(ids, spec, sampling)
         else:
             for begin in range(0, len(ids), self.chunk):
-                output, taps = self.run(ids[begin : begin + self.chunk], begin)
+                last = begin + self.chunk >= len(ids)
+                output, taps = self.run(
+                    ids[begin : begin + self.chunk],
+                    begin,
+                    skip_head=not last,
+                    sampling=sampling,
+                )
                 if spec and begin + len(taps[0]) > len(ids) - 2048:
                     saved.append(taps)
         first = time.perf_counter()
@@ -551,14 +755,29 @@ class Glimmer:
                         tokens, info, edges = tree.branch(
                             *tree.unpack(lattice), output[-1], temp=temperature
                         )
-                    verified, taps = self.run(tokens, pos, True, True, info)
+                    verified, taps = self.run(
+                        tokens,
+                        pos,
+                        True,
+                        True,
+                        info,
+                        sampling=sampling,
+                        recent=output[-128:] if sampling is not None else (),
+                    )
                     path = tree.walk(verified, edges)
                     n = len(path)
                     verified = [verified[i] for i in path]
                     taps = tree.commit(self.stages, taps, path, pos)
                 else:
                     guess = tree.chain(*tree.unpack(lattice))[: width - 1]
-                    verified, taps = self.run([output[-1]] + guess, pos, True, True)
+                    verified, taps = self.run(
+                        [output[-1]] + guess,
+                        pos,
+                        True,
+                        True,
+                        sampling=sampling,
+                        recent=output[-128:] if sampling is not None else (),
+                    )
                     n = 1
                     for a, b in zip(guess, verified):
                         if a != b:
@@ -578,7 +797,13 @@ class Glimmer:
                     if len(output) == limit or (not force and tok in STOP):
                         break
             else:
-                more, _ = self.run(output[-1:], pos, True)
+                more, _ = self.run(
+                    output[-1:],
+                    pos,
+                    True,
+                    sampling=sampling,
+                    recent=output[-128:] if sampling is not None else (),
+                )
                 output.extend(more)
                 pos += 1
             cycles += 1

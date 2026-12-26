@@ -186,7 +186,7 @@ __global__ void sandwich(const half *input, float *residual, const float *post,
     output[t + 256 * j] = __float2half(reg[j] * u * pre[threadIdx.x + 256 * j]);
 }
 __global__ void rotate(const half *a, half *query, half *keys, half *vals,
-                       const int *pos, const float2 *trig, bool local) {
+                       const int *pos, const float2 *trig, bool local, int cap) {
   int h = blockIdx.x % 34, r = blockIdx.x / 34, l = threadIdx.x;
   int p = *pos + r;
   const half *v = a + r * 8704 + h * 128;
@@ -204,7 +204,7 @@ __global__ void rotate(const half *a, half *query, half *keys, half *vals,
     x = cs.x * x - cs.y * y;
     y = cs.x * y + cs.y * b;
   }
-  int off = p * 256 + (h - 32) * 128;
+  int off = (p % cap) * 256 + (h - 32) * 128;
   half *out = h < 32 ? query + r * 4096 + h * 128 : keys + off;
   out[l] = __float2half(x * s);
   out[l + 64] = __float2half(y * s);
@@ -228,8 +228,40 @@ extern "C" int postnorm(const half *x, float *r, const float *a, const float *b,
   return cudaGetLastError();
 }
 extern "C" int kv(const half *x, half *q, half *k, half *v, const int *p,
-                  const float2 *rot, int n, int local, Stream s) {
-  rotate<<<34 * n, 64, 0, s>>>(x, q, k, v, p, rot, local);
+                  const float2 *rot, int n, int local, int cap, Stream s) {
+  rotate<<<34 * n, 64, 0, s>>>(x, q, k, v, p, rot, local, cap);
+  return cudaGetLastError();
+}
+
+// One warp copies a token, 16 bytes per lane per cache. Captured decode
+// reads the absolute position on device so the same graph spans many laps.
+__global__ void gather_ring(const half *k, const half *v, half *ko, half *vo,
+                            int start, int count, int cap, const int *pos) {
+  int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (r >= count)
+    return;
+  if (pos)
+    start = *pos - 2047;
+  int src = ((start + r) % cap) * 32 + lane, dst = r * 32 + lane;
+  reinterpret_cast<uint4 *>(ko)[dst] = reinterpret_cast<const uint4 *>(k)[src];
+  reinterpret_cast<uint4 *>(vo)[dst] = reinterpret_cast<const uint4 *>(v)[src];
+}
+
+extern "C" int gather_local_kv(const half *k, const half *v, half *ko, half *vo,
+                               int start, int count, int cap, Stream s) {
+  if (start < 0 || count <= 0 || count > cap)
+    return cudaErrorInvalidValue;
+  gather_ring<<<(count + 7) / 8, 256, 0, s>>>(k, v, ko, vo, start, count, cap,
+                                             nullptr);
+  return cudaGetLastError();
+}
+
+extern "C" int gather_local_kv_graph(const half *k, const half *v, half *ko,
+                                     half *vo, const int *pos, int count,
+                                     int cap, Stream s) {
+  if (count <= 0 || count > cap)
+    return cudaErrorInvalidValue;
+  gather_ring<<<(count + 7) / 8, 256, 0, s>>>(k, v, ko, vo, 0, count, cap, pos);
   return cudaGetLastError();
 }
 extern "C" int mulgate(const half *x, const half *v, half *y, int n, int ff,
@@ -318,7 +350,7 @@ extern "C" int verify4(const U *q, const H *m, const U *x, H *y, uint4 *tmp,
 }
 __global__ void node_rotate(const half *a, half *query, half *keys, half *vals,
                             const int *pos, const float2 *trig, const int *tree,
-                            bool local) {
+                            bool local, int cap) {
   int h = blockIdx.x % 34, r = blockIdx.x / 34, l = threadIdx.x;
   int p = *pos + r;
   const half *v = a + r * 8704 + h * 128;
@@ -336,7 +368,7 @@ __global__ void node_rotate(const half *a, half *query, half *keys, half *vals,
     x = cs.x * x - cs.y * y;
     y = cs.x * y + cs.y * b;
   }
-  int off = p * 256 + (h - 32) * 128;
+  int off = (p % cap) * 256 + (h - 32) * 128;
   half *out = h < 32 ? query + r * 4096 + h * 128 : keys + off;
   out[l] = __float2half(x * s);
   out[l + 64] = __float2half(y * s);
@@ -347,8 +379,9 @@ __global__ void node_rotate(const half *a, half *query, half *keys, half *vals,
 }
 
 extern "C" int treekv(const half *x, half *q, half *k, half *v, const int *p,
-                      const float2 *rot, const int *info, int local, Stream s) {
-  node_rotate<<<34 * 16, 64, 0, s>>>(x, q, k, v, p, rot, info, local);
+                      const float2 *rot, const int *info, int local, int cap,
+                      Stream s) {
+  node_rotate<<<34 * 16, 64, 0, s>>>(x, q, k, v, p, rot, info, local, cap);
   return cudaGetLastError();
 }
 // Merge the shared flash prefix with the valid branch, never siblings.
@@ -356,7 +389,7 @@ extern "C" int treekv(const half *x, half *q, half *k, half *v, const int *p,
 // row r omits r-depth entries at its left edge. Restore those here.
 __global__ void join_tree(const half *q, const half *k, const half *v, half *a,
                           const float *lse, const int *pos, const int *info,
-                          bool local, int stride) {
+                          bool local, int stride, int cap) {
   int row = blockIdx.x / 32, h = blockIdx.x % 32, lane = threadIdx.x;
   int p = *pos, depth = info[row], mask = info[row + 16];
   int first = local ? max(0, p + depth - 2047) : 0;
@@ -380,7 +413,7 @@ __global__ void join_tree(const half *q, const half *k, const half *v, half *a,
       t = p + __ffs(mask) - 1;
       mask &= mask - 1;
     }
-    int off = 256 * t + 128 * (h / 16) + lane * 4;
+    int off = 256 * (t % cap) + 128 * (h / 16) + lane * 4;
     float dot = 0;
 #pragma unroll
     for (int j = 0; j < 4; j++)
@@ -402,33 +435,36 @@ __global__ void join_tree(const half *q, const half *k, const half *v, half *a,
 }
 extern "C" int tree_join(const half *q, const half *k, const half *v, half *a,
                          const float *lse, const int *pos, const int *info,
-                         int local, int stride, Stream s) {
-  join_tree<<<512, 32, 0, s>>>(q, k, v, a, lse, pos, info, local, stride);
+                         int local, int stride, int cap, Stream s) {
+  join_tree<<<512, 32, 0, s>>>(q, k, v, a, lse, pos, info, local, stride, cap);
   return cudaGetLastError();
 }
 // One block owns one full K or V cache, so all path reads precede writes.
-__global__ void move_path(half **base, const int *path, int n, int start) {
-  uint4 *kv = reinterpret_cast<uint4 *>(base[blockIdx.x] + start * 256);
+__global__ void move_path(half **base, const int *caps, const int *path, int n,
+                          int start) {
+  int cap = caps[blockIdx.x];
+  uint4 *kv = reinterpret_cast<uint4 *>(base[blockIdx.x]);
   int r = threadIdx.x / 32, l = threadIdx.x % 32;
   uint4 v;
   if (r < n)
-    v = kv[path[r] * 32 + l];
+    v = kv[((start + path[r]) % cap) * 32 + l];
   __syncthreads();
   if (r < n)
-    kv[r * 32 + l] = v;
+    kv[((start + r) % cap) * 32 + l] = v;
 }
-extern "C" int tree_move(half **base, const int *path, int n, int start,
-                         int count, Stream s) {
+extern "C" int tree_move(half **base, const int *caps, const int *path, int n,
+                         int start, int count, Stream s) {
   if (n <= 0 || n > 16 || start < 0)
     return cudaErrorInvalidValue;
-  move_path<<<count, 512, 0, s>>>(base, path, n, start);
+  move_path<<<count, 512, 0, s>>>(base, caps, path, n, start);
   return cudaGetLastError();
 }
 // Each warp consumes sixteen grouped query heads. Four warps share a
 // 64-position KV tile. Keep the target's FP16 keys/values and FP32 sums.
 constexpr int TILE = 64;
 __global__ void gqa_part(const H *q, const H *k, const H *v, float *parts,
-                         const int *pos, const int *tree, int win, int splits) {
+                         const int *pos, const int *tree, int win, int splits,
+                         int cap) {
   int p = *pos, base = win ? max(0, p - 2047) : 0;
   int start = base + TILE * blockIdx.x;
   if (start >= p + 16)
@@ -441,7 +477,7 @@ __global__ void gqa_part(const H *q, const H *k, const H *v, float *parts,
   __shared__ __align__(16) half keys[64][144], vals[64][136];
   for (int i = threadIdx.x + threadIdx.y * 32; i < 1024; i += 128) {
     int token = start + i / 16;
-    int at = token * 32 + kv * 16 + i % 16;
+    int at = (token % cap) * 32 + kv * 16 + i % 16;
     reinterpret_cast<uint4 *>(keys[i / 16])[i % 16] =
         token < p + 16 ? reinterpret_cast<const uint4 *>(k)[at]
                        : make_uint4(0, 0, 0, 0);
@@ -525,7 +561,7 @@ __global__ void gqa_part(const H *q, const H *k, const H *v, float *parts,
 }
 __global__ void gqa_sum(const float *parts, H *out, const int *pos, int win,
                         int splits) {
-  int n = (min(*pos, win ? 2047 : 131072) + 16 + 63) / 64;
+  int n = ((win ? min(*pos, 2047) : *pos) + 16 + 63) / 64;
   int l = threadIdx.x, h = blockIdx.x;
   float v[4] = {}, total = 0, hi = -1.e30f;
   int at = h * splits * 132;
@@ -549,9 +585,9 @@ __global__ void gqa_sum(const float *parts, H *out, const int *pos, int win,
 }
 extern "C" int branch_attn(const H *q, const H *k, const H *v, H *y, float *tmp,
                            const int *p, const int *tree, int win, int splits,
-                           Stream stream) {
-  gqa_part<<<dim3(splits, 4, 2), dim3(32, 4), 0, stream>>>(q, k, v, tmp, p,
-                                                           tree, win, splits);
+                           int cap, Stream stream) {
+  gqa_part<<<dim3(splits, 4, 2), dim3(32, 4), 0, stream>>>(
+      q, k, v, tmp, p, tree, win, splits, cap);
   gqa_sum<<<512, 32, 0, stream>>>(tmp, y, p, win, splits);
   return cudaGetLastError();
 }
@@ -654,5 +690,217 @@ extern "C" int draft_pack(const float *x, const half *raw, const float2 *trig,
   else
     draft_store<true><<<40 * n, 64, 0, stream>>>(x, raw, trig, w, slots, cache,
                                                  nullptr, capacity);
+  return cudaGetLastError();
+}
+
+// Target sampling. Use the same config words, score ordering and draw as
+// Blackwell sample_rows. FP16 needs only two radix passes for the raw pool.
+// cfg: seed_lo, seed_hi, step, k, FP32 temperature/top_p/penalty bits, history
+// length. recent_len is the buffer limit, cfg[7] changes between graph replays.
+namespace {
+using U64 = unsigned long long;
+
+__device__ __forceinline__ unsigned half_order(half x) {
+  unsigned b = __half_as_ushort(x);
+  if ((b & 0x7fff) == 0)
+    b = 0;
+  return b ^ ((b & 0x8000) ? 0xffff : 0x8000);
+}
+
+__device__ __forceinline__ U64 score_key(float score, unsigned id) {
+  unsigned b = score == 0.f ? 0 : __float_as_uint(score);
+  unsigned ordered = (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+  return (U64(ordered) << 32) | ~id;
+}
+
+__device__ __forceinline__ U64 splitmix64(U64 x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+
+__global__ void sample_rows_fp16(const half *logits, int vocab,
+                                 const int *recent, int recent_len,
+                                 const unsigned *cfg, int *ids, int *flags) {
+  constexpr int threads = 512, warps = threads / 32;
+  int row = blockIdx.x, t = threadIdx.x, warp = t / 32, lane = t % 32;
+  const half *raw = logits + row * vocab;
+  int k = int(cfg[3]);
+  float temp = __uint_as_float(cfg[4]), top_p = __uint_as_float(cfg[5]);
+  float rep = __uint_as_float(cfg[6]);
+  int nr = rep > 1.f ? min(recent_len, int(cfg[7])) : 0;
+  int pool = nr ? 256 : k;
+  __shared__ int hist[warps][256], totals[256], seen[128];
+  __shared__ int need, above;
+  __shared__ unsigned threshold;
+  __shared__ U64 cand[256];
+  __shared__ double probs[256];
+  if (t < nr)
+    seen[t] = recent[t];
+  if (t < 256)
+    cand[t] = 0;
+  if (!t) {
+    ids[row] = 0;
+    flags[row] = 0;
+    threshold = 0;
+    need = pool;
+    above = 0;
+  }
+  __syncthreads();
+
+  // Contiguous warp stripes also give a deterministic token-ID ordering
+  // for boundary ties, independent of the scheduling of shared atomics.
+  int stripe = (vocab + threads - 1) / threads * 32;
+  int begin = stripe * warp, end = min(vocab, begin + stripe);
+  for (int shift = 8; shift >= 0; shift -= 8) {
+    for (int i = lane; i < 256; i += 32)
+      hist[warp][i] = 0;
+    __syncthreads();
+    bool bad = false, varied = false;
+    for (int i = begin + lane; i < end; i += 32) {
+      half x = raw[i];
+      unsigned ord = half_order(x);
+      if (shift) {
+        bad |= !isfinite(float(x));
+        varied |= ord != half_order(raw[0]);
+      }
+      if (shift || (ord & 0xff00) == threshold)
+        atomicAdd(&hist[warp][(ord >> shift) & 255], 1);
+    }
+    if (shift && __syncthreads_or(bad)) {
+      if (!t)
+        flags[row] = 1;
+      return;
+    }
+    if (shift && (!__syncthreads_or(varied) || k < 1 || k > 256 ||
+                  !(temp > 0.f) || !isfinite(temp))) {
+      if (!t)
+        flags[row] = 2;
+      return;
+    }
+    __syncthreads();
+    if (t < 256) {
+      int sum = 0;
+#pragma unroll
+      for (int w = 0; w < warps; ++w)
+        sum += hist[w][t];
+      totals[t] = sum;
+    }
+    __syncthreads();
+    if (!t) {
+      int rem = need;
+      for (int b = 255; b >= 0; --b) {
+        if (totals[b] >= rem) {
+          threshold |= unsigned(b) << shift;
+          need = rem;
+          break;
+        }
+        rem -= totals[b];
+      }
+    }
+    __syncthreads();
+  }
+
+  int eq = pool - need;
+  for (int w = 0; w < warp; ++w)
+    eq += hist[w][threshold & 255];
+  for (int base = begin; base < end; base += 32) {
+    int i = base + lane;
+    unsigned ord = i < end ? half_order(raw[i]) : 0;
+    unsigned ties = __ballot_sync(0xffffffff, ord == threshold);
+    int slot = pool;
+    if (ord > threshold)
+      slot = atomicAdd(&above, 1);
+    else if (ord == threshold)
+      slot = eq + __popc(ties & ((1u << lane) - 1));
+    eq += __popc(ties);
+    if (slot < pool) {
+      float val = 20.f * tanhf((float(raw[i]) * 0.19611613513818404f) / 20.f);
+      for (int j = 0; j < nr; ++j)
+        if (seen[j] == i) {
+          val = val > 0 ? val / rep : val * rep;
+          break;
+        }
+      cand[slot] = score_key(val, unsigned(i));
+    }
+  }
+  __syncthreads();
+  for (int size = 2; size <= 256; size *= 2) {
+    for (int stride = size / 2; stride; stride /= 2) {
+      int other = t ^ stride;
+      if (t < 256 && t < other) {
+        U64 a = cand[t], b = cand[other];
+        if ((t & size) ? a > b : a < b) {
+          cand[t] = b;
+          cand[other] = a;
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  // Recompute the sorted pool in FP64 for G16's probability calculation.
+  if (t < k) {
+    int id = int(~unsigned(cand[t]));
+    double val = 20.0 * tanh(double(float(raw[id])) * 0.19611613513818404 / 20.0);
+    for (int j = 0; j < nr; ++j)
+      if (seen[j] == id) {
+        val = val > 0 ? val / double(rep) : val * double(rep);
+        break;
+      }
+    probs[t] = val;
+  }
+  __syncthreads();
+  double vmax = probs[0];
+  __syncthreads();
+  if (t < k)
+    probs[t] = exp((probs[t] - vmax) * (1.0 / double(temp)));
+  __syncthreads();
+  if (!t) {
+    double sum = 0, cdf = 0;
+    for (int i = 0; i < k; ++i)
+      sum += probs[i];
+    if (!(sum > 0) || !isfinite(sum)) {
+      flags[row] = 2;
+      return;
+    }
+    double inv = 1.0 / sum;
+    for (int i = 0; i < k; ++i) {
+      probs[i] *= inv;
+      cdf += probs[i];
+      if (top_p < 1.f && cdf >= double(top_p)) {
+        k = i + 1;
+        break;
+      }
+    }
+    inv = top_p < 1.f ? 1.0 / cdf : 1.0;
+    U64 seed = U64(cfg[0]) | (U64(cfg[1]) << 32);
+    U64 rng = splitmix64(seed ^ (U64(cfg[2]) * 0xd6e8feb86659fd93ULL) ^
+                         (U64(row) * 0x9e3779b97f4a7c15ULL));
+    double u = double(rng >> 11) * (1.0 / 9007199254740992.0);
+    cdf = 0;
+    int chosen = k - 1;
+    for (int i = 0; i < k; ++i) {
+      cdf += probs[i] * inv;
+      if (cdf > u) {
+        chosen = i;
+        break;
+      }
+    }
+    ids[row] = int(~unsigned(cand[chosen]));
+  }
+}
+} // namespace
+
+extern "C" int sample_logits_fp16(const half *logits, int rows, int vocab,
+                                  const int *recent, int recent_len,
+                                  const unsigned *cfg, int *out_ids,
+                                  int *out_flags, Stream s) {
+  if (rows < 1 || rows > 16 || vocab != 202048 || recent_len < 0 ||
+      recent_len > 128)
+    return cudaErrorInvalidValue;
+  sample_rows_fp16<<<rows, 512, 0, s>>>(logits, vocab, recent, recent_len, cfg,
+                                       out_ids, out_flags);
   return cudaGetLastError();
 }

@@ -1,9 +1,13 @@
 """QALT INT4 operators. Torch owns buffers, cuBLAS and the CUDA streams."""
 
 import ctypes as C
+import math
+import struct
 from pathlib import Path
 
 import torch
+
+from .guards import NonFiniteLogits
 
 P, I = C.c_void_p, C.c_int
 lib = C.CDLL(str(Path(__file__).with_name("kernels.so")))
@@ -162,8 +166,84 @@ class Q4:
 
 
 lib.postnorm.argtypes = [P] * 5 + [I, P]
-lib.kv.argtypes = [P] * 6 + [I, I, P]
+lib.kv.argtypes = [P] * 6 + [I, I, I, P]
+lib.gather_local_kv.argtypes = [P] * 4 + [I, I, I, P]
+lib.gather_local_kv_graph.argtypes = [P] * 5 + [I, I, P]
+lib.sample_logits_fp16.argtypes = [P, I, I, P, I, P, P, P, P]
 lib.mulgate.argtypes = [P] * 3 + [I, I, P]
+
+
+class SampleBuffers:
+    """G16 Sampler inputs shared across graph shapes on the target device."""
+
+    def __init__(self, dev):
+        self.host = torch.empty(8 + 128, dtype=torch.int32, pin_memory=True)
+        self.words = self.host.numpy()
+        self.cfg = torch.empty_like(self.host, device=dev)
+        self.recent = self.cfg[8:]
+
+    def prepare(self, sampling, recent):
+        k = sampling.top_k
+        temp, p, rp = sampling.temperature, sampling.top_p, sampling.repetition_penalty
+        if not (
+            1 <= k <= 256 and 0 < temp < math.inf and 0 <= p <= 1 and 0 < rp < math.inf
+        ):
+            raise ValueError("Invalid GPU sampler parameters")
+        n = min(len(recent), 128) if rp > 1 else 0
+        struct.pack_into(
+            "=QIIfffI",
+            self.words,
+            0,
+            sampling.gpu_seed,
+            sampling.next_step(),
+            k,
+            temp,
+            p,
+            rp,
+            n,
+        )
+        if n:
+            self.words[8 : 8 + n] = recent[-n:]
+        self.cfg[: 8 + n].copy_(self.host[: 8 + n], non_blocking=True)
+
+    def __call__(self, scores):
+        rows = len(scores)
+        if (
+            scores.shape != (rows, 202048)
+            or scores.dtype != torch.half
+            or scores.device != self.cfg.device
+            or not scores.is_contiguous()
+            or not 1 <= rows <= 16
+        ):
+            raise ValueError("Expected 1..16 contiguous FP16 target rows")
+        result = scores.new_empty((2, rows), dtype=torch.int32)
+        invoke(
+            lib.sample_logits_fp16,
+            scores,
+            rows,
+            202048,
+            self.recent,
+            128,
+            self.cfg,
+            result[0],
+            result[1],
+        )
+        return result, scores
+
+    @staticmethod
+    def finish(sampled, sampling, recent):
+        # One small transfer for both IDs and flags, outside graph capture.
+        result, scores = sampled
+        ids, flags = result.cpu()
+        status = flags.tolist()
+        if any(f & 1 for f in status):
+            raise NonFiniteLogits("GPU sampler detected non-finite logits")
+        for row, flag in enumerate(status):
+            if flag & 2:
+                ids[row] = sampling.select(
+                    scores[row].float().cpu().numpy(), recent[-128:]
+                )
+        return ids
 
 
 def rms(x, weight=None):

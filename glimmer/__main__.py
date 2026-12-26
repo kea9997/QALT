@@ -1,6 +1,7 @@
 """Single-request QALT text CLI for Glimmer. No network listeners."""
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -36,6 +37,7 @@ def main():
     ap.add_argument("--model", required=True, type=Path)
     ap.add_argument("--assistant", type=Path, help="matching DFlash-2 directory")
     ap.add_argument("--ctx", type=int, default=131072)
+    ap.add_argument("--single-gpu", action="store_true", help="Use only --lead-gpu")
     ap.add_argument(
         "--lead-gpu",
         type=int,
@@ -91,6 +93,8 @@ def main():
     text = args.prompt if args.prompt is not None else sys.stdin.read()
     if not text.strip():
         ap.error("Missing prompt")
+    if args.single_gpu:
+        os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
     from transformers import AutoTokenizer
 
     from .engine import Glimmer
@@ -106,7 +110,9 @@ def main():
     model = Glimmer(
         args.model,
         ctx=args.ctx,
-        devices=(args.lead_gpu, 1 - args.lead_gpu),
+        devices=(args.lead_gpu,)
+        if args.single_gpu
+        else (args.lead_gpu, 1 - args.lead_gpu),
         split=args.split,
         prefill_split=args.prefill_split,
         helper_layers=args.helper_layers,
@@ -115,8 +121,8 @@ def main():
         tp_groups=args.tp_groups,
         chunk=args.chunk,
         assistant=args.assistant,
-        pipeline=not args.serial,
-        parallel=not args.stage_only,
+        pipeline=not (args.serial or args.single_gpu),
+        parallel=not (args.stage_only or args.single_gpu),
     )
     tokens, d = model.generate(ids, args.limit)
     visible = answer(tokenizer, tokens)

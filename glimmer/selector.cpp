@@ -34,7 +34,7 @@ struct Hit {
 } // namespace
 extern "C" int select16(const float *lattice, const int *history, int length,
                         int *out, float temp, float entropy) {
-  if (length < 1 || length > 131072 || !(temp > 0))
+  if (length < 1 || length > 262144 || !(temp > 0))
     return -1;
   try {
     // At most 17 pushes and one pop per level. Preserve heap ordering,

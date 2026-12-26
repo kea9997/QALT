@@ -1,7 +1,8 @@
-"""Event-driven smart auto-unload / warm-sleep monitor for Windows G16."""
+"""Smart auto-unload and warm-sleep monitoring for the local server."""
 
 import ctypes as C
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -87,6 +88,7 @@ class SmartUnloadConfig:
     ram_floor_mib: int = 8192
     preempt_apps: frozenset = field(default_factory=frozenset)
     whitelist_apps: frozenset = DEFAULT_WHITELIST
+    device_index: int = 0
 
 
 @dataclass
@@ -294,6 +296,47 @@ class _NvmlProber:
         return compute_app, graphics_app, other_gpu_proc, self.free_vram_mib()
 
 
+def _linux_compute_app(config):
+    if not config.enabled:
+        return None
+    try:
+        rows = subprocess.check_output(
+            [
+                "nvidia-smi",
+                f"--id={config.device_index}",
+                "--query-compute-apps=pid,process_name,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout=2,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for row in rows.splitlines():
+        try:
+            pid, proc = row.split(",", 1)
+            path, mib = proc.rsplit(",", 1)
+            if int(pid) == os.getpid():
+                continue
+            app = os.path.basename(path.strip()).lower()
+            if not app or app in config.whitelist_apps:
+                continue
+            desktop = app in {
+                "sunshine",
+                "gnome-shell",
+                "xorg",
+                "xwayland",
+                "kwin_wayland",
+            } or app.startswith("xdg-desktop-portal")
+            if desktop and app not in config.preempt_apps and int(mib) < 512:
+                continue
+            return app
+        except ValueError:
+            continue
+    return None
+
+
 class SmartUnloadMonitor:
     """Background Win32/NVML monitor deciding when to sleep or drop warm RAM."""
 
@@ -331,6 +374,15 @@ class SmartUnloadMonitor:
             return ProbeState(**self._state.__dict__)
 
     def _run(self):
+        if sys.platform != "win32":
+            while not self._stop.is_set():
+                app = _linux_compute_app(self.config)
+                with self._lock:
+                    self._state = ProbeState(
+                        ts=time.monotonic(), compute_app=app, other_gpu_proc=bool(app)
+                    )
+                self._stop.wait(POLL_INTERVAL_S)
+            return
         nvml = _NvmlProber()
         has_nvml = nvml.open()
         graphics_streak = 0
