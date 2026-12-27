@@ -1407,6 +1407,7 @@ class Engine:
         concise=False,
         images=None,
         draft_mode="auto",
+        on_chunk=None,
     ):
         if draft_mode not in ("auto", "on", "off"):
             raise ValueError("draft_mode must be auto, on or off")
@@ -1530,6 +1531,8 @@ class Engine:
                                 if skip < len(ids):
                                     self.draft.commit(len(ids) - skip, skip)
         if not assembled:
+            # Keep the normal projection shapes, including the tail. A shorter
+            # tile can change rounding on long prompts and alter greedy tokens.
             for i in range(cached, len(prompt), self.chunk):
                 ids = prompt[i : i + self.chunk]
                 last = i + len(ids) == len(prompt)
@@ -1564,6 +1567,10 @@ class Engine:
                         floor = max(floor, i + skip)
                     if skip < len(ids):
                         self.draft.commit(len(ids) - skip, skip)
+                if not last and on_chunk is not None:
+                    # The draft projection consumed the target taps. Both queued
+                    # operations and the peer use the same ordered CUDA stream.
+                    on_chunk()
         if reuse and block_kv is not None and block_kv.enabled:
             block_kv.capture_from_engine(self, prompt)
         if sampling is not None and pred[0] not in STOP:

@@ -3,7 +3,7 @@
 import time
 
 from .number_grammar import NumberGrammar
-from .pair_decode import PairDecoder, slot_capacity
+from .pair_decode import LaneRequest, PairDecoder, slot_capacity
 
 
 def eligible(req):
@@ -91,7 +91,7 @@ class DeferredMonitor:
 
 def try_pair(server, jobs, api):
     rt = server.runtime
-    if not eligible(jobs[1][1]) or getattr(
+    if (len(jobs) == 2 and not eligible(jobs[1][1])) or getattr(
         getattr(rt, "selective_prefill_cfg", None), "enabled", False
     ):
         return False
@@ -114,7 +114,9 @@ def try_pair(server, jobs, api):
             return False
         pair = getattr(e, "pair_decoder", None)
         capacity = pair.slots[1].ctx if pair else slot_capacity(e, e.g.free_memory())
-        if len(ready[1][0]) + ready[1][1] + 15 > capacity:
+        if not capacity or (
+            len(jobs) == 2 and len(ready[1][0]) + ready[1][1] + 15 > capacity
+        ):
             return False
         if pair is None:
             pair = e.pair_decoder = PairDecoder(e)
@@ -129,12 +131,37 @@ def try_pair(server, jobs, api):
     ):
         return False
 
-    flows, callbacks, options = [], [], []
+    # The driver is the only queue consumer. Never bypass an incompatible
+    # head, even when the other physical slot has more room.
+    jobs = list(jobs)
+    if len(jobs) == 1:
+        jobs.append(None)
+        ready.append(None)
+    flows = [None, None]
+    callbacks = [None, None]
+    options = [None, None]
+    deferred = []
+    blocked = None
+    draining = False
+    admitted = sum(j is not None for j in jobs)
+
+    def stop(i, tokens):
+        nonlocal draining
+        if i in disconnected:
+            return True
+        hook = options[i].get("stop_when")
+        if hook and hook(tokens):
+            draining = True
+            return True
+        return False
+
     disconnected = set()
     rt.begin()
     started = rt.active_since
 
     def fail(i, exc):
+        if jobs[i] is None:
+            return
         handler, _, done = jobs[i]
         if done.done():
             return
@@ -157,9 +184,9 @@ def try_pair(server, jobs, api):
             except OSError:
                 disconnected.add(i)
 
-    deferred = DeferredMonitor(server.dashboard) if server.dashboard else None
-
     def finish(i, tokens, first_s, end_s):
+        if jobs[i] is None:
+            return
         done = jobs[i][2]
         if done.done():
             return
@@ -169,19 +196,23 @@ def try_pair(server, jobs, api):
         if pair.errors[i] is not None:
             fail(i, pair.errors[i])
             return
-        rt.active_since = started
+        rt.active_since = started + pair.starts[i]
         pp, dec = pair.prefill[i], end_s - first_s
         n, count = len(ready[i][0]), len(tokens)
         stats = {
             "prompt": n,
             "generated": count,
-            "cached": 0,
-            "ttft": first_s,
+            "cached": pair.cached[i],
+            "ttft": first_s - pair.starts[i],
             "prefill_s": pp,
             "decode_s": dec,
-            "pp": round(n / max(pp, 1e-6), 2),
+            "pp": round((n - pair.cached[i]) / max(pp, 1e-6), 2),
             "tg": round((count - 1) / max(dec, 1e-6), 2),
-            "draft_mode": "paired",
+            "draft_mode": "paired"
+            if pair.paired[i]
+            else jobs[i][1].get("draft_mode", "auto"),
+            "chunk_yields": pair.chunk_yields[i],
+            "batch_index": pair.ordinals[i],
             "proposed": pair.proposed[i],
             "accepted": pair.accepted[i],
             "steps": pair.steps[i],
@@ -199,56 +230,109 @@ def try_pair(server, jobs, api):
             rt.active_since = started
 
     def early(i, tokens, first_s, end_s):
+        nonlocal draining
         # Cross-turn tool recovery may run another forward pass. Wait for
         # both graphs to finish before reusing either lane's scratch space.
         if not ready[i][4] or not api.recent_turn_tool_signatures(ready[i][3]):
             finish(i, tokens, first_s, end_s)
+        else:
+            draining = True
+
+    def open_lane(i):
+        handler, req, _ = jobs[i]
+        ids, limit, short, messages, functions = ready[i]
+        disconnected.discard(i)
+        handler.streaming = False
+        handler.monitor = server.dashboard
+        if i and server.dashboard:
+            handler.monitor = DeferredMonitor(server.dashboard)
+            deferred.append(handler.monitor)
+        flow = handler.completion_flow(rt, ids, functions, limit, req, short, messages)
+        flows[i] = flow
+        try:
+            _, opts = next(flow)
+        except OSError:
+            disconnected.add(i)
+            opts = {}
+        callbacks[i] = opts.get("on_tokens")
+        options[i] = opts
+        return LaneRequest(
+            ids,
+            limit,
+            short,
+            opts.get("sampling"),
+            bool(functions),
+            lambda tokens: stop(i, tokens),
+        )
+
+    def refill(i):
+        nonlocal blocked, admitted
+        # Guarded and cross-turn recovery requires exclusive access to slot
+        # zero. Drain the pair before running the existing recovery code.
+        if jobs[i] is not None and not jobs[i][2].done():
+            return
+        pending = getattr(server, "pending", None)
+        if (
+            pending is None
+            or draining
+            or any(pair.errors)
+            or admitted >= 32
+            or blocked is False
+            or getattr(server, "closing", False)
+        ):
+            return
+        if blocked is None:
+            with pending.mutex:
+                if not pending.queue:
+                    return
+                candidate = pending.queue[0]
+            try:
+                row = prepare(api, rt, candidate[1], 0)
+                if not row or e.prefix_length(row[0]) >= 2048:
+                    blocked = False
+                    return
+            except (
+                KeyError,
+                ValueError,
+                TypeError,
+                AttributeError,
+                api.TemplateError,
+                RecursionError,
+                MemoryError,
+            ):
+                blocked = False
+                return
+            blocked = candidate, row
+        candidate, row = blocked
+        if len(row[0]) + row[1] + 15 > pair.slots[i].ctx:
+            return
+        if pending.get_nowait() is not candidate:
+            raise RuntimeError("Unexpected queue consumer")
+        blocked = None
+        admitted += 1
+        if flows[i]:
+            flows[i].close()
+        jobs[i], ready[i] = candidate, row
+        return open_lane(i)
 
     try:
-        for i, (
-            (handler, req, _),
-            (ids, limit, short, messages, functions),
-        ) in enumerate(zip(jobs, ready)):
-            handler.streaming = False
-            handler.monitor = deferred if i else server.dashboard
-            flow = handler.completion_flow(
-                rt, ids, functions, limit, req, short, messages
-            )
-            flows.append(flow)
-            try:
-                _, opts = next(flow)
-            except OSError:
-                # A disconnect during SSE headers must not fail the other lane.
-                disconnected.add(i)
-                callbacks.append(None)
-                options.append({})
-            else:
-                callbacks.append(opts["on_tokens"])
-                options.append(opts)
-        if len(disconnected) == 2:
-            for _, _, done in jobs:
-                done.set_result(None)
+        lanes = [open_lane(i) if jobs[i] else LaneRequest(None, 0) for i in range(2)]
+        if len(disconnected) == admitted:
+            for job in jobs:
+                if job:
+                    job[2].set_result(None)
             return True
         out, first, end = pair.generate(
-            [r[0] for r in ready],
-            [r[1] for r in ready],
+            [r.ids for r in lanes],
+            [r.limit for r in lanes],
             emit,
-            [r[2] for r in ready],
+            [r.concise for r in lanes],
             on_finish=early,
-            sampling=[opt.get("sampling") for opt in options],
-            tools=[bool(r[4]) for r in ready],
-            stop_when=[
-                (
-                    lambda tokens, i=i: (
-                        i in disconnected
-                        or (
-                            options[i].get("stop_when")
-                            and options[i]["stop_when"](tokens)
-                        )
-                    )
-                )
-                for i in range(2)
-            ],
+            refill=refill,
+            reuse_primary=(admitted == 1),
+            sampling=[r.sampling for r in lanes],
+            tools=[r.tools for r in lanes],
+            stop_when=[r.stop_when for r in lanes],
         )
         for i in range(2):
             finish(i, out[i], first[i], end[i])
@@ -258,11 +342,16 @@ def try_pair(server, jobs, api):
         for i in range(2):
             fail(i, exc)
     finally:
+        for job in jobs:
+            if job is not None and not job[2].done():
+                job[2].set_exception(RuntimeError("Batch aborted"))
         for flow in flows:
-            flow.close()
+            if flow is not None:
+                flow.close()
         rt.active_since = None
         rt.last = time.monotonic()
-        if deferred:
-            deferred.flush()
+        for monitor in deferred:
+            monitor.flush()
+        if server.dashboard:
             server.dashboard.sync()
     return True

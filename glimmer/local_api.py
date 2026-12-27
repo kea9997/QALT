@@ -991,15 +991,14 @@ class LocalServer(ThreadingHTTPServer):
                     jobs.append(self.pending.get(timeout=0.008))
                 except queue.Empty:
                     pass
-                if len(jobs) == 2:
-                    try:
-                        if try_pair(self, jobs, sys.modules[__name__]):
-                            return
-                    except Exception as exc:  # noqa: BLE001 - release both HTTP workers
-                        for _, _, done in jobs:
-                            if not done.done():
-                                done.set_exception(exc)
+                try:
+                    if try_pair(self, jobs, sys.modules[__name__]):
                         return
+                except Exception as exc:  # noqa: BLE001 - release both HTTP workers
+                    for _, _, done in jobs:
+                        if not done.done():
+                            done.set_exception(exc)
+                    return
         for handler, req, done in jobs:
             try:
                 handler.chat(req)
@@ -1584,6 +1583,10 @@ class Handler(BaseHTTPRequestHandler):
         effective = {"reasoning_effort": effort}
         if "draft_mode" in stats:
             effective["draft_mode"] = stats["draft_mode"]
+        if "batch_index" in stats:
+            effective.update(
+                batch_index=stats["batch_index"], prefill_yields=stats["chunk_yields"]
+            )
         timings = build_timings(stats)
         if self.streaming:
             if (
@@ -1646,7 +1649,7 @@ def main():
         "--pair-decode",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Batch two eligible NVFP4 chats, including sampling and tools, on one GPU",
+        help="Continuously batch NVFP4 chats with two KV slots and interleaved prefill",
     )
     parser.add_argument(
         "--preload", action="store_true", help="Load weights before serving"

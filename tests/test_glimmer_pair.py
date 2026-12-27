@@ -13,7 +13,7 @@ from glimmer.guards import NonFiniteLogits
 from glimmer.local_api import LocalServer
 from glimmer.nvfp4 import STOP
 from glimmer.pair_api import DeferredMonitor, eligible, try_pair
-from glimmer.pair_decode import PairDecoder, slot_capacity
+from glimmer.pair_decode import LaneRequest, PairDecoder, slot_capacity
 
 
 def request(**opts):
@@ -142,7 +142,7 @@ class PairTests(unittest.TestCase):
         a.prepare_sampling.assert_called_once_with(s, [11], 1)
         b.prepare_sampling.assert_called_once_with(t, [22], 2)
         self.assertIs(b.draft.verify_tree.call_args.kwargs["sampling"], t)
-        self.assertEqual(a.g.replay.call_args.args[0], ("pair", False, 3))
+        self.assertEqual(a.g.replay.call_args.args[0], ("pair", False, 3, 0))
         self.assertEqual(pair.widths[1][16], 2)
 
     def test_first_completion_before_peer_tail(self):
@@ -164,7 +164,9 @@ class PairTests(unittest.TestCase):
         self.assertEqual(out[0], [11] * 4)
         self.assertIsNone(pair.errors[0])
         self.assertIsInstance(pair.errors[1], NonFiniteLogits)
-        self.assertEqual(pair.slots[0].g.replay.call_args.args[0], ("pair", False, 2))
+        self.assertEqual(
+            pair.slots[0].g.replay.call_args.args[0], ("pair", False, 2, 0)
+        )
 
     def test_second_sampler_fallback_reads_high_rows(self):
         pair = fake_pair()
@@ -212,6 +214,153 @@ class PairTests(unittest.TestCase):
         self.assertLessEqual(first[1], end[0])
         self.assertEqual(pair.slots[1].draft.verify_tree.call_count, 3)
         self.assertEqual(pair.slots[0].g.replay.call_count, 1)
+
+    def test_batch_compacts_finished_slots_in_input_order(self):
+        pair = fake_pair()
+        out, first, end = pair.batch([[1], [2], [3], [4]], [9, 2, 3, 1])
+        self.assertEqual(out, [[11] * 9, [22] * 2, [22] * 3, [22]])
+        self.assertLess(first[2], end[0])
+        self.assertLess(end[3], end[0])
+        self.assertEqual(pair.admissions, 4)
+
+    def test_one_token_wave_does_not_drop_waiters(self):
+        pair = fake_pair()
+        out, _, _ = pair.batch([[i] for i in range(7)], [1] * 7)
+        self.assertEqual(list(map(len, out)), [1] * 7)
+
+    def test_chunk_interleave_during_primary_prefill(self):
+        pair = fake_pair()
+        a, _b = pair.slots
+        a.chunk = 1024
+        events = []
+
+        def prefill(ids, cap, on_chunk, **kwargs):
+            events.append("chunk")
+            on_chunk()
+            events.append("last")
+            return [11], {"prefill_s": 1.0}
+
+        a.generate.side_effect = prefill
+        early = []
+        out, first, end = pair.generate(
+            [[7] * 2048, [2]],
+            [6, 2],
+            emit=lambda i, ids: events.append((i, len(ids))),
+            on_finish=lambda i, *args: early.append(i),
+        )
+        self.assertEqual(events[:5], [(1, 1), "chunk", (1, 2), "last", (0, 1)])
+        self.assertEqual(early, [1, 0])
+        self.assertLess(end[1], first[0])
+        self.assertEqual(pair.chunk_yields, [1, 0])
+        self.assertEqual(out, [[11] * 6, [22] * 2])
+
+    def test_late_arrival_during_solo_prefill(self):
+        pair = fake_pair()
+        a, b = pair.slots
+        a.chunk = 1024
+        a.draft_floor = 0
+
+        def prefill(ids, cap, on_chunk, **opts):
+            on_chunk()
+            self.assertTrue(b.generate.called)
+            self.assertEqual(b.draft.verify_tree.call_count, 1)
+            return [11], {"prefill_s": 0.5}
+
+        a.generate.side_effect = prefill
+        pending = [LaneRequest([2], 4)]
+        out, first, _end = pair.generate(
+            [[1] * 2048, None],
+            [5, 0],
+            refill=lambda i: pending.pop() if i == 1 and pending else None,
+            reuse_primary=True,
+        )
+        self.assertLess(first[1], first[0])
+        self.assertEqual(out, [[11] * 5, [22] * 4])
+        self.assertEqual(a.previous, tuple([1] * 2048 + [11] * 4))
+        self.assertIs(a.previous_draft, a.draft)
+
+    def test_refill_resets_sampler_and_accounting(self):
+        pair = fake_pair()
+        masks = []
+        pair.slots[0].g.replay.side_effect = lambda key, fn: masks.append(key[2])
+        pending = [LaneRequest([5], 3)]
+        results = []
+
+        def finish(i, ids, first, end):
+            results.append((i, len(ids), pair.steps[i]))
+
+        pair.generate(
+            [[1], [2]],
+            [6, 2],
+            sampling=(None, NS(top_k=100)),
+            on_finish=finish,
+            refill=lambda i: pending.pop() if pending else None,
+        )
+        self.assertEqual(masks, [2, 0, 0])
+        self.assertEqual(results, [(1, 2, 1), (1, 3, 2), (0, 6, 5)])
+
+    def test_fifo_refill_never_skips_incompatible_head(self):
+        pair = fake_pair()
+        engine = NS(draft=NS(head=True), prefix_length=lambda _: 0, pair_decoder=pair)
+        srv = NS(
+            runtime=NS(
+                engine=engine, legacy_decode=False, begin=Mock(), active_since=1
+            ),
+            dashboard=None,
+            pending=queue.Queue(),
+        )
+        api = NS(TemplateError=ValueError)
+        served = []
+
+        def flow(rt, ids, functions, limit, *args):
+            tokens, stats = yield engine, {"on_tokens": Mock()}
+            served.append((ids[0], len(tokens), stats["batch_index"]))
+
+        jobs = [(NS(completion_flow=flow), request(i=i), Future()) for i in range(5)]
+        jobs[3][1]["stop"] = "stop"
+        for job in jobs[2:]:
+            srv.pending.put(job)
+
+        def prep(api, rt, r, slot):
+            return (
+                ([r["i"]], 6 if r["i"] == 0 else 2, False, [], {})
+                if eligible(r)
+                else None
+            )
+
+        with patch("glimmer.pair_api.prepare", side_effect=prep):
+            self.assertTrue(try_pair(srv, jobs[:2], api))
+        self.assertEqual(served, [(1, 2, 2), (2, 2, 3), (0, 6, 1)])
+        self.assertEqual([j[2].done() for j in jobs], [True, True, True, False, False])
+        self.assertIs(srv.pending.get_nowait(), jobs[3])
+        self.assertIs(srv.pending.get_nowait(), jobs[4])
+
+    def test_tool_recovery_drains_before_refilling_either_slot(self):
+        pair = fake_pair()
+        engine = NS(draft=NS(head=True), prefix_length=lambda _: 0, pair_decoder=pair)
+        srv = NS(
+            runtime=NS(
+                engine=engine, legacy_decode=False, begin=Mock(), active_since=1
+            ),
+            dashboard=None,
+            pending=queue.Queue(),
+        )
+        api = NS(
+            TemplateError=ValueError, recent_turn_tool_signatures=lambda _: ["previous"]
+        )
+        served = []
+
+        def flow(rt, ids, *args):
+            yield engine, {"on_tokens": Mock()}
+            served.append(ids[0])
+
+        jobs = [(NS(completion_flow=flow), request(), Future()) for _ in range(3)]
+        srv.pending.put(jobs[2])
+        rows = [([0], 2, False, [], {"lookup": {}}), ([1], 4, False, [], {})]
+        with patch("glimmer.pair_api.prepare", side_effect=rows):
+            self.assertTrue(try_pair(srv, jobs[:2], api))
+        self.assertEqual(served, [1, 0])
+        self.assertIs(srv.pending.get_nowait(), jobs[2])
 
     def test_eos_does_not_stop_peer(self):
         pair = fake_pair()

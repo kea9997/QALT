@@ -1,6 +1,7 @@
 """Two independent DFlash lanes sharing a 16-row target pass on SM120."""
 
 from copy import copy
+from dataclasses import dataclass
 from time import perf_counter
 
 import numpy as np
@@ -31,6 +32,16 @@ def slot_capacity(engine, free):
         if engine.ctx >= capacity and 13 * capacity * 288 <= available:
             return capacity
     return 0
+
+
+@dataclass
+class LaneRequest:
+    ids: list
+    limit: int
+    concise: bool = False
+    sampling: object = None
+    tools: bool = False
+    stop_when: object = None
 
 
 class PairDecoder:
@@ -92,8 +103,10 @@ class PairDecoder:
         self.views = (a, view)
 
     def attention(self, i):
-        for e in self.views:
-            e.write_attention(e.layers[i], 8, e.layout, P(), False)
+        for slot, e in enumerate(self.views):
+            e.write_attention(
+                e.layers[i], 8, e.layout, P(), bool(self.share_mask & (1 << slot))
+            )
 
     def build(self):
         a, b = self.slots
@@ -139,6 +152,38 @@ class PairDecoder:
             if self.sample_mask & (1 << index):
                 g.download(e.sample_status, e.sample_status_host[:8])
 
+    def batch(self, prompts, limits):
+        """Run a finite FIFO, preserving submission order in the result."""
+        if len(prompts) != len(limits) or len(prompts) < 2:
+            raise ValueError("Expected at least two prompts with matching limits")
+        if any(
+            not ids
+            or cap < 1
+            or len(ids) + cap + 15 > self.slots[0 if i == 0 else 1].ctx
+            for i, (ids, cap) in enumerate(zip(prompts, limits))
+        ):
+            raise ValueError("A prompt cannot fit in the available slots")
+        indices = [0, 1]
+        queue = iter(range(2, len(prompts)))
+        result = [None] * len(prompts)
+
+        def refill(i):
+            n = next(queue, None)
+            if n is not None:
+                indices[i] = n
+                return LaneRequest(prompts[n], limits[n])
+
+        def finish(i, tokens, first, end):
+            result[indices[i]] = tokens, first, end
+
+        self.generate(prompts[:2], limits[:2], on_finish=finish, refill=refill)
+        for error in self.errors:
+            if error is not None:
+                raise error
+        if any(r is None for r in result):
+            raise RuntimeError("Incomplete batch")
+        return tuple(map(list, zip(*result)))
+
     def generate(
         self,
         prompts,
@@ -150,44 +195,58 @@ class PairDecoder:
         tools=(False, False),
         stop_when=(None, None),
         on_finish=None,
+        refill=None,
+        reuse_primary=False,
     ):
-        if any(len(values) != 2 for values in (concise, sampling, tools, stop_when)):
+        """Two physical KV slots. Refill only after all GPU results were consumed."""
+        if any(
+            len(v) != 2 for v in (prompts, limits, concise, sampling, tools, stop_when)
+        ):
             raise ValueError("Expected options for both slots")
-        if any(s is not None and not 1 <= s.top_k <= 256 for s in sampling):
-            raise ValueError("Pair sampler needs top_k from 1 to 256")
+
+        def validate(i, req):
+            if (
+                not req.ids
+                or req.limit < 1
+                or len(req.ids) + req.limit + 15 > self.slots[i].ctx
+            ):
+                raise ValueError("Insufficient context for paired verification")
+            if req.sampling is not None and not 1 <= req.sampling.top_k <= 256:
+                raise ValueError("Pair sampler needs top_k from 1 to 256")
+
+        initial = [
+            LaneRequest(*args)
+            for args in zip(prompts, limits, concise, sampling, tools, stop_when)
+        ]
+        solo = prompts[1] is None and refill is not None
+        if solo:
+            initial.pop()
+        for i, req in enumerate(initial):
+            validate(i, req)
         if sampling[0] is not None and sampling[0] is sampling[1]:
             raise ValueError("Each slot needs an independent sampler")
-        self.sample_mask = sum(1 << i for i, s in enumerate(sampling) if s is not None)
+        prompts, limits, sampling, stop_when = map(
+            list, (prompts, limits, sampling, stop_when)
+        )
+        self.sample_mask = 0
         self.errors = [None, None]
-        self.widths = [{8: 0, 12: 0, 16: 0} for _ in prompts]
-        if len(prompts) != 2 or len(limits) != 2:
-            raise ValueError("Two requests required")
-        for e, ids, limit in zip(self.slots, prompts, limits):
-            if not ids or limit < 1 or len(ids) + limit + 15 > e.ctx:
-                raise ValueError("Insufficient context for paired verification")
-        out = [[], []]
-        first, end = [None, None], [None, None]
-        guards = [
-            (RepeatTokenGuard(max_repeat_token_limit()), PhraseLoopGuard())
-            for _ in prompts
-        ]
+        self.widths = [None, None]
         self.steps, self.proposed, self.accepted = [0, 0], [0, 0], [0, 0]
         self.prefill = [0.0, 0.0]
-        budgets = [
-            AnswerBudget(limit, False, short)
-            if e.answer_budget
-            and not has_tools
-            and limit >= 32
-            and tuple(ids[-3:]) == (200008, 200022, 140680)
-            else None
-            for e, ids, limit, short, has_tools in zip(
-                self.slots, prompts, limits, concise, tools
-            )
-        ]
+        self.paired = [False, False]
+        self.chunk_yields = [0, 0]
+        self.ordinals = [0, 0]
+        self.cached = [0, 0]
+        self.admissions = 0
+        self.starts = [0.0, 0.0]
+        out = [[], []]
+        first, end = [None, None], [None, None]
+        if solo:
+            end[1] = 0.0
+        guards, budgets = [None, None], [None, None]
         excluded = self.slots[0].draft.excluded
-        self.compact = bool(
-            excluded and all(excluded.isdisjoint(ids) for ids in prompts)
-        )
+        compact = [False, False]
+        self.compact = False
         start = perf_counter()
 
         def update(i, tokens, width=0):
@@ -200,8 +259,8 @@ class PairDecoder:
                 if budget and not budget.done:
                     tokens = budget.clip(out[i], tokens)
             for token in tokens:
-                if self.compact and token in excluded:
-                    self.compact = False
+                if compact[i] and token in excluded:
+                    compact[i] = self.compact = False
                 out[i].append(token)
                 for guard in guards[i]:
                     guard.observe(token)
@@ -243,20 +302,121 @@ class PairDecoder:
                 lane.draft.begin_tree(remaining)
             return [token]
 
-        for i, (e, ids) in enumerate(zip(self.slots, prompts)):
+        def advance(i):
+            # A full-width decode fits between two prompt chunks. No replay
+            # may nest inside graph capture or an unconsumed paired packet.
+            e = self.slots[i]
+            pos = len(prompts[i]) + len(out[i]) - 1
+            try:
+                tokens = e.draft.verify_tree(
+                    pos,
+                    out[i][-1],
+                    options=e.decode_options,
+                    compact=compact[i],
+                    sampling=sampling[i],
+                    recent=out[i][-128:],
+                )
+                if tokens is None:
+                    tokens = fallback(i, 0)
+            except NonFiniteLogits as exc:
+                reject(i, exc)
+                return
+            update(i, tokens, 16)
+
+        def replace(i):
+            if refill is None or self.errors[i] is not None:
+                return
+            request = refill(i)
+            if request is not None:
+                validate(i, request)
+                if request.sampling is not None and request.sampling is sampling[1 - i]:
+                    raise ValueError("Each slot needs an independent sampler")
+                admit(i, request, False)
+
+        def admit(i, req, original):
+            e = self.slots[i]
+            ids, limit = req.ids, req.limit
+            prompts[i], limits[i], sampling[i], stop_when[i] = (
+                ids,
+                limit,
+                req.sampling,
+                req.stop_when,
+            )
+            self.starts[i] = 0.0 if original else perf_counter() - start
+            self.admissions += 1
+            self.ordinals[i] = self.admissions
+            self.steps[i] = self.proposed[i] = self.accepted[i] = self.chunk_yields[
+                i
+            ] = 0
+            self.widths[i] = {8: 0, 12: 0, 16: 0}
+            self.paired[i] = False
+            self.errors[i] = first[i] = end[i] = None
+            self.prefill[i] = 0.0
+            out[i] = []
+            guards[i] = RepeatTokenGuard(max_repeat_token_limit()), PhraseLoopGuard()
+            budgets[i] = (
+                AnswerBudget(limit, False, req.concise)
+                if e.answer_budget
+                and not req.tools
+                and limit >= 32
+                and tuple(ids[-3:]) == (200008, 200022, 140680)
+                else None
+            )
+            compact[i] = bool(excluded and excluded.isdisjoint(ids))
+            peer = 1 - i
+            paused = 0.0
+
+            def tick():
+                nonlocal paused
+                before = perf_counter()
+                if end[peer] is not None:
+                    replace(peer)
+                if (
+                    first[peer] is not None
+                    and end[peer] is None
+                    and not (budgets[peer] and budgets[peer].pending)
+                ):
+                    advance(peer)
+                    self.chunk_yields[i] += 1
+                paused += perf_counter() - before
+
+            opts = {}
+            if len(ids) > getattr(e, "chunk", 4608):
+                opts["on_chunk"] = tick
             try:
                 tokens, stats = e.generate(
-                    ids, 1, reuse=False, sampling=sampling[i], tools=tools[i]
+                    ids,
+                    1,
+                    reuse=(reuse_primary and i == 0 and original),
+                    sampling=sampling[i],
+                    tools=req.tools,
+                    **opts,
                 )
             except NonFiniteLogits as exc:
                 reject(i, exc)
-                continue
-            self.prefill[i] = stats["prefill_s"]
+                return
+            self.cached[i] = stats.get("cached", 0)
+            self.prefill[i] = max(0.0, stats["prefill_s"] - paused)
             first[i] = perf_counter() - start
             update(i, tokens)
-            e.draft.begin_tree(limits[i] - 1)
+            if end[i] is None:
+                e.draft.begin_tree(limit - 1)
+
+        order = list(range(len(initial)))
+        if len(order) == 2 and len(prompts[0]) > max(1024, 2 * len(prompts[1])):
+            order.reverse()
+        for i in order:
+            admit(i, initial[i], True)
         g = self.slots[0].g
-        while not all(end):
+        while True:
+            previous = self.admissions
+            for i in range(2):
+                if end[i] is not None:
+                    replace(i)
+            if all(t is not None for t in end):
+                if previous == self.admissions:
+                    break
+                continue
             for i, budget in enumerate(budgets):
                 if not budget or not budget.pending or end[i] is not None:
                     continue
@@ -275,33 +435,29 @@ class PairDecoder:
                 update(i, [*_FINAL, pred])
                 e.draft.begin_tree(limits[i] - len(out[i]))
             active = [i for i in range(2) if end[i] is None]
-            if not active:
-                break
+            if len(active) < 2:
+                if active:
+                    advance(active[0])
+                continue
+            self.paired[0] = self.paired[1] = True
+            self.compact = all(compact)
+            self.sample_mask = int(sampling[0] is not None) + 2 * int(
+                sampling[1] is not None
+            )
+            self.share_mask = 0
             for i in active:
                 d = self.slots[i].draft
                 pos = len(prompts[i]) + len(out[i]) - 1
+                if pos >= 4096 and getattr(
+                    self.slots[i].decode_options, "shared_kv", False
+                ):
+                    self.share_mask |= 1 << i
                 d.ids[0], d.ids[1] = pos, out[i][-1]
-                if len(active) == 2 and sampling[i] is not None:
+                if sampling[i] is not None:
                     self.slots[i].prepare_sampling(sampling[i], out[i][-128:], pos)
-            if len(active) == 1:
-                e = self.slots[i]
-                try:
-                    tokens = e.draft.verify_tree(
-                        pos,
-                        out[i][-1],
-                        options=e.decode_options,
-                        compact=self.compact,
-                        sampling=sampling[i],
-                        recent=out[i][-128:],
-                    )
-                    if tokens is None:
-                        tokens = fallback(i, 0)
-                except NonFiniteLogits as exc:
-                    reject(i, exc)
-                    continue
-                update(i, tokens, 16)
-                continue
-            g.replay(("pair", self.compact, self.sample_mask), self.build)
+            g.replay(
+                ("pair", self.compact, self.sample_mask, self.share_mask), self.build
+            )
             g.sync()
             for i, e in enumerate(self.slots):
                 if sampling[i] is not None:
@@ -323,4 +479,15 @@ class PairDecoder:
                     raise RuntimeError("Invalid paired token count")
                 update(i, packet[1 : count + 1].tolist(), 8)
         g.sync()
+        if reuse_primary:
+            # The shared target scratch is transient. Only publish the primary
+            # lane's committed prefix, with a conservative ring overwrite bound.
+            lane = self.slots[0]
+            if self.errors[0] is not None:
+                lane._clear_active()
+            elif out[0]:
+                lane.previous = tuple(prompts[0]) + tuple(out[0][:-1])
+                lane.previous_draft = lane.draft
+                lane.written = min(lane.ctx, len(lane.previous) + 16)
+                lane.draft_floor = max(lane.draft_floor, len(prompts[0]) - 2048)
         return out, first, end
