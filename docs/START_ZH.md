@@ -1,4 +1,4 @@
-# QALT 2.0.0 快速上手
+# QALT 2.1.0 快速上手
 
 [English](../README.md) · [한국어](../README_KO.md) · [日本語](START_JA.md)
 
@@ -6,7 +6,7 @@
 
 ## Windows · RTX 5090 Laptop
 
-请安装 64 位 Python 3.13、py 启动器和兼容 CUDA 13 的显卡驱动，并预留 25 GB 磁盘空间。将 [v2.0.0](https://github.com/kea9997/QALT/releases/download/v2.0.0/QALT-v2.0.0.zip) 压缩包解压到可写目录，双击 `qalt-start.cmd`。首次启动会创建独立的虚拟环境。请先阅读[社区版 NVFP4 模型](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored)和[草稿模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)的使用条款，再确认下载约 19.3 GB 的文件。
+请安装 64 位 Python 3.13、py 启动器和兼容 CUDA 13 的显卡驱动，并预留 25 GB 磁盘空间。将 [v2.1.0](https://github.com/kea9997/QALT/releases/download/v2.1.0/QALT-v2.1.0.zip) 压缩包解压到可写目录，双击 `qalt-start.cmd`。首次启动会创建独立的虚拟环境。请先阅读[社区版 NVFP4 模型](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored)和[草稿模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)的使用条款，再确认下载约 19.3 GB 的文件。
 
 ## Linux · RTX 3090
 

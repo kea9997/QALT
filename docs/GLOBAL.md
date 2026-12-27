@@ -1,8 +1,8 @@
-# QALT 2.0.0
+# QALT 2.1.0
 
 [Installation](../README.md) · [한국어](../README_KO.md) · [Demo](assets/demo.mp4) · [Previous releases](https://github.com/kea9997/QALT/releases)
 
-Extract the [v2.0.0 source kit](https://github.com/kea9997/QALT/releases/download/v2.0.0/QALT-v2.0.0.zip) in a new writable directory. The published 1.x kit does not contain the new launcher. Leave existing services on their original ports until you are ready to switch.
+Extract the [v2.1.0 source kit](https://github.com/kea9997/QALT/releases/download/v2.1.0/QALT-v2.1.0.zip) in a new writable directory. The published 1.x kit does not contain the new launcher. Leave existing services on their original ports until you are ready to switch.
 
 ## Startup
 
@@ -44,6 +44,8 @@ python -m glimmer.pool --port 18090 --workers 18091 18092
 ```
 
 ## Measurements
+
+[QALT 2.1 on one RTX 5090 Laptop](Glimmer-2.1.md) covers uncached time to first token and two simultaneous requests against Basalt 0.11.0. The results below cover the earlier 2.0 launcher and Linux pool.
 
 The new short suite uses one warm-up plus four fixed prompts in English. Each timed request uses temperature 0, low reasoning effort and a cap of 256 generated tokens. The browser sends requests sequentially to the selected dashboard worker. Use the CLI against the pool for concurrent requests.
 

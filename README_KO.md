@@ -2,16 +2,27 @@
 
 [English](README.md) · [日本語](docs/START_JA.md) · [简体中文](docs/START_ZH.md) · [상세 설정과 이전 측정 결과](REFERENCE_KO.md) · [MIT](LICENSE)
 
-**24GB GPU 한 장에서 Muse Glimmer 1.5 30B를 실행합니다.** 2.0.0에 Windows 시작 프로그램, Linux RTX 3090 자동 부하분산, 브라우저 속도 측정을 추가했습니다.
+**24GB GPU 한 장에서 Muse Glimmer 1.5 30B를 실행합니다.** QALT 2.1.0은 RTX 5090 Laptop 한 장에서 독립적인 두 대화의 응답을 함께 생성할 수 있습니다.
 
 [![QALT 대시보드에서 짧은 요청 4개를 측정한 예](docs/assets/benchmark.png)](docs/assets/demo.mp4)
 
-[**v2.0.0 다운로드**](https://github.com/kea9997/QALT/releases/download/v2.0.0/QALT-v2.0.0.zip) · [30초 시연 영상](docs/assets/demo.mp4) · [GPU 실측 공유](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [GitHub에서 스타 주기](https://github.com/kea9997/QALT)
+[**v2.1.0 다운로드**](https://github.com/kea9997/QALT/releases/download/v2.1.0/QALT-v2.1.0.zip) · [30초 시연 영상](docs/assets/demo.mp4) · [GPU 실측 공유](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [GitHub에서 스타 주기](https://github.com/kea9997/QALT)
+
+## 2.1에서 달라진 점
+
+RTX 5090 Laptop 한 장에서 캐시 없이 4,015~31,007토큰의 운송 기록을 읽었을 때 Basalt 0.11.0보다 **첫 토큰 대기 시간이 6.3~11.7% 짧았습니다.** 두 엔진 모두 운송장 번호를 9회 전부 맞혔습니다.
+
+| 동시 요청 2건 | Basalt 0.11.0 | QALT 2.1 | 처리량 증가 |
+|---|---:|---:|---:|
+| 짧은 입력 | 138.5 tok/s | **173.6 tok/s** | +25.3% |
+| 긴 입력 | 111.7 tok/s | **132.7 tok/s** | +18.7% |
+
+두 요청이 각각 256토큰을 생성할 때까지 입력 처리를 포함한 합산 속도입니다. 같은 입력 토큰, NVFP4 모델, 기본 DFlash 2, 262,144토큰 설정에서 워밍업 후 3회 중앙값을 비교했습니다. 동시 검증은 조건을 만족하는 그리디 텍스트 대화에 적용됩니다. 도구 호출, 샘플링 요청, VRAM 여유가 부족한 경우에는 순서대로 처리합니다. [측정 방법과 제한](docs/Glimmer-2.1.md) · [실측 원본](docs/glimmer-2.1.jsonl)
 
 ## Windows · RTX 5090 Laptop 24GB
 
 1. Windows용 64비트 Python 3.13과 py 런처, CUDA 13 호환 드라이버를 준비하세요. 여유 디스크 25GB가 필요합니다.
-2. [2.0.0 ZIP 파일](https://github.com/kea9997/QALT/releases/download/v2.0.0/QALT-v2.0.0.zip)을 쓰기 가능한 폴더에 풀고 **`qalt-start.cmd`**를 더블클릭하세요. 첫 실행 시 GPU 0을 확인하고 전용 가상환경에 필요한 패키지를 설치합니다.
+2. [2.1.0 ZIP 파일](https://github.com/kea9997/QALT/releases/download/v2.1.0/QALT-v2.1.0.zip)을 쓰기 가능한 폴더에 풀고 **`qalt-start.cmd`**를 더블클릭하세요. 첫 실행 시 GPU 0을 확인하고 전용 가상환경에 필요한 패키지를 설치합니다.
 3. [기본 모델](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored)과 [드래프터](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)의 이용 조건을 확인한 후 다운로드를 승인하세요. 기본 모델은 커뮤니티의 무검열 변형이며 파일 크기는 합계 약 19.3GB입니다.
 4. [대시보드](http://127.0.0.1:8089/)에서 대화를 시작하세요. 첫 요청에 가중치를 불러옵니다. 실행 중에는 터미널을 열어 두세요.
 

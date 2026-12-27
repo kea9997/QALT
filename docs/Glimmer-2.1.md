@@ -1,8 +1,8 @@
-# QALT 2.1 development measurements on one RTX 5090 Laptop
+# QALT 2.1.0 measurements on one RTX 5090 Laptop
 
 ## Setup
 
-On 2026-12-28 KST the G16 ran one resident engine at a time on Windows with a 24 GB RTX 5090 Laptop GPU. The benchmark compares the NVFP4 path on this development branch with the [official Basalt 0.11.0 Windows x64 release](https://github.com/jesdga95/basalt/releases/tag/v0.11.0). The downloaded archive matched GitHub's SHA-256 digest `9858b53058cb57808cb44b49049cc90360767dee3efe430eceeefa06fdb1db65`.
+On 2026-12-28 KST the G16 ran one resident engine at a time on Windows with a 24 GB RTX 5090 Laptop GPU. The benchmark compares the NVFP4 path in the 2.1 release candidate (commit `0d168aa`) with the [official Basalt 0.11.0 Windows x64 release](https://github.com/jesdga95/basalt/releases/tag/v0.11.0). The downloaded archive matched GitHub's SHA-256 digest `9858b53058cb57808cb44b49049cc90360767dee3efe430eceeefa06fdb1db65`.
 
 Both engines used the pinned Bzzimmy Muse Glimmer 1.5 30B NVFP4 Uncensored weights and stock Meta DFlash 2 assistant. Basalt read the existing [verified pack](G16.md) with NVFP4 KV and two running slots. QALT kept its usual BF16 local ring and NVFP4 global KV. Each used a 262,144-token context setting, low reasoning effort, greedy selection, common stop IDs, the same rendered token IDs and no prompt reuse. Model loading, tokenization and one full warm-up round are excluded. Results are medians of three subsequent passes. Laptop power and clocks varied.
 
@@ -37,7 +37,7 @@ The NVFP4 local API waits up to 4 ms for a second eligible chat. One CUDA owner 
 
 The second slot is allocated lazily, from 8,192 to 65,536 tokens according to available VRAM. The primary context is unchanged. Cold loads, incompatible settings, explicit stop sequences, sampled requests, tool calls, images, multi-turn histories, constrained numeric answers and insufficient room use the regular queue. No prompt is shortened to fit. Use `--no-pair-decode` with `glimmer.local_api` to disable coalescing.
 
-For long prompts, CUDA graph keys include the live prefix rounded up in 32,768-token buckets. Global KV panel construction skips unused capacity. Four adjacent FP4 tiles now write contiguous 128-byte segments. Randomized GPU checks of both restore kernels matched the previous layouts byte for byte on five projection shapes. The short timing differences against 2.0 on single requests were mixed. The clearest change from 2.0 is the time the second simultaneous request spends waiting.
+For long prompts, CUDA graph keys include the live prefix rounded up in 32,768-token buckets. Global KV panel construction skips unused capacity. Four adjacent FP4 tiles now write contiguous 128-byte segments. Randomized GPU checks of both restore kernels matched the previous layouts byte for byte on five projection shapes. Single-request differences against 2.0 were small and mixed. The clearest change from 2.0 is the time the second simultaneous request spends waiting.
 
 ## Reproduction
 
