@@ -1,4 +1,4 @@
-# QALT 2.3 development measurements
+# QALT 2.3.0 · Continuous batching measurements
 
 ## Continuous batching and chunked prefill
 

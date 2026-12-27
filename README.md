@@ -2,13 +2,26 @@
 
 [한국어](README_KO.md) · [日本語](docs/START_JA.md) · [简体中文](docs/START_ZH.md) · [Benchmarks](docs/GLOBAL.md#measurements) · [Advanced models](REFERENCE.md) · [MIT](LICENSE)
 
-**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** QALT 2.2.0 can decode two independent chats together, including tool calls and sampling on a single RTX 5090 Laptop GPU. Use an OpenAI-compatible client or the local dashboard.
+**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** On an RTX 5090 Laptop, QALT 2.3.0 can start a queued chat as soon as either of two running chats finishes. Use an OpenAI-compatible client or the local dashboard.
 
 [![QALT 2.0 with two RTX 3090s. Short-suite throughput at concurrency 1 and 2.](docs/assets/global.png)](docs/GLOBAL.md)
 
-[**Download v2.2.0**](https://github.com/kea9997/QALT/releases/download/v2.2.0/QALT-v2.2.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
+[**Download v2.3.0**](https://github.com/kea9997/QALT/releases/download/v2.3.0/QALT-v2.3.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
 
-## New in 2.2 · Concurrent tool calls and sampling
+## New in 2.3 · Continuous batching and chunked prefill
+
+QALT can advance one chat while reading a long prompt for another. In a test with a 16,206-token prompt followed by a short request, the short request received its first model token at **0.059 s** with QALT and 3.540 s with Basalt. The short answer finished at 4.562 s and 4.700 s respectively.
+
+| Workload | Basalt 0.11.0 | QALT 2.3 | Throughput gain |
+|---|---:|---:|---:|
+| Four requests with different output lengths | 143.78 tok/s | **165.18 tok/s** | +14.9% |
+| Four requests with 128 output tokens each | 162.28 tok/s | **191.85 tok/s** | +18.2% |
+| Long prompt followed by a short request | 53.20 tok/s | **54.59 tok/s** | +2.6% |
+| Long prompt third in a queue of four | 76.15 tok/s | **83.53 tok/s** | +9.7% |
+
+Aggregate throughput includes prompt processing and queue time. Medians of three warm runs per workload on one RTX 5090 Laptop, using the same NVFP4 weights, stock Meta DFlash 2, greedy settings, token IDs and output counts. Both engines used two slots. Basalt used native pipes and QALT ran in process. Individual request latency can increase. [Reproduce the comparison](docs/Glimmer-2.3.md) · [Raw records](docs/glimmer-2.3.jsonl)
+
+## 2.2 · Concurrent tool calls and sampling
 
 On one RTX 5090 Laptop, two sampled chats finished in **2.917 s** together versus 3.659 s in sequence. With one sampled chat and one tool request, the tool response arrived after **0.617 s** while the longer chat continued.
 
@@ -41,7 +54,7 @@ Aggregate rates include prefill and 256 generated tokens per request. Medians of
 
 ### Windows
 
-Extract the [**2.2.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.2.0/QALT-v2.2.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
+Extract the [**2.3.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.3.0/QALT-v2.3.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
 
 1. Double-click **`qalt-start.cmd`**. It checks GPU 0 and installs pinned dependencies in the local virtual environment.
 2. Review the [target model](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) and [assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) terms before confirming the 19.3 GB download. QALT verifies downloaded files. The default target is a community uncensored variant.

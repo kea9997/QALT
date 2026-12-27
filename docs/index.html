@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QALT 2.2.0 · Run Glimmer 30B on a 24 GB GPU</title>
+<title>QALT 2.3.0 · Run Glimmer 30B on a 24 GB GPU</title>
 <meta name="description" content="Run Muse Glimmer locally on Windows or Linux. One API, automatic GPU routing and a built-in speed check.">
 <link rel="canonical" href="https://kea9997.github.io/QALT/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://kea9997.github.io/QALT/">
-<meta property="og:title" content="QALT 2.2.0 · Run Glimmer 30B on a 24 GB GPU">
+<meta property="og:title" content="QALT 2.3.0 · Run Glimmer 30B on a 24 GB GPU">
 <meta property="og:description" content="Run Muse Glimmer locally on Windows or Linux. One API, automatic GPU routing and a built-in speed check.">
 <meta property="og:image" content="https://kea9997.github.io/QALT/assets/global.png">
 <meta property="og:image:width" content="1200">
@@ -18,9 +18,9 @@
 <meta name="twitter:image" content="https://kea9997.github.io/QALT/assets/global.png">
 <meta name="theme-color" content="#07050c">
 <link rel="icon" href="assets/qalt.svg?v=magenta1" type="image/svg+xml">
-<link rel="stylesheet" href="site.css?v=2.2.0">
+<link rel="stylesheet" href="site.css?v=2.3.0">
 <script src="results.js?v=256k-8eb65f7" defer></script>
-<script src="site.js?v=2.2.0" defer></script>
+<script src="site.js?v=2.3.0" defer></script>
 </head>
 <body>
 <header><nav class="wrap" aria-label="Main">
@@ -37,10 +37,10 @@
 <main id="home">
 <section class="wrap hero">
 <div>
-<a class="version" href="https://github.com/kea9997/QALT/releases/tag/v2.2.0"><span>v2.2.0</span> <b data-ko="정식 릴리스 노트 ↗">Release notes ↗</b></a>
+<a class="version" href="https://github.com/kea9997/QALT/releases/tag/v2.3.0"><span>v2.3.0</span> <b data-ko="정식 릴리스 노트 ↗">Release notes ↗</b></a>
 <h1><span data-ko="24GB GPU로">Glimmer 30B.</span><br><em data-ko="Glimmer 30B.">One 24 GB GPU.</em></h1>
 <p data-ko="Windows와 Linux에서 내 GPU로 실행하세요. RTX 3090 두 장을 쓰면 하나의 API가 빈 GPU에 요청을 보냅니다.">Run locally on Windows or Linux. Add a second RTX 3090 and QALT sends each request to an available GPU through one API.</p>
-<div class="actions"><a class="cta" href="https://github.com/kea9997/QALT/releases/download/v2.2.0/QALT-v2.2.0.zip" data-ko="v2.2.0 다운로드 ↓">Download v2.2.0 ↓</a><a href="#setup" data-ko="설치 안내">Setup</a><a href="#live" data-ko="실측 영상 ↓">Watch the test ↓</a></div>
+<div class="actions"><a class="cta" href="https://github.com/kea9997/QALT/releases/download/v2.3.0/QALT-v2.3.0.zip" data-ko="v2.3.0 다운로드 ↓">Download v2.3.0 ↓</a><a href="#setup" data-ko="설치 안내">Setup</a><a href="#live" data-ko="실측 영상 ↓">Watch the test ↓</a></div>
 </div>
 <figure class="poolchart">
  <div class="pooltitle">2 × RTX 3090 &nbsp; / &nbsp; GLIMMER INT4</div>
@@ -93,10 +93,12 @@ python -m glimmer.launch</code></pre>
 <section id="results" class="wrap block">
 <div class="eyebrow" data-ko="02 / 실측 결과">02 / BENCHMARKS</div>
 <h2 data-ko="입력 길이와 작업에 따른 속도">Compare inference speeds.</h2>
+<p data-ko="QALT 2.3은 긴 입력을 나눠 읽으면서 다른 요청의 답변도 생성합니다. RTX 5090 Laptop 한 장에서 두 슬롯을 사용한 네 가지 실험에서 Basalt 0.11.0보다 합산 처리량이 2.6~18.2% 높았습니다.">QALT 2.3 advances one chat while reading long prompts for another. Across four two-slot workloads on one RTX 5090 Laptop, aggregate throughput was 2.6–18.2% higher than Basalt 0.11.0.</p>
+<a class="more" href="https://github.com/kea9997/QALT/blob/v2.3.0/docs/Glimmer-2.3.md" data-ko="2.3 연속 배칭 실측과 원자료 ↗">2.3 continuous batching results and data ↗</a>
 <p data-ko="QALT 2.2는 도구 호출과 샘플링 요청을 함께 처리합니다. RTX 5090 Laptop 한 장에서 샘플링 요청 두 건을 순차 처리할 때보다 처리량이 25.5% 증가했습니다.">QALT 2.2 pairs tool calls and sampled chats. Two sampled chats on one RTX 5090 Laptop delivered 25.5% more throughput than sequential requests on the same build.</p>
-<a class="more" href="https://github.com/kea9997/QALT/blob/v2.2.0/docs/paired-sampling.md" data-ko="2.2 동시 처리 측정 결과 ↗">2.2 concurrency results ↗</a>
+<a class="more" href="https://github.com/kea9997/QALT/blob/v2.3.0/docs/paired-sampling.md" data-ko="2.2 동시 처리 측정 결과 ↗">2.2 concurrency results ↗</a>
 <p data-ko="RTX 5090 Laptop 한 장에서 Basalt 0.11.0과 비교했습니다. QALT 2.1은 장문 첫 토큰 대기 시간을 6.3~11.7% 줄였고 동시 요청 두 건의 합산 처리량은 18.7~25.3% 높았습니다.">On one RTX 5090 Laptop, QALT 2.1 cut time to first token by 6.3–11.7% on long prompts and delivered 18.7–25.3% higher throughput on two simultaneous requests compared with Basalt 0.11.0.</p>
-<a class="more" href="https://github.com/kea9997/QALT/blob/v2.2.0/docs/Glimmer-2.1.md" data-ko="2.1 측정 조건과 원자료 ↗">2.1 test setup and raw results ↗</a>
+<a class="more" href="https://github.com/kea9997/QALT/blob/v2.3.0/docs/Glimmer-2.1.md" data-ko="2.1 측정 조건과 원자료 ↗">2.1 test setup and raw results ↗</a>
 <label class="suite"><span data-ko="측정 항목">Benchmark</span>
 <select id="suite">
 <option value="parity" data-ko="Glimmer · RTX 3090과 RTX 5090 Laptop 비교">Glimmer · RTX 3090 vs RTX 5090 Laptop</option>
@@ -157,7 +159,7 @@ python -m glimmer.launch</code></pre>
 </main>
 <footer><div class="wrap"><a class="brand" href="#home"><img src="assets/qalt.svg?v=magenta1" width="30" height="30" alt=""><span>QALT</span></a>
 <a href="https://github.com/kea9997/QALT/blob/main/LICENSE">MIT</a>
-<a href="https://github.com/kea9997/QALT/releases/download/v2.2.0/QALT-v2.2.0.zip" data-ko="v2.2.0 다운로드 ↓">Download v2.2.0 ↓</a>
+<a href="https://github.com/kea9997/QALT/releases/download/v2.3.0/QALT-v2.3.0.zip" data-ko="v2.3.0 다운로드 ↓">Download v2.3.0 ↓</a>
 <a href="https://github.com/kea9997/QALT/releases" data-ko="전체 릴리스 ↗">Releases ↗</a>
 <a href="https://github.com/kea9997/QALT/issues">Issues ↗</a>
 </div></footer>

@@ -2,13 +2,26 @@
 
 [English](README.md) · [日本語](docs/START_JA.md) · [简体中文](docs/START_ZH.md) · [상세 설정과 이전 측정 결과](REFERENCE_KO.md) · [MIT](LICENSE)
 
-**24GB GPU 한 장에서 Muse Glimmer 1.5 30B를 실행합니다.** QALT 2.2.0은 RTX 5090 Laptop 한 장에서 도구 호출과 샘플링을 포함한 두 요청을 함께 처리합니다.
+**24GB GPU 한 장에서 Muse Glimmer 1.5 30B를 실행합니다.** QALT 2.3.0은 RTX 5090 Laptop 한 장에서 두 요청을 함께 처리하고, 하나가 끝나면 바로 다음 요청을 받습니다.
 
 [![QALT 대시보드에서 짧은 요청 4개를 측정한 예](docs/assets/benchmark.png)](docs/assets/demo.mp4)
 
-[**v2.2.0 다운로드**](https://github.com/kea9997/QALT/releases/download/v2.2.0/QALT-v2.2.0.zip) · [30초 시연 영상](docs/assets/demo.mp4) · [GPU 실측 공유](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [GitHub에서 스타 주기](https://github.com/kea9997/QALT)
+[**v2.3.0 다운로드**](https://github.com/kea9997/QALT/releases/download/v2.3.0/QALT-v2.3.0.zip) · [30초 시연 영상](docs/assets/demo.mp4) · [GPU 실측 공유](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [GitHub에서 스타 주기](https://github.com/kea9997/QALT)
 
-## 2.2에서 달라진 점 · 도구 호출과 샘플링 동시 처리
+## 2.3에서 달라진 점 · 연속 배칭과 프리필 분할
+
+긴 입력을 읽는 중에도 다른 대화의 답변을 생성합니다. 16,206토큰 입력과 짧은 요청을 함께 보낸 실험에서 짧은 요청의 첫 모델 토큰은 QALT에서 **0.059초**, Basalt에서 3.540초에 나왔습니다. 짧은 답변을 끝까지 받는 데는 각각 4.562초와 4.700초가 걸렸습니다.
+
+| 요청 구성 | Basalt 0.11.0 | QALT 2.3 | 처리량 증가 |
+|---|---:|---:|---:|
+| 출력 길이가 다른 4건 | 143.78 tok/s | **165.18 tok/s** | +14.9% |
+| 각각 128토큰을 생성하는 4건 | 162.28 tok/s | **191.85 tok/s** | +18.2% |
+| 긴 입력 다음에 짧은 요청 | 53.20 tok/s | **54.59 tok/s** | +2.6% |
+| 4건 중 세 번째에 긴 입력 | 76.15 tok/s | **83.53 tok/s** | +9.7% |
+
+입력 처리와 대기를 포함한 합산 처리량입니다. RTX 5090 Laptop 한 장에서 동일한 NVFP4 가중치, 기본 Meta DFlash 2, 그리디 설정, 입력 토큰과 출력량으로 예열 후 3회 측정한 중앙값입니다. 두 엔진 모두 슬롯 2개를 사용했습니다. Basalt는 파이프 통신을 포함했고 QALT는 프로세스 내부에서 측정했습니다. 일부 개별 요청은 더 오래 걸릴 수 있습니다. [측정 조건과 재현 방법](docs/Glimmer-2.3.md) · [측정 원자료](docs/glimmer-2.3.jsonl)
+
+## 2.2 · 도구 호출과 샘플링 동시 처리
 
 RTX 5090 Laptop 한 장에서 샘플링 요청 두 건의 총 처리 시간이 3.659초에서 **2.917초**로 줄었습니다. 긴 답변과 도구 호출을 함께 보냈을 때는 도구 결과가 **0.617초** 만에 먼저 도착했습니다.
 
@@ -34,7 +47,7 @@ RTX 5090 Laptop 한 장에서 캐시 없이 4,015~31,007토큰의 운송 기록�
 ## Windows · RTX 5090 Laptop 24GB
 
 1. Windows용 64비트 Python 3.13과 py 런처, CUDA 13 호환 드라이버를 준비하세요. 여유 디스크 25GB가 필요합니다.
-2. [2.2.0 ZIP 파일](https://github.com/kea9997/QALT/releases/download/v2.2.0/QALT-v2.2.0.zip)을 쓰기 가능한 폴더에 풀고 **`qalt-start.cmd`**를 더블클릭하세요. 첫 실행 시 GPU 0을 확인하고 전용 가상환경에 필요한 패키지를 설치합니다.
+2. [2.3.0 ZIP 파일](https://github.com/kea9997/QALT/releases/download/v2.3.0/QALT-v2.3.0.zip)을 쓰기 가능한 폴더에 풀고 **`qalt-start.cmd`**를 더블클릭하세요. 첫 실행 시 GPU 0을 확인하고 전용 가상환경에 필요한 패키지를 설치합니다.
 3. [기본 모델](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored)과 [드래프터](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)의 이용 조건을 확인한 후 다운로드를 승인하세요. 기본 모델은 커뮤니티의 무검열 변형이며 파일 크기는 합계 약 19.3GB입니다.
 4. [대시보드](http://127.0.0.1:8089/)에서 대화를 시작하세요. 첫 요청에 가중치를 불러옵니다. 실행 중에는 터미널을 열어 두세요.
 
