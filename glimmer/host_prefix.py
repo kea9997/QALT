@@ -1,7 +1,9 @@
 """Volatile engine-local KV snapshots for interrupted and edited conversations."""
 
 import ctypes as C
+import hashlib
 import os
+import secrets
 import sys
 from collections import deque
 from dataclasses import dataclass
@@ -9,8 +11,33 @@ from dataclasses import dataclass
 import numpy as np
 
 MIN_TOKENS = 16384
+SESSION_MIN_TOKENS = 2048
 MAX_BYTES = 1280 << 20
 DEFAULT_BUDGET_MIB = 4096
+_SESSION_SECRET = secrets.token_bytes(32)
+
+
+def session_digest(session):
+    """Process-local cache namespace. The caller owns label normalization."""
+    if not isinstance(session, str):
+        raise TypeError("Expected a session string")
+    if not session:
+        return b""
+    return hashlib.blake2b(
+        session.encode("utf-8"), key=_SESSION_SECRET, digest_size=32
+    ).digest()
+
+
+def prefix_backed(engine):
+    """An idle lane may have returned its physical pages to the driver."""
+    count = len(engine.previous)
+    if count > getattr(engine, "ctx", count):
+        return False
+    pages = getattr(engine, "paged_kv", None)
+    rings = getattr(engine, "rings", None)
+    return (pages is None or pages.capacity >= count) and (
+        rings is None or rings.mapped_bytes > 0
+    )
 
 
 def reusable(previous, prompt, written, cap, draft_floor):
@@ -39,17 +66,29 @@ def enough_memory(size):
     )
 
 
-def regions(engine, count):
+def regions(engine, count, *, draft_floor=None):
     for layer in engine.layers:
         if layer.local:
-            yield layer.kv, layer.cap * 1024
+            rows = layer.cap if draft_floor is None else min(count, layer.cap)
+            yield layer.kv, rows * 1024
         else:
             # Global packed data and scale planes have different strides.
             yield layer.kv, count * 256
             yield C.c_void_p(layer.kv.value + layer.cap * 256), count * 32
     if engine.draft is not None:
         for layer in engine.draft.layers:
-            yield layer.cache, layer.cap * 4096
+            if draft_floor is None or count - draft_floor >= layer.cap:
+                yield layer.cache, layer.cap * 4096
+                continue
+            # DFlash only commits a trailing window. Do not archive unused
+            # rows of a reassigned lane under a different session's key.
+            start = draft_floor % layer.cap
+            rows = count - draft_floor
+            first = min(rows, layer.cap - start)
+            if first > 0:
+                yield C.c_void_p(layer.cache.value + start * 4096), first * 4096
+            if rows > first:
+                yield layer.cache, (rows - first) * 4096
 
 
 def layout_signature(engine):
@@ -81,6 +120,8 @@ class Snapshot:
     blocks: list
     size: int
     from_sleep: bool = False
+    session_key: bytes = b""
+    compact_rings: bool = False
 
 
 class HostPrefix:
@@ -123,19 +164,24 @@ class HostPrefix:
         self.slots = kept
         self.used_bytes = used
 
-    def _archive_live(self, engine, *, min_tokens=MIN_TOKENS, from_sleep=False):
+    def _archive_live(self, engine, *, min_tokens=None, from_sleep=False):
         count = len(engine.previous)
+        key = getattr(engine, "_session_key", b"")
+        if min_tokens is None:
+            min_tokens = SESSION_MIN_TOKENS if key else MIN_TOKENS
         if (
             self.budget_bytes == 0
             or count < min_tokens
             or engine.previous_draft is not engine.draft
+            or not prefix_backed(engine)
         ):
             return 0
         sig = layout_signature(engine)
         # Avoid re-archiving an exact duplicate already in RAM.
         for idx, slot in enumerate(self.slots):
             if (
-                slot.layout == sig
+                slot.session_key == key
+                and slot.layout == sig
                 and slot.tokens == engine.previous
                 and slot.written == engine.written
                 and slot.floor == engine.draft_floor
@@ -144,7 +190,10 @@ class HostPrefix:
                 del self.slots[idx]
                 self.slots.append(slot)
                 return 0
-        spans = list(regions(engine, count))
+        compact = getattr(engine, "_session_rings", False)
+        spans = list(
+            regions(engine, count, draft_floor=engine.draft_floor if compact else None)
+        )
         size = sum(n for _, n in spans)
         if size > self.budget_bytes or not enough_memory(size):
             return 0
@@ -165,6 +214,8 @@ class HostPrefix:
             blocks,
             size,
             from_sleep=from_sleep,
+            session_key=key,
+            compact_rings=compact,
         )
         self.slots.append(snap)
         self.used_bytes += size
@@ -172,16 +223,33 @@ class HostPrefix:
 
     def archive_for_sleep(self, engine, min_tokens=1024):
         """Persist the live KV prefix into RAM before closing an engine for sleep."""
+        if getattr(engine, "_session_key", b""):
+            min_tokens = max(SESSION_MIN_TOKENS, min_tokens)
         return self._archive_live(engine, min_tokens=min_tokens, from_sleep=True)
 
+    def archive_for_switch(self, engine):
+        """Retain the outgoing prefix within the same bounded host LRU."""
+        return self._archive_live(engine)
+
     def swap(self, engine, prompt, cached):
+        rings = getattr(engine, "rings", None)
+        if rings is not None and not rings.mapped_bytes:
+            return 0, None, 0
+        # Check before ensure() can remap a lost part of the outgoing prefix.
+        archive = not cached and bool(engine.previous) and prefix_backed(engine)
         self._drop_mismatched(engine)
-        min_hit = max(MIN_TOKENS, cached + 4096)
+        key = getattr(engine, "_session_key", b"")
+        minimum = SESSION_MIN_TOKENS if key else MIN_TOKENS
+        min_hit = max(minimum, cached + 4096) if cached else minimum
         cap = engine.layers[0].cap
         best_idx = None
         best_hit = 0
         for idx, slot in enumerate(self.slots):
-            slot_min = 1024 if (slot.from_sleep and cached == 0) else min_hit
+            if slot.session_key != key or len(slot.tokens) > getattr(
+                engine, "ctx", len(slot.tokens)
+            ):
+                continue
+            slot_min = 1024 if (slot.from_sleep and not key and not cached) else min_hit
             if min(len(prompt) - 1, len(slot.tokens)) < slot_min:
                 continue
             hit = reusable(slot.tokens, prompt, slot.written, cap, slot.floor)
@@ -191,7 +259,13 @@ class HostPrefix:
                 best_idx = idx
         if best_idx is not None:
             chosen = self.slots[best_idx]
-            spans = list(regions(engine, len(chosen.tokens)))
+            spans = list(
+                regions(
+                    engine,
+                    len(chosen.tokens),
+                    draft_floor=chosen.floor if chosen.compact_rings else None,
+                )
+            )
             valid = len(spans) == len(chosen.blocks) and all(
                 _block_size_matches(block, span_len)
                 for (_, span_len), block in zip(spans, chosen.blocks)
@@ -209,7 +283,7 @@ class HostPrefix:
             if not valid:
                 return cached, None, 0
             # Archive the displaced live GPU prefix if eligible before overwriting GPU KV.
-            if cached == 0:
+            if archive:
                 self._archive_live(engine)
             # Invalidate the live prefix before the first destructive GPU write.
             if getattr(engine, "edit_cache", None) is not None:

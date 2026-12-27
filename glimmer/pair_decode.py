@@ -43,6 +43,7 @@ class LaneRequest:
     sampling: object = None
     tools: bool = False
     stop_when: object = None
+    session: str = ""
 
 
 class PairDecoder:
@@ -145,6 +146,7 @@ class PairDecoder:
         d.control = g.alloc(8)
         d.initial = g.pinned(2, np.int32)
         b.edit_cache = b.host_prefix = b.block_kv = b.pair_decoder = None
+        b.clear_prefix()
         self.slots += (b,)
         return True
 
@@ -159,6 +161,8 @@ class PairDecoder:
         for b in reversed(self.slots[1:]):
             b.paged_kv.ensure(0, shrink=True)
             b.rings.trim()
+            if hasattr(b, "_clear_active"):
+                b._clear_active()
             if a.g.free_memory() >= minimum:
                 break
 
@@ -181,9 +185,12 @@ class PairDecoder:
             if rings:
                 rings.map()
             pages.ensure(tokens, shrink=index != 0 and pages.capacity > tokens + 16384)
+            if len(getattr(lane, "previous", ())) > pages.capacity:
+                lane._clear_active()
         except MemoryError:
             if rings:
                 rings.trim()
+                lane._clear_active()
             return False
         return True
 
@@ -193,6 +200,8 @@ class PairDecoder:
         self.reclaim(lengths[0])
         idle = list(self.slots[len(lengths) :])
         for i, n in enumerate(lengths):
+            if not n:
+                continue
             if n > self.slots[i].ctx:
                 return False
             # A short primary can be followed by a *longer second* prompt.
@@ -203,6 +212,8 @@ class PairDecoder:
                 peer = idle.pop()
                 peer.paged_kv.ensure(0, shrink=True)
                 peer.rings.trim()
+                if hasattr(peer, "_clear_active"):
+                    peer._clear_active()
         return True
 
     def attention(self, i):
@@ -402,10 +413,13 @@ class PairDecoder:
         on_finish=None,
         refill=None,
         reuse_primary=False,
+        sessions=("", ""),
+        initial_slots=None,
     ):
         """Start up to two lanes and admit more only between complete GPU steps."""
         if any(
-            len(v) != 2 for v in (prompts, limits, concise, sampling, tools, stop_when)
+            len(v) != 2
+            for v in (prompts, limits, concise, sampling, tools, stop_when, sessions)
         ):
             raise ValueError("Expected options for both slots")
 
@@ -421,25 +435,35 @@ class PairDecoder:
 
         initial = [
             LaneRequest(*args)
-            for args in zip(prompts, limits, concise, sampling, tools, stop_when)
+            for args in zip(
+                prompts, limits, concise, sampling, tools, stop_when, sessions
+            )
         ]
         solo = prompts[1] is None and refill is not None
         if solo:
             initial.pop()
-        for i, req in enumerate(initial):
+        indices = (
+            tuple(range(len(initial)))
+            if initial_slots is None
+            else tuple(initial_slots)
+        )
+        if (
+            len(indices) != len(initial)
+            or len(set(indices)) != len(indices)
+            or any(i < 0 or i >= len(self.slots) for i in indices)
+        ):
+            raise ValueError("Invalid initial slot assignment")
+        initial = dict(zip(indices, initial))
+        lengths = [0] * (max(indices) + 1)
+        for i, req in initial.items():
             validate(i, req)
+            lengths[i] = len(req.ids) + req.limit + 15
         if sampling[0] is not None and sampling[0] is sampling[1]:
             raise ValueError("Each slot needs an independent sampler")
-        # Direct generate() callers (including bench_concurrent) do not
-        # necessarily perform the server's optional pre-admission check.
-        if not self.reserve_batch([len(req.ids) + req.limit + 15 for req in initial]):
+        if not self.reserve_batch(lengths):
             raise MemoryError("Insufficient memory for the initial requests")
-        prompts, limits, sampling, stop_when = map(
-            list, (prompts, limits, sampling, stop_when)
-        )
         nslots = getattr(self, "max_slots", 2)
-        for arr in (prompts, limits, sampling, stop_when):
-            arr.extend([None] * (nslots - 2))
+        prompts, limits, sampling, stop_when = ([None] * nslots for _ in range(4))
         self.sample_mask = 0
         self.errors = [None] * nslots
         self.widths = [None] * nslots
@@ -456,10 +480,12 @@ class PairDecoder:
         self.starts = [0.0] * nslots
         out = [[] for _ in range(nslots)]
         first = [None] * nslots
-        end = [None] * len(initial) + [0.0] * (nslots - len(initial))
+        end = [None if i in initial else 0.0 for i in range(nslots)]
         guards, budgets = [None] * nslots, [None] * nslots
         excluded = self.slots[0].draft.excluded
         compact = [False] * nslots
+        publish = [False] * nslots
+        quick = [False] * nslots
 
         def back(i, pos):
             arena = getattr(self.slots[i], "paged_kv", None)
@@ -468,6 +494,20 @@ class PairDecoder:
 
         self.compact = False
         start = perf_counter()
+
+        def save_lane(i):
+            # A prefill with limit=1 recorded only the prompt. Publish the
+            # committed decode path before a refill can switch sessions.
+            if not publish[i]:
+                return
+            lane = self.slots[i]
+            if self.errors[i] is not None or not out[i]:
+                lane._clear_active()
+                return
+            lane.previous = tuple(prompts[i]) + tuple(out[i][:-1])
+            lane.previous_draft = lane.draft
+            lane.written = min(lane.ctx, len(lane.previous) + 16)
+            lane.draft_floor = max(lane.draft_floor, len(prompts[i]) - 2048)
 
         def update(i, tokens, width=0):
             budget = budgets[i]
@@ -507,11 +547,17 @@ class PairDecoder:
             if end[i] is None and stop_when[i] is not None and stop_when[i](out[i]):
                 # A guard may require an independent recovery pass.
                 end[i] = perf_counter() - start
-            elif end[i] is not None and on_finish:
-                on_finish(i, out[i], first[i], end[i])
+                if publish[i]:
+                    self.slots[i]._clear_active()
+            elif end[i] is not None:
+                save_lane(i)
+                if on_finish:
+                    on_finish(i, out[i], first[i], end[i])
 
         def reject(i, exc):
             self.errors[i] = exc
+            if publish[i]:
+                self.slots[i]._clear_active()
             end[i] = perf_counter() - start
 
         def fallback(i, row):
@@ -563,6 +609,10 @@ class PairDecoder:
         def admit(i, req, original):
             e = self.slots[i]
             ids, limit = req.ids, req.limit
+            if hasattr(e, "select_session"):
+                e.select_session(req.session)
+            publish[i] = bool(req.session) or (reuse_primary and i == 0 and original)
+            quick[i] = bool(req.tools) or limit <= 64
             prompts[i], limits[i], sampling[i], stop_when[i] = (
                 ids,
                 limit,
@@ -593,33 +643,60 @@ class PairDecoder:
             compact[i] = bool(excluded and excluded.isdisjoint(ids))
             paused = 0.0
 
+            chunk = getattr(e, "chunk", 4608)
+            prefill_tokens = len(ids)
+            if publish[i] and hasattr(e, "prefix_length"):
+                prefill_tokens -= e.prefix_length(ids)
+
+            def service_peers(steps, *, boundary=False):
+                # Bound the time between prefill launches. Grant extra
+                # verification only to short tails and tool requests.
+                nonlocal paused
+                before = perf_counter()
+                left = steps
+                peers = [
+                    j
+                    for j in range(nslots)
+                    if j != i and first[j] is not None and end[j] is None
+                ]
+                peers.sort(key=lambda j: (not quick[j], limits[j] - len(out[j])))
+                for peer in peers:
+                    extra = 0
+                    remaining = limits[peer] - len(out[peer])
+                    if quick[peer] or remaining <= 64:
+                        extra = min(left, 16 if remaining <= 64 else 2)
+                        left -= extra
+                    for _ in range(extra + int(boundary)):
+                        if end[peer] is not None or (
+                            budgets[peer] and budgets[peer].pending
+                        ):
+                            break
+                        advance(peer)
+                        self.chunk_yields[i] += 1
+                if boundary:
+                    paused += perf_counter() - before
+
             def tick():
                 nonlocal paused
                 before = perf_counter()
-                # Only the two initial lanes may nest a new prefill.
-                # Other live lanes can all decode at this safe boundary.
                 if original and i < 2 and end[1 - i] is not None:
                     replace(1 - i)
-                for peer in range(nslots):
-                    if (
-                        peer != i
-                        and first[peer] is not None
-                        and end[peer] is None
-                        and not (budgets[peer] and budgets[peer].pending)
-                    ):
-                        advance(peer)
-                        self.chunk_yields[i] += 1
                 paused += perf_counter() - before
+                service_peers(6 if prefill_tokens > 2 * chunk else 0, boundary=True)
 
             opts = {}
-            if len(ids) > getattr(e, "chunk", 4608):
+            if len(ids) > chunk:
                 opts["on_chunk"] = tick
+            # The prefill MMA shape is unchanged. Adapt the decode work
+            # between chunks, preserving the numerical path of long prompts.
+            if prefill_tokens > 2 * chunk:
+                service_peers(16)
             e.batch_reserve = len(ids) + limit + 15
             try:
                 tokens, stats = e.generate(
                     ids,
                     1,
-                    reuse=(reuse_primary and i == 0 and original),
+                    reuse=publish[i],
                     sampling=sampling[i],
                     tools=req.tools,
                     **opts,
@@ -636,8 +713,10 @@ class PairDecoder:
             if end[i] is None:
                 e.draft.begin_tree(limit - 1)
 
-        order = list(range(len(initial)))
-        if len(order) == 2 and len(prompts[0]) > max(1024, 2 * len(prompts[1])):
+        order = list(indices)
+        if len(order) == 2 and len(initial[order[0]].ids) > max(
+            1024, 2 * len(initial[order[1]].ids)
+        ):
             order.reverse()
         for i in order:
             admit(i, initial[i], True)
@@ -725,15 +804,4 @@ class PairDecoder:
                 update(i, packet[1 : count + 1].tolist(), width)
         g.sync()
         self.active_slots = 0
-        if reuse_primary:
-            # The shared target scratch is transient. Only publish the primary
-            # lane's committed prefix, with a conservative ring overwrite bound.
-            lane = self.slots[0]
-            if self.errors[0] is not None:
-                lane._clear_active()
-            elif out[0]:
-                lane.previous = tuple(prompts[0]) + tuple(out[0][:-1])
-                lane.previous_draft = lane.draft
-                lane.written = min(lane.ctx, len(lane.previous) + 16)
-                lane.draft_floor = max(lane.draft_floor, len(prompts[0]) - 2048)
         return out, first, end

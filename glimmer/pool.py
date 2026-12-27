@@ -274,8 +274,12 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             return self.error(400, "Invalid JSON or model")
         label = self.headers.get("X-QALT-Session", "")
-        if len(label) > 256:
-            return self.error(400, "Session label too long")
+        if (
+            len(label) > 256
+            or len(self.headers.get_all("X-QALT-Session", [])) > 1
+            or (label and not label.isprintable())
+        ):
+            return self.error(400, "Invalid session label")
         session = hashlib.sha256(label.encode()).digest() if label else None
         self.started = False
         try:
@@ -292,6 +296,9 @@ class Handler(BaseHTTPRequestHandler):
     def forward(self, worker, body, session):
         conn = http.client.HTTPConnection(LOCAL, worker.port, timeout=600)
         headers = {"Content-Type": "application/json"}
+        if session:
+            # Keep the client label out of worker traffic.
+            headers["X-QALT-Session"] = session.hex()
         if self.server.worker_auth:
             headers["Authorization"] = self.server.worker_auth
         if self.headers.get("X-QALT-Include-Reasoning") == "1":

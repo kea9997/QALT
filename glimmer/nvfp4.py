@@ -24,7 +24,7 @@ from .guards import (
     check_finite_logits,
     max_repeat_token_limit,
 )
-from .host_prefix import reusable
+from .host_prefix import prefix_backed, reusable, session_digest
 from .number_grammar import NumberGrammar, load_vocabulary
 from .reasoning import DEFAULT_EFFORT, DEFAULT_LIMIT, EFFORTS
 from .selective_prefill import select_prompt_tokens
@@ -650,6 +650,8 @@ class Layer:
 
 class Engine:
     paged_kv = None
+    _session_key = b""
+    _session_rings = False
     decode_options = DecodeOptions(
         adaptive=True, fused_mlp=True, shared_kv=True, native_lookup=True, calibration=0
     )
@@ -977,11 +979,40 @@ class Engine:
         g.sync()
         self.clear_prefix()
 
+    def matches_session(self, label):
+        """Check the current namespace without changing the lane or its LRU."""
+        return self._session_key == session_digest(label)
+
+    def select_session(self, session):
+        """Bind this idle physical lane before a request, including untagged ones."""
+        key = session_digest(session)
+        if key == self._session_key:
+            if self.previous and not prefix_backed(self):
+                self._reset_lane()
+            return
+        host = getattr(self, "host_prefix", None)
+        if host is not None and self.previous:
+            host.archive_for_switch(self)
+        self._reset_lane()
+        self._session_key = key
+        # Even after returning to untagged traffic, only copy committed
+        # ring rows. The unused tail may still contain another owner's KV.
+        self._session_rings = True
+
     def clear_prefix(self):
-        if self.edit_cache is not None:
-            self.edit_cache.windows.clear()
+        """Drop all session namespaces, including dormant host snapshots."""
+        pair = getattr(self, "pair_decoder", None)
+        if pair is not None and pair.slots[0] is self:
+            for peer in pair.slots[1:]:
+                peer.clear_prefix()
         if getattr(self, "host_prefix", None) is not None:
             self.host_prefix.saved = None
+        self._reset_lane()
+        self._session_key = b""
+
+    def _reset_lane(self):
+        if self.edit_cache is not None:
+            self.edit_cache.windows.clear()
         if getattr(self, "block_kv", None) is not None:
             self.block_kv.clear()
         self._clear_active()

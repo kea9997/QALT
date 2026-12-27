@@ -10,9 +10,15 @@ import numpy as np
 
 from glimmer.bench_concurrent import compare
 from glimmer.guards import NonFiniteLogits
-from glimmer.local_api import LocalServer
+from glimmer.local_api import LocalServer, gpu_rows
 from glimmer.nvfp4 import STOP
-from glimmer.pair_api import DeferredMonitor, eligible, try_pair
+from glimmer.pair_api import (
+    DeferredMonitor,
+    eligible,
+    prefer_serial,
+    sticky_order,
+    try_pair,
+)
 from glimmer.pair_decode import LaneRequest, PairDecoder, slot_capacity
 
 
@@ -52,6 +58,97 @@ def fake_pair(nslots=2):
 
 
 class PairTests(unittest.TestCase):
+    def test_windows_metrics_accept_decimal_temperatures(self):
+        with patch(
+            "glimmer.local_api.subprocess.check_output",
+            return_value="2, 56.12, 22523, 24463\n",
+        ):
+            self.assertEqual(
+                list(
+                    gpu_rows("utilization.gpu,temperature.gpu,memory.used,memory.total")
+                ),
+                [(2, 56, 22523, 24463)],
+            )
+
+    def test_prefill_yields_to_short_tail_before_first_long_chunk(self):
+        pair = fake_pair()
+        a, b = pair.slots
+        a.chunk = 1024
+
+        def prefill(ids, limit, **kwargs):
+            self.assertEqual(b.draft.verify_tree.call_count, 5)
+            return [11], {"prefill_s": 0.5}
+
+        a.generate.side_effect = prefill
+        out, first, end = pair.generate([[1] * 4096, [2]], [3, 6])
+        self.assertLess(end[1], first[0])
+        self.assertEqual(pair.chunk_yields, [5, 0])
+        self.assertEqual(out, [[11] * 3, [22] * 6])
+
+    def test_latency_budget_is_bounded_when_peer_has_low_acceptance(self):
+        pair = fake_pair()
+        a, b = pair.slots
+        a.chunk = 1024
+
+        def prefill(ids, limit, on_chunk, **kwargs):
+            self.assertEqual(b.draft.verify_tree.call_count, 16)
+            on_chunk()
+            self.assertEqual(b.draft.verify_tree.call_count, 23)
+            return [11], {"prefill_s": 0.5}
+
+        a.generate.side_effect = prefill
+        out, _, _ = pair.generate([[1] * 4096, [2]], [3, 64])
+        self.assertEqual(list(map(len, out)), [3, 64])
+
+    def test_physical_order_preserves_session_ownership_and_limits(self):
+        pair = fake_pair(4)
+        for i, lane in enumerate(pair.slots):
+            lane.matches_session = lambda label, i=i: label == f"owner{i}"
+            lane.select_session = Mock()
+            lane.draft_floor = 0
+        jobs = [(NS(session_label=f"owner{i}"),) for i in (3, 2)]
+        ready = [([12], 4), ([23], 3)]
+        order = sticky_order(pair, jobs, ready)
+        self.assertEqual(order, (3, 2))
+        out, _, _ = pair.generate(
+            [[12], [23]], [4, 3], sessions=("owner3", "owner2"), initial_slots=order
+        )
+        self.assertEqual(out, [[], [], [33] * 3, [44] * 4])
+        self.assertEqual(pair.slots[3].previous, (12, 44, 44, 44))
+        pair.slots[3].select_session.assert_called_once_with("owner3")
+        pair.slots[2].select_session.assert_called_once_with("owner2")
+        self.assertTrue(pair.slots[2].generate.call_args.kwargs["reuse"])
+        pair.slots[3].ctx = 10
+        self.assertNotIn(3, sticky_order(pair, jobs, ready))
+        with self.assertRaises(ValueError):
+            pair.generate([[12], [23]], [4, 3], initial_slots=(1, 1))
+
+    def test_no_cross_namespace_routing_probe(self):
+        lane = NS(
+            matches_session=lambda s: s == "A", prefix_length=Mock(return_value=8000)
+        )
+        for s in ("", "A", "B"):
+            self.assertFalse(prefer_serial(lane, (NS(session_label=s),), [1]))
+        lane.prefix_length.assert_not_called()
+        lane.matches_session = lambda s: not s
+        self.assertTrue(prefer_serial(lane, (NS(),), [1]))
+
+    def test_single_request_can_resume_from_fourth_lane(self):
+        pair = fake_pair(4)
+        d = pair.slots[3]
+        d.draft_floor = 0
+        d.select_session = Mock()
+        out, _, _ = pair.generate(
+            [[12], None],
+            [3, 0],
+            sessions=("client", ""),
+            initial_slots=(3,),
+            refill=lambda i: None,
+        )
+        self.assertEqual(out, [[], [], [], [44] * 3])
+        self.assertEqual(d.previous, (12, 44, 44))
+        pair.slots[0].generate.assert_not_called()
+
     def test_direct_decoder_maps_unbacked_rings_before_prefill(self):
         pair = fake_pair()
         a, b = pair.slots

@@ -20,6 +20,7 @@ from pathlib import Path
 from jinja2 import TemplateError
 
 from . import __version__
+from .agent_tools import parse_arguments
 from .apply_ko_dflash2 import INT4_ASSISTANT, resolve_int4_assistant
 from .block_kv import BlockKvConfig, BlockKvStore
 from .guards import NonFiniteLogits, StopSequenceFilter
@@ -216,30 +217,27 @@ def unpack_call(name, body, functions):
         raise InvalidToolCall("Invalid or undeclared tool call")
     name = resolved
     schema = functions[name].get("parameters") or {}
-    props = schema.get("properties") or {}
-    args = {}
+    raw = {}
     rest = match[2]
     while rest:
         field = PARAM.match(rest)
-        if not field:
+        if not field or '<atem:parameter name="' in field[2]:
             raise InvalidToolCall("Invalid tool parameter")
-        key, value = html.unescape(field[1]), field[2]
-        if key in args:
+        key = html.unescape(field[1])
+        if key in raw:
             raise InvalidToolCall("Duplicate tool parameter")
-        kind = props.get(key, {}).get("type")
-        if kind in ("integer", "number", "boolean", "array", "object", "null"):
-            try:
-                value = json.loads(value)
-            except (ValueError, RecursionError) as exc:
-                raise InvalidToolCall("Invalid typed tool parameter") from exc
-        args[key] = value
+        raw[key] = field[2]
         rest = rest[field.end() :]
-    if not all(k in args for k in schema.get("required", ())):
-        raise InvalidToolCall("Missing tool argument")
+    try:
+        args = parse_arguments(raw, schema)
+        arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
+        arguments.encode("utf-8")  # Reject lone surrogate escapes before streaming.
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise InvalidToolCall("Invalid tool arguments") from exc
     return {
         "id": "call_" + secrets.token_hex(10),
         "type": "function",
-        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+        "function": {"name": name, "arguments": arguments},
     }
 
 
@@ -703,8 +701,12 @@ def gpu_rows(fields):
         return
     for line in output.splitlines():
         try:
-            row = tuple(map(int, line.split(",")))
-        except ValueError:
+            # Some Windows drivers report fractional temperatures.
+            row = tuple(
+                int(float(x)) if k == "temperature.gpu" else int(x)
+                for x, k in zip(line.split(","), fields.split(","), strict=True)
+            )
+        except (ValueError, OverflowError):
             continue
         if len(row) == fields.count(",") + 1 and min(row) >= 0:
             yield row
@@ -1211,6 +1213,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": {"message": "Invalid JSON"}})
         if self.path == "/v1/vram":
             return self.peer_vram(req)
+        labels = (
+            self.headers.get_all("X-QALT-Session", [])
+            if hasattr(self.headers, "get_all")
+            else []
+        )
+        if len(labels) > 1 or (
+            labels and (len(labels[0]) > 256 or not labels[0].isprintable())
+        ):
+            return self.reply(
+                400, api_error("invalid_request", "Invalid session label")
+            )
+        self.session_label = labels[0] if labels else ""
         if isinstance(req, dict) and self.headers.get(
             "X-QALT-Include-Reasoning", ""
         ).strip().lower() in ("1", "true"):
@@ -1360,6 +1374,8 @@ class Handler(BaseHTTPRequestHandler):
         )
         try:
             engine, options = next(flow)
+            if isinstance(engine, Engine):
+                engine.select_session(getattr(self, "session_label", ""))
             flow.send(engine.generate(ids, limit, **options))
         except StopIteration:
             pass
@@ -1517,6 +1533,8 @@ class Handler(BaseHTTPRequestHandler):
                     if target == "self"
                     else None
                 )
+                if isinstance(engine, Engine):
+                    engine.select_session(getattr(self, "session_label", ""))
                 out, retry = engine.generate(
                     [*ids, *seed],
                     limit - offset,
@@ -1544,6 +1562,8 @@ class Handler(BaseHTTPRequestHandler):
                 offset = total + len(seed)
                 rem = limit - offset
                 if rem >= 64:
+                    if isinstance(engine, Engine):
+                        engine.select_session(getattr(self, "session_label", ""))
                     out, retry = engine.generate(
                         [*ids, *seed],
                         min(rem, 2048),

@@ -175,6 +175,37 @@ class GatewayTests(unittest.TestCase):
         )
         self.assertEqual(conn.getresponse().status, 401)
 
+    def test_forward_only_opaque_session_tag(self):
+        import hashlib
+
+        for label in ("one", "two", "one"):
+            conn = http.client.HTTPConnection(*self.gw.server_address, timeout=4)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    json.dumps(
+                        {
+                            "model": "m",
+                            "messages": [{"role": "user", "content": "hello"}],
+                        }
+                    ),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": pool.token(self.key),
+                        "X-QALT-Session": label,
+                    },
+                )
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                response.read()
+            finally:
+                conn.close()
+            self.assertEqual(
+                self.up.headers_seen[-1]["X-QALT-Session"],
+                hashlib.sha256(label.encode()).hexdigest(),
+            )
+
     def test_stream_and_report(self):
         result = speedcheck.measure(self.gw.server_port, "m", self.key)
         self.assertEqual(len(self.up.headers_seen), 5)

@@ -1,6 +1,7 @@
 """Coalesce independent text chats without moving CUDA calls off the owner thread."""
 
 import time
+from itertools import permutations
 
 from .number_grammar import NumberGrammar
 from .pair_decode import LaneRequest, PairDecoder, slot_capacity
@@ -89,7 +90,49 @@ class DeferredMonitor:
             self.board.finish(*self.result)
 
 
+def session_label(job):
+    value = getattr(job[0], "session_label", "") if job else ""
+    return value if isinstance(value, str) else ""
+
+
+def prefer_serial(engine, job, ids):
+    # Untagged users retain the legacy long-prefix fast path. Do not
+    # consult a different namespace before the lane has switched.
+    if session_label(job):
+        return False
+    if hasattr(engine, "matches_session") and not engine.matches_session(""):
+        return False
+    return engine.prefix_length(ids) >= 2048
+
+
+def same_session(lane, job):
+    label = session_label(job)
+    return bool(
+        label and hasattr(lane, "matches_session") and lane.matches_session(label)
+    )
+
+
+def sticky_order(pair, jobs, ready):
+    """Match admitted requests to their resident KV without reordering the queue."""
+    default = tuple(range(len(jobs)))
+    if not all(session_label(job) for job in jobs):
+        return default
+    best, score = default, 0
+    for indices in permutations(range(len(pair.slots)), len(jobs)):
+        count = 0
+        for index, job, row in zip(indices, jobs, ready):
+            lane = pair.slots[index]
+            if len(row[0]) + row[1] + 15 > lane.ctx:
+                break
+            count += int(same_session(lane, job))
+        else:
+            if count > score:
+                best, score = indices, count
+    return best
+
+
 def try_pair(server, jobs, api):
+    jobs = list(jobs)
     rt = server.runtime
     if (len(jobs) == 2 and not eligible(jobs[1][1])) or getattr(
         getattr(rt, "selective_prefill_cfg", None), "enabled", False
@@ -110,7 +153,7 @@ def try_pair(server, jobs, api):
         ready = [prepare(api, rt, job[1], i) for i, job in enumerate(jobs)]
         if not all(ready):
             return False
-        if any(e.prefix_length(ids) >= 2048 for ids, *_ in ready):
+        if any(prefer_serial(e, job, row[0]) for job, row in zip(jobs, ready)):
             return False
         pair = getattr(e, "pair_decoder", None)
         capacity = pair.slots[1].ctx if pair else slot_capacity(e, e.g.free_memory())
@@ -122,9 +165,11 @@ def try_pair(server, jobs, api):
             pair = e.pair_decoder = PairDecoder(
                 e, max_slots=getattr(server, "max_batch_size", 4)
             )
-        if hasattr(pair, "reserve_batch") and not pair.reserve_batch(
-            [len(row[0]) + row[1] + 15 for row in ready]
-        ):
+        assigned = sticky_order(pair, jobs, ready)
+        lengths = [0] * (max(assigned) + 1)
+        for i, row in zip(assigned, ready):
+            lengths[i] = len(row[0]) + row[1] + 15
+        if hasattr(pair, "reserve_batch") and not pair.reserve_batch(lengths):
             return False
     except (
         KeyError,
@@ -139,10 +184,11 @@ def try_pair(server, jobs, api):
 
     # The driver is the only queue consumer. Never bypass an incompatible
     # head, even when the other physical slot has more room.
-    jobs = list(jobs)
     nslots = getattr(pair, "max_slots", 2)
-    jobs.extend([None] * (nslots - len(jobs)))
-    ready.extend([None] * (nslots - len(ready)))
+    incoming = list(zip(assigned, jobs, ready))
+    jobs, ready = [None] * nslots, [None] * nslots
+    for i, job, row in incoming:
+        jobs[i], ready[i] = job, row
     flows = [None] * nslots
     callbacks = [None] * nslots
     options = [None] * nslots
@@ -271,6 +317,7 @@ def try_pair(server, jobs, api):
             opts.get("sampling"),
             bool(functions),
             lambda tokens: stop(i, tokens),
+            session_label(jobs[i]),
         )
 
     def refill(i):
@@ -296,7 +343,7 @@ def try_pair(server, jobs, api):
                 candidate = pending.queue[0]
             try:
                 row = prepare(api, rt, candidate[1], 0)
-                if not row or e.prefix_length(row[0]) >= 2048:
+                if not row or prefer_serial(e, candidate, row[0]):
                     blocked = False
                     return
             except (
@@ -315,6 +362,19 @@ def try_pair(server, jobs, api):
         tokens = len(row[0]) + row[1] + 15
         if i in budget_blocked:
             return
+        # Leave the queue head in place if the same sweep is about to
+        # offer its own free physical slot. Never skip a waiting request.
+        if session_label(candidate) and not (
+            i < len(pair.slots) and same_session(pair.slots[i], candidate)
+        ):
+            for j in range(i + 1, len(pair.slots)):
+                if (
+                    j not in budget_blocked
+                    and (jobs[j] is None or jobs[j][2].done())
+                    and tokens <= pair.slots[j].ctx
+                    and same_session(pair.slots[j], candidate)
+                ):
+                    return
         if i >= len(pair.slots) and (tokens > 65536 or not pair.grow(i)):
             budget_blocked.add(i)
             return
@@ -334,7 +394,9 @@ def try_pair(server, jobs, api):
         return open_lane(i)
 
     try:
-        lanes = [open_lane(i) if jobs[i] else LaneRequest(None, 0) for i in range(2)]
+        lanes = [open_lane(i) for i in assigned]
+        if len(lanes) == 1:
+            lanes.append(LaneRequest(None, 0))
         if len(disconnected) == admitted:
             for job in jobs:
                 if job:
@@ -348,6 +410,8 @@ def try_pair(server, jobs, api):
             on_finish=early,
             refill=refill,
             reuse_primary=(admitted == 1),
+            sessions=[r.session for r in lanes],
+            initial_slots=assigned,
             sampling=[r.sampling for r in lanes],
             tools=[r.tools for r in lanes],
             stop_when=[r.stop_when for r in lanes],
