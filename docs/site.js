@@ -41,11 +41,13 @@ if (Object.hasOwn(window.results,query.get("tokens"))) get("length").value=query
 const suite = get("suite");
 const group = get("group");
 const prefix = get("prefix");
+const workload = get("workload");
+if ([...workload.options].some(o=>o.value===query.get("workload"))) workload.value=query.get("workload");
 if ([...prefix.options].some(o=>o.value===query.get("count"))) prefix.value=query.get("count");
 if ([...group.options].some(o=>o.value===query.get("group"))) group.value=query.get("group");
 if ([...suite.options].some(o=>o.value===query.get("suite"))) suite.value=query.get("suite");
 else if (Object.hasOwn(window.results,query.get("tokens"))) suite.value="legacy";
-let target=suite.value==="parity"?(/Win/.test(navigator.platform)?"glimmer":"int4"):["v180","concise","glimmer"].includes(suite.value)?"glimmer":"nano";
+let target=["parity","v240"].includes(suite.value)?(/Win/.test(navigator.platform)?"glimmer":"int4"):["v180","concise","glimmer"].includes(suite.value)?"glimmer":"nano";
 const words = document.querySelectorAll("[data-ko]");
 words.forEach(el=>el.dataset.en=el.textContent);
 function tabs(id,attr,selected){
@@ -88,6 +90,30 @@ function chart(){
   get("share").textContent=ko?"이 그래프 링크 복사":"Copy chart link";
   const update=suite.value==="v180";
   get("prefixLabel").hidden=!update;
+  get("workloadLabel").hidden=suite.value!=="v240";
+  if(suite.value==="v240"){
+    get("metric").parentElement.hidden=true;
+    get("method").href=repo+"/blob/v2.4.0/docs/Glimmer-2.4.md";
+    // Generated tokens / complete wall time. Totals use full trial medians.
+    const [b2,q2,b4,q4,g2,g4]={
+      total:[98.13,109.94,114.06,124.01,12.04,8.73],
+      uneven:[144.00,164.02,189.37,226.91,13.90,19.82],
+      equal:[161.51,200.00,235.07,256.76,23.83,9.23],
+      "long-first":[52.72,55.09,52.59,55.15,4.51,4.86],
+      refill:[76.21,84.72,86.52,91.93,11.17,6.26]
+    }[workload.value];
+    const slot=ko?"슬롯":" slots";
+    bars(["Basalt · 2"+slot,"QALT · 2"+slot,"Basalt · 4"+slot,"QALT · 4"+slot],[b2,q2,b4,q4],2);
+    text("protocol","RTX 5090 Laptop · Glimmer 30B NVFP4 · throughput by slot limit",
+         "RTX 5090 Laptop · Glimmer 30B NVFP4 · 동시 요청 상한별 처리량");
+    text("difference","QALT throughput rose "+g2+"% over Basalt with two slots and "+g4+"% with four.",
+         "Basalt 대비 QALT 처리량은 2슬롯에서 "+g2+"%, 4슬롯에서 "+g4+"% 높았습니다.");
+    text("sample","Median of three timed runs after warm-up. Includes queueing, prefill and generation.",
+         "예열 후 3회 중앙값입니다. 대기, 입력 처리, 생성을 모두 포함합니다.");
+    text("fine","Identical inputs and output counts. Basalt ran over pipes and QALT ran in process. In a separate KO DFlash 2 API check, 100/100 replies finished and 19/19 graded answers matched.",
+         "입력과 출력량을 맞췄습니다. Basalt는 파이프 통신을 포함했고 QALT는 프로세스 내부에서 측정했습니다. 별도 KO DFlash 2 API 검사에서는 100건 모두 답변을 마쳤고 채점한 19건 모두 정답이었습니다.");
+    return;
+  }
   if(suite.value==="parity"){
     get("method").href=docs+(ko?"REFERENCE_KO.md#rtx-3090과-rtx-5090-laptop-비교":"glimmer/README.md#rtx-3090-vs-rtx-5090-laptop");
     if(metric===0){
@@ -237,7 +263,7 @@ function render(){
   words.forEach(el=>el.textContent=ko?el.dataset.ko:el.dataset.en);
   get("lang").textContent=ko?"English":"한국어";
   document.querySelector("[data-doc]").href=ko?docs+"README_KO.md":repo+"#readme";
-  document.querySelector(".version").href=repo+"/releases/tag/v2.3.0";
+  document.querySelector(".version").href=repo+"/releases/tag/v2.4.0";
   guide(); chart();
 }
 get("lang").onclick=()=>{
@@ -250,7 +276,8 @@ get("share").onclick=async()=>{
   const url=new URL(location.pathname,location.origin);
   url.searchParams.set("suite",suite.value);
   if(suite.value==="legacy") url.searchParams.set("tokens",get("length").value);
-  if(suite.value==="v180") url.searchParams.set("count",prefix.value);
+  if(suite.value==="v240") url.searchParams.set("workload",workload.value);
+  else if(suite.value==="v180") url.searchParams.set("count",prefix.value);
   else if(["concise","glimmer"].includes(suite.value)) url.searchParams.set("group",group.value);
   else if(suite.value!=="tasks") url.searchParams.set("metric",metric?"decode":"prefill");
   if(ko) url.searchParams.set("lang","ko");
@@ -263,7 +290,7 @@ get("share").onclick=async()=>{
     field.value=url.href;field.hidden=false;field.select();
   }
 };
-suite.onchange=group.onchange=prefix.onchange=chart;
+suite.onchange=group.onchange=prefix.onchange=workload.onchange=chart;
 get("length").onchange=chart;
 document.querySelectorAll("[data-m]").forEach(el=>el.onclick=()=>{metric=Number(el.dataset.m);chart()});
 document.querySelectorAll("[data-target]").forEach(el=>el.onclick=()=>{target=el.dataset.target;guide()});

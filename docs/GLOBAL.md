@@ -1,10 +1,10 @@
-# QALT 2.3.0
+# QALT 2.4.0
 
-The SM120 NVFP4 API pairs eligible [tool calls and sampled chats](paired-sampling.md) by default. Check `effective_settings.draft_mode` for `paired`. Fixed seeds can yield different results than in 2.1.
+On supported SM120 GPUs, the NVFP4 API uses [paged KV caching and dynamic batching](Glimmer-2.4.md) to serve up to four requests at once, including eligible [tool calls and sampled chats](paired-sampling.md). Fixed seeds can yield different results than in 2.1.
 
 [Installation](../README.md) · [한국어](../README_KO.md) · [Demo](assets/demo.mp4) · [Previous releases](https://github.com/kea9997/QALT/releases)
 
-Extract the [v2.3.0 source kit](https://github.com/kea9997/QALT/releases/download/v2.3.0/QALT-v2.3.0.zip) in a new writable directory. The published 1.x kit does not contain the new launcher. Leave existing services on their original ports until you are ready to switch.
+Extract the [v2.4.0 source kit](https://github.com/kea9997/QALT/releases/download/v2.4.0/QALT-v2.4.0.zip) in a new writable directory. The published 1.x kit does not contain the new launcher. Leave existing services on their original ports until you are ready to switch.
 
 ## Startup
 
@@ -12,7 +12,7 @@ Extract the [v2.3.0 source kit](https://github.com/kea9997/QALT/releases/downloa
 - `qalt-start.cmd --check` inspects the GPU and checks for the expected model files. To resume or hash-check the pinned default pair, use `qalt-start.cmd --download`. Downloads use the revisions in [download_nvfp4.py](../glimmer/download_nvfp4.py). Move an invalid local file aside before retrying. QALT preserves existing files that fail verification.
 - Linux requires the [SM86 build prerequisites](../glimmer/README.md#build-and-run). Supply your own matching INT4 QAT and DFlash-2 directories via `MODEL` and `ASSISTANT`. Launch from the root after building. Run `python -m glimmer.launch --check` to inspect the hardware. The launcher selects RTX 3090 cards with at least 21 GiB free. This is an admission threshold. A long request or concurrent GPU workload can still run out of memory.
 - `--device 0` limits startup to one card. `--no-browser` is useful on headless hosts. Use the lower-level [API](../glimmer/README.md#single-gpu-api) if CUDA devices are remapped. The selector uses NVIDIA ordinals with PCI bus ordering.
-- The first request loads the model. Use Ctrl+C to stop the launcher and its workers. No system service is installed. If ports are occupied, use e.g. `--port 28100 --dashboard 8800`. During upgrades stop only processes you own. To roll back, stop the 2.0 launcher and use the original directory.
+- The first request loads the model. Use Ctrl+C to stop the launcher and its workers. No system service is installed. If ports are occupied, use e.g. `--port 28100 --dashboard 8800`. During upgrades stop only processes you own. To roll back, stop the current launcher and use the original directory.
 
 ## Clients
 
@@ -33,6 +33,16 @@ $env:QALT_API_KEY = py -3.13 -c "import secrets; print(secrets.token_urlsafe(32)
 
 Use `Authorization: Bearer <your key>` for API calls. The model ID is `muse-glimmer-1.5-30b-nvfp4` on Windows or `muse-glimmer-1.5-30b-int4` on Linux. Keep the listeners on loopback. The launcher does not expose a public network endpoint.
 
+## Dynamic batching on SM120
+
+With a context of at least 32,768 tokens and CUDA virtual memory support, the NVFP4 backend maps global KV pages as needed. It adjusts the number of active requests to the queue and available VRAM. Secondary slots support up to 65,536 tokens each. Longer requests wait for the primary slot.
+
+These options apply when starting the [native API](../glimmer/README.md#single-gpu-api) with `python -m glimmer.local_api`.
+
+- `--max-batch-size` sets the upper limit to 1, 2, 3 or 4 (default 4). Use `--max-batch-size 1` or `--no-pair-decode` to run one request at a time.
+- `--no-paged-kv` selects contiguous storage, which supports up to two active requests. Devices without CUDA virtual memory support use this mode automatically.
+- Check `effective_settings.batch_size` for the largest decode group a request joined. The `paired` draft mode also covers groups of three and four. On the paged backend, `GET /metrics` reports active and peak slots and mapped global KV memory under `kv`.
+
 ## Multiple GPUs
 
 On a two-card Linux launch, ports 18091 and 18092 hold the private workers and 8089 and 8090 serve their individual dashboards. Each worker has an independent KV cache. Use port 18090 for automatic routing. A warmed worker is preferred. For repeated turns, send an opaque, stable `X-QALT-Session` value to prefer the previous GPU while it is free. The pool remembers up to 256 hashed labels in memory. Without a label it chooses the least recently assigned free worker. The response includes `X-QALT-GPU`. The client must still send the conversation history.
@@ -47,7 +57,11 @@ python -m glimmer.pool --port 18090 --workers 18091 18092
 
 ## Measurements
 
-[QALT 2.3 with continuous batching and chunked prefill](Glimmer-2.3.md) covers four workloads with two active slots on a single RTX 5090 Laptop. The server exposes the admission order and peer decode steps in `effective_settings.batch_index` and `effective_settings.prefill_yields`. Use `--no-pair-decode` to disable the scheduler.
+[QALT 2.4 measurements and reproduction steps](Glimmer-2.4.md) cover a queue of 14 requests on one 24 GB RTX 5090 Laptop GPU. With a four-slot limit, QALT completed 1,920 output tokens in a median 15.48 seconds versus 16.83 seconds for Basalt 0.11.0. That is **124.01 vs 114.06 output tokens/s (+8.73%)** across three runs, including prefill and queueing. With a two-slot limit, throughput was **109.94 vs 98.13 (+12.04%)**. These figures describe queue throughput. Single-chat decode rates will differ.
+
+In a separate [Fresh100 API check](glimmer-2.4-api100.jsonl), all 100 requests returned visible text and stopped naturally. All 19 answers with an exact reference matched. The other 81 were unscored.
+
+[QALT 2.3 with continuous batching and chunked prefill](Glimmer-2.3.md) covers four workloads with two active slots on a single RTX 5090 Laptop. The server exposes the admission order and peer decode steps in `effective_settings.batch_index` and `effective_settings.prefill_yields`.
 
 [QALT 2.1 on one RTX 5090 Laptop](Glimmer-2.1.md) covers uncached time to first token and two simultaneous requests against Basalt 0.11.0. The results below cover the earlier 2.0 launcher and Linux pool.
 

@@ -2,13 +2,31 @@
 
 [English](README.md) · [日本語](docs/START_JA.md) · [简体中文](docs/START_ZH.md) · [상세 설정과 이전 측정 결과](REFERENCE_KO.md) · [MIT](LICENSE)
 
-**24GB GPU 한 장에서 Muse Glimmer 1.5 30B를 실행합니다.** QALT 2.3.0은 RTX 5090 Laptop 한 장에서 두 요청을 함께 처리하고, 하나가 끝나면 바로 다음 요청을 받습니다.
+**24GB GPU 한 장에서 Muse Glimmer 1.5 30B를 실행합니다.** QALT 2.4.0은 지원되는 NVFP4 GPU에서 대기 중인 요청과 여유 VRAM에 따라 한 번에 처리하는 요청 수를 1~4건으로 조절합니다.
 
 [![QALT 대시보드에서 짧은 요청 4개를 측정한 예](docs/assets/benchmark.png)](docs/assets/demo.mp4)
 
-[**v2.3.0 다운로드**](https://github.com/kea9997/QALT/releases/download/v2.3.0/QALT-v2.3.0.zip) · [30초 시연 영상](docs/assets/demo.mp4) · [GPU 실측 공유](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [GitHub에서 스타 주기](https://github.com/kea9997/QALT)
+[**v2.4.0 다운로드**](https://github.com/kea9997/QALT/releases/download/v2.4.0/QALT-v2.4.0.zip) · [30초 시연 영상](docs/assets/demo.mp4) · [GPU 실측 공유](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [GitHub에서 스타 주기](https://github.com/kea9997/QALT)
 
-## 2.3에서 달라진 점 · 연속 배칭과 프리필 분할
+## 2.4에서 달라진 점 · 페이지 단위 KV 캐시와 동적 배치
+
+Windows에서 RTX 5090 Laptop GPU(24GB) 한 장으로 동시 요청 상한을 4건으로 설정했습니다. 대기열의 요청 14건을 모두 마치는 데 QALT는 **15.48초**, Basalt 0.11.0은 16.83초가 걸렸습니다.
+
+| 동시 요청 상한 | Basalt 0.11.0 | QALT 2.4 | 처리량 증가 |
+|---|---:|---:|---:|
+| 2건 | 98.13 tok/s | **109.94 tok/s** | +12.04% |
+| 4건 | 114.06 tok/s | **124.01 tok/s** | +8.73% |
+
+출력 1,920토큰을 생성할 때까지 대기와 입력 처리를 포함한 합산 처리량입니다. 같은 NVFP4 가중치, 기본 Meta DFlash 2, 그리디 설정, 입력 토큰과 출력량으로 예열 후 3회 측정한 중앙값입니다. Basalt는 파이프 통신을 포함했고 QALT는 프로세스 내부에서 측정했습니다. 속도 측정 이후 메모리가 부족할 때의 처리 방식을 수정했습니다. [측정값과 재현 방법](docs/Glimmer-2.4.md)
+
+**응답 품질 검사** · KO DFlash 2로 별도 실행한 [Fresh100 API 시험](docs/glimmer-2.4-api100.jsonl)에서 100건 모두 클라이언트 재시도 없이 본문을 반환하고 `stop`으로 종료했습니다. 정답이 있는 **19건 중 19건**이 모두 일치했습니다. 나머지 81건은 정답 일치 여부를 채점하지 않았습니다.
+
+**메모리와 설정** · 지원하는 NVFP4 기기에서 컨텍스트를 32,768토큰 이상으로 설정하면 페이지 단위 할당이 자동으로 켜집니다. 이 GPU에서 전역 KV 캐시에만 처음 8,192토큰에 52MiB, 262,144토큰 전체에 936MiB를 할당했습니다. 서버는 시작할 때 전체 컨텍스트에 필요한 메모리를 확인합니다.
+
+- `python -m glimmer.local_api`의 `--max-batch-size`로 동시 요청 상한을 1~4건으로 설정합니다. 기본값은 4이며 1로 설정하면 한 번에 한 요청씩 처리합니다.
+- `--no-paged-kv`를 지정하면 연속 메모리를 사용하고 동시 요청을 최대 2건으로 제한합니다. CUDA 가상 메모리를 지원하지 않는 기기에도 이 방식이 자동으로 적용됩니다.
+
+## 2.3 · 연속 배칭과 프리필 분할
 
 긴 입력을 읽는 중에도 다른 대화의 답변을 생성합니다. 16,206토큰 입력과 짧은 요청을 함께 보낸 실험에서 짧은 요청의 첫 모델 토큰은 QALT에서 **0.059초**, Basalt에서 3.540초에 나왔습니다. 짧은 답변을 끝까지 받는 데는 각각 4.562초와 4.700초가 걸렸습니다.
 
@@ -47,7 +65,7 @@ RTX 5090 Laptop 한 장에서 캐시 없이 4,015~31,007토큰의 운송 기록�
 ## Windows · RTX 5090 Laptop 24GB
 
 1. Windows용 64비트 Python 3.13과 py 런처, CUDA 13 호환 드라이버를 준비하세요. 여유 디스크 25GB가 필요합니다.
-2. [2.3.0 ZIP 파일](https://github.com/kea9997/QALT/releases/download/v2.3.0/QALT-v2.3.0.zip)을 쓰기 가능한 폴더에 풀고 **`qalt-start.cmd`**를 더블클릭하세요. 첫 실행 시 GPU 0을 확인하고 전용 가상환경에 필요한 패키지를 설치합니다.
+2. [2.4.0 ZIP 파일](https://github.com/kea9997/QALT/releases/download/v2.4.0/QALT-v2.4.0.zip)을 쓰기 가능한 폴더에 풀고 **`qalt-start.cmd`**를 더블클릭하세요. 첫 실행 시 GPU 0을 확인하고 전용 가상환경에 필요한 패키지를 설치합니다.
 3. [기본 모델](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored)과 [드래프터](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)의 이용 조건을 확인한 후 다운로드를 승인하세요. 기본 모델은 커뮤니티의 무검열 변형이며 파일 크기는 합계 약 19.3GB입니다.
 4. [대시보드](http://127.0.0.1:8089/)에서 대화를 시작하세요. 첫 요청에 가중치를 불러옵니다. 실행 중에는 터미널을 열어 두세요.
 

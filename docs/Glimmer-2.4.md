@@ -1,4 +1,4 @@
-# QALT 2.4 development · Paged KV and dynamic batching
+# QALT 2.4.0 · Paged KV and dynamic batching
 
 On an RTX 5090 Laptop GPU (24 GB), the 4-slot run processed 1,920 output tokens across 14 requests in a median **15.48 seconds**. [Basalt 0.11.0](https://github.com/jesdga95/basalt/releases/tag/v0.11.0) took 16.83 seconds. This measures the whole queue including input processing, so it cannot predict the decode rate of a single chat.
 
