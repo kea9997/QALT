@@ -991,13 +991,14 @@ class Engine:
             self.previous, prompt, self.written, self.layers[0].cap, self.draft_floor
         )
 
-    def attention(self, n, l, draft, gain=None):
+    def attention(self, n, l, draft, gain=None, panel_limit=None):
         gain = gain or P()
         splits = 16 if draft else 4
         if n > 512 and not draft and (l.local or self.ctx <= 262144):
             buf = self.g.repack[0]
             # An unaligned start may straddle an extra physical tile.
-            tiles = (l.cap + 15) // 16 + int(l.local)
+            span = l.cap if l.local or panel_limit is None else min(l.cap, panel_limit)
+            tiles = (span + 15) // 16 + int(l.local)
             self.g.launch(
                 "panel_kv", 2 * tiles, 256, l.kv, buf, self.start, l.cap, n, l.local
             )
@@ -1047,6 +1048,8 @@ class Engine:
         tree,
         *,
         share=False,
+        peer=None,
+        panel_limit=None,
         sample_mode=False,
         vis_rows=None,
         vis_embeds=None,
@@ -1078,114 +1081,10 @@ class Engine:
             )
         for i, l in enumerate(self.layers):
             gain = l.qkv(self.x, self.z, n) or P()
-            call(
-                "writekv",
-                9 * n,
-                128,
-                self.z,
-                self.q,
-                l.kv,
-                self.start,
-                l.local,
-                l.cap,
-                self.trig,
-                tree,
-                gain,
-            )
-            if n > 16:
-                self.attention(n, l, False, gain)
-            elif self.grouped:
-                splits = DECODE_SPLITS
-                shared = share and not l.local and n % 4 == 0
-                use_sparse = (
-                    shared
-                    and getattr(self, "sparse_global", False)
-                    and getattr(l, "bounds", None) is not None
-                )
-                if use_sparse:
-                    call(
-                        "screen_global_part",
-                        (2, 16, 1),
-                        512,
-                        self.q,
-                        l.bounds,
-                        self.screen_tmp,
-                        self.start,
-                        self.sparse_k_mid,
-                        round(self.sparse_rad_alpha * 1000),
-                    )
-                    call(
-                        "screen_global_merge",
-                        (2, 1, 1),
-                        512,
-                        self.screen_tmp,
-                        self.keep,
-                        self.start,
-                        self.sparse_k_mid,
-                    )
-                    call(
-                        "sparse_global",
-                        (2, n // 4, splits),
-                        128,
-                        self.q,
-                        l.kv,
-                        self.attn,
-                        self.start,
-                        l.cap,
-                        n,
-                        splits,
-                        tree,
-                        self.keep,
-                    )
-                else:
-                    call(
-                        "shared_global"
-                        if shared
-                        else "grouped_local"
-                        if l.local
-                        else "grouped_global",
-                        (2, n // 4, splits) if shared else (2, n, splits // 4),
-                        128,
-                        self.q,
-                        l.kv,
-                        self.attn,
-                        self.start,
-                        l.cap,
-                        n,
-                        splits,
-                        tree,
-                    )
-                call("merge16", 32 * n, 128, self.attn, self.z, self.a, splits, P())
+            if peer is None:
+                self.write_attention(l, n, tree, gain, share, panel_limit)
             else:
-                kv = l.kv
-                kernel = "local_keys" if l.local else "global_keys"
-                # The live prefix changes on graph replay. Use the device
-                # start position and ensure the scratch fits the full cache.
-                if n == 16 and not l.local and l.cap * 1024 <= self.g.panel_bytes:
-                    kv = self.g.repack[0]
-                    call(
-                        "expand_kv",
-                        min(1024, (l.cap + 3) // 4),
-                        256,
-                        l.kv,
-                        kv,
-                        self.start,
-                        l.cap,
-                        n,
-                    )
-                    kernel = "expanded_keys"
-                call(
-                    kernel,
-                    (32, n, 1),
-                    128,
-                    self.q,
-                    kv,
-                    self.z,
-                    self.a,
-                    self.start,
-                    l.cap,
-                    tree,
-                )
+                peer.attention(i)
             gain = l.o(self.a, self.y, n) or P()
             call(
                 "sandwich", n, 256, self.y, self.r, l.post, l.middle, self.x, P(), gain
@@ -1199,6 +1098,121 @@ class Engine:
                 else P()
             )
             call("sandwich", n, 256, self.y, self.r, l.end, pre, self.x, tap, P())
+        self.output(n, scores, sample_mode)
+
+    def write_attention(self, l, n, tree, gain, share, panel_limit=None):
+        call = self.g.launch
+        call(
+            "writekv",
+            9 * n,
+            128,
+            self.z,
+            self.q,
+            l.kv,
+            self.start,
+            l.local,
+            l.cap,
+            self.trig,
+            tree,
+            gain,
+        )
+        if n > 16:
+            self.attention(n, l, False, gain, panel_limit)
+        elif self.grouped:
+            splits = DECODE_SPLITS
+            shared = share and not l.local and n % 4 == 0
+            use_sparse = (
+                shared
+                and getattr(self, "sparse_global", False)
+                and getattr(l, "bounds", None) is not None
+            )
+            if use_sparse:
+                call(
+                    "screen_global_part",
+                    (2, 16, 1),
+                    512,
+                    self.q,
+                    l.bounds,
+                    self.screen_tmp,
+                    self.start,
+                    self.sparse_k_mid,
+                    round(self.sparse_rad_alpha * 1000),
+                )
+                call(
+                    "screen_global_merge",
+                    (2, 1, 1),
+                    512,
+                    self.screen_tmp,
+                    self.keep,
+                    self.start,
+                    self.sparse_k_mid,
+                )
+                call(
+                    "sparse_global",
+                    (2, n // 4, splits),
+                    128,
+                    self.q,
+                    l.kv,
+                    self.attn,
+                    self.start,
+                    l.cap,
+                    n,
+                    splits,
+                    tree,
+                    self.keep,
+                )
+            else:
+                call(
+                    "shared_global"
+                    if shared
+                    else "grouped_local"
+                    if l.local
+                    else "grouped_global",
+                    (2, n // 4, splits) if shared else (2, n, splits // 4),
+                    128,
+                    self.q,
+                    l.kv,
+                    self.attn,
+                    self.start,
+                    l.cap,
+                    n,
+                    splits,
+                    tree,
+                )
+            call("merge16", 32 * n, 128, self.attn, self.z, self.a, splits, P())
+        else:
+            kv = l.kv
+            kernel = "local_keys" if l.local else "global_keys"
+            # The live prefix changes on graph replay. Use the device
+            # start position and ensure the scratch fits the full cache.
+            if n == 16 and not l.local and l.cap * 1024 <= self.g.panel_bytes:
+                kv = self.g.repack[0]
+                call(
+                    "expand_kv",
+                    min(1024, (l.cap + 3) // 4),
+                    256,
+                    l.kv,
+                    kv,
+                    self.start,
+                    l.cap,
+                    n,
+                )
+                kernel = "expanded_keys"
+            call(
+                kernel,
+                (32, n, 1),
+                128,
+                self.q,
+                kv,
+                self.z,
+                self.a,
+                self.start,
+                l.cap,
+                tree,
+            )
+
+    def output(self, n, scores, sample_mode):
+        call = self.g.launch
         if scores:
             self.head(
                 at(self.x, (n - scores) * D * 2), self.logits, scores, scores=True
@@ -1304,13 +1318,23 @@ class Engine:
         use_sample = sampler is not None
         use_rep = self.prepare_sampling(sampler, recent) if use_sample else False
 
+        # Round up the live global prefix, including this chunk. The bucket
+        # is part of the graph key so later replays never skip a live tile.
+        panel_limit = (
+            min(self.ctx, ((offset + n + 32767) // 32768) * 32768)
+            if n > 512 and self.ctx <= 262144
+            else None
+        )
+
         def execute():
             g.upload(self.inputs[: 289 if layout is not None else n + 1], self.start)
             if use_sample:
                 g.upload(self.sample_cfg_host, self.sample_cfg)
                 if use_rep:
                     g.upload(self.sample_recent_host, self.sample_recent)
-            self.forward(n, scores, tree, sample_mode=use_sample)
+            self.forward(
+                n, scores, tree, sample_mode=use_sample, panel_limit=panel_limit
+            )
             if use_sample:
                 g.download(self.sample_status, self.sample_status_host)
             if scores:
@@ -1318,6 +1342,8 @@ class Engine:
 
         key = (
             "target",
+            getattr(self, "slot", 0),
+            panel_limit,
             n,
             scores,
             self.draft is not None,

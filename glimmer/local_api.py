@@ -979,6 +979,34 @@ class Runtime:
 class LocalServer(ThreadingHTTPServer):
     dashboard = None
     no_auth = False
+    pair_decode = False
+
+    def dispatch(self, job):
+        jobs = [job]
+        if self.pair_decode and self.runtime.backend == "nvfp4":
+            from .pair_api import eligible, try_pair
+
+            if eligible(job[1]):
+                try:
+                    jobs.append(self.pending.get(timeout=0.004))
+                except queue.Empty:
+                    pass
+                if len(jobs) == 2:
+                    try:
+                        if try_pair(self, jobs, sys.modules[__name__]):
+                            return
+                    except Exception as exc:  # noqa: BLE001 - release both HTTP workers
+                        for _, _, done in jobs:
+                            if not done.done():
+                                done.set_exception(exc)
+                        return
+        for handler, req, done in jobs:
+            try:
+                handler.chat(req)
+            except Exception as exc:  # noqa: BLE001 - propagate to HTTP worker
+                done.set_exception(exc)
+            else:
+                done.set_result(None)
 
     def serve_forever(self, poll_interval=0.5):
         # HTTP readers can answer telemetry during inference. Only this caller
@@ -997,14 +1025,8 @@ class LocalServer(ThreadingHTTPServer):
                 except queue.Empty:
                     pass
                 else:
-                    try:
-                        handler.chat(req)
-                    except Exception as exc:  # noqa: BLE001 - propagate to HTTP worker
-                        done.set_exception(exc)
-                    else:
-                        done.set_result(None)
-                    finally:
-                        del handler, req, done
+                    self.dispatch((handler, req, done))
+                    del handler, req, done
                 self.service_actions()
         finally:
             with self.queue_lock:
@@ -1315,6 +1337,20 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def complete(self, rt, ids, functions, limit, req, short, messages=(), images=None):
+        flow = Handler.completion_flow(
+            self, rt, ids, functions, limit, req, short, messages, images
+        )
+        try:
+            engine, options = next(flow)
+            flow.send(engine.generate(ids, limit, **options))
+        except StopIteration:
+            pass
+        finally:
+            flow.close()
+
+    def completion_flow(
+        self, rt, ids, functions, limit, req, short, messages=(), images=None
+    ):
         base = {
             "id": "chatcmpl-" + secrets.token_hex(12),
             "created": int(time.time()),
@@ -1435,16 +1471,17 @@ class Handler(BaseHTTPRequestHandler):
             sel_cfg = SelectivePrefillConfig.from_env(enabled=True)
         if sel_cfg is not None and sel_cfg.enabled:
             gen_opts["selective_prefill"] = sel_cfg
-        out, stats = engine.generate(
-            ids,
-            limit,
-            on_tokens=update,
-            on_prefix=self.monitor.prefix if self.monitor else None,
-            stop_when=stop_hook,
-            reuse=True,
-            tools=bool(functions),
-            concise=short,
-            **gen_opts,
+        out, stats = yield (
+            engine,
+            dict(
+                on_tokens=update,
+                on_prefix=self.monitor.prefix if self.monitor else None,
+                stop_when=stop_hook,
+                reuse=True,
+                tools=bool(functions),
+                concise=short,
+                **gen_opts,
+            ),
         )
         total = len(out)
         prefix = ""
@@ -1606,6 +1643,12 @@ def main():
     parser.add_argument("--model-id", help="Name advertised by the local API")
     parser.add_argument("--port", type=int, default=18090)
     parser.add_argument(
+        "--pair-decode",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Batch two eligible greedy NVFP4 chats on the same GPU",
+    )
+    parser.add_argument(
         "--preload", action="store_true", help="Load weights before serving"
     )
     parser.add_argument(
@@ -1749,6 +1792,7 @@ def main():
         parser.error("--cold-idle and --battery-idle must be non-negative")
     with LocalServer(("127.0.0.1", args.port), Handler) as server:
         server.no_auth = args.no_auth
+        server.pair_decode = args.pair_decode
         server.auth = None if args.no_auth else ("Bearer " + key).encode()
         server.runtime = Runtime(
             args.ctx,

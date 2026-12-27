@@ -1998,9 +1998,13 @@ extern "C" __global__ void restore4(const uint4* w, uint4* out,int k) {
     auto p=sh[warp];
     int g=lane/4, t=lane%4;
     p[g][t]=v.x;p[g+8][t]=v.y;p[g][t+4]=v.z;p[g+8][t+4]=v.w;
-    __syncwarp();
-    auto row=p[lane/2]+(lane%2)*4;
-    out[((tile/nk*16+lane/2)*nk+tile%nk)*2+lane%2]=make_uint4(row[0],row[1],row[2],row[3]);
+    // Four adjacent 64-column tiles form one 128-byte output segment.
+    // D, FF and the attention output width are all multiples of 256.
+    __syncthreads();
+    int r=threadIdx.x/8, sub=lane%8;
+    auto row=sh[sub/2][r]+(sub%2)*4;
+    int first=blockIdx.x*4;
+    out[((first/nk*16+r)*nk+first%nk)*2+sub]=make_uint4(row[0],row[1],row[2],row[3]);
 }
 extern "C" __global__ void restore16(const uint2* w, uint4* out,int k) {
     int lane=threadIdx.x%32,warp=threadIdx.x/32;
@@ -2023,9 +2027,13 @@ extern "C" __global__ void restore16(const uint2* w, uint4* out,int k) {
             p[h*8+g][2*t+j]=__byte_perm(lo,hi,idx);
         }
     }
-    __syncwarp();
-    auto row=p[lane/2]+(lane%2)*4;
-    out[((tile/nk*16+lane/2)*nk+tile%nk)*2+lane%2]=make_uint4(row[0],row[1],row[2],row[3]);
+    // Four adjacent 64-column tiles form one 128-byte output segment.
+    // D, FF and the attention output width are all multiples of 256.
+    __syncthreads();
+    int r=threadIdx.x/8, sub=lane%8;
+    auto row=sh[sub/2][r]+(sub%2)*4;
+    int first=blockIdx.x*4;
+    out[((first/nk*16+r)*nk+first%nk)*2+sub]=make_uint4(row[0],row[1],row[2],row[3]);
 }
 
 // Dynamic row scale for the attention projections. Preserve the MLP's

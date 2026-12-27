@@ -368,7 +368,7 @@ class Draft:
             self.norm = g.put(f.read("norm.weight", (D,), "BF16"))
             self.layers = [DraftLayer(e, f, i) for i in range(5)]
 
-    def commit(self, n, skip=0, *, path=None):
+    def commit(self, n, skip=0, *, path=None, offset=0):
         e = self.e
         g = e.g
 
@@ -383,7 +383,7 @@ class Draft:
             if path is None:
                 project(self.fc, at(e.taps, skip * D * 10), e.y)
             else:
-                self.fc(e.taps, e.y, 16, path=path)
+                self.fc(at(e.taps, offset * D * 10), e.y, 16, path=path)
             g.launch("rmsdraft", n, 256, e.y, self.hidden, e.x, 0)
             for l in self.layers:
                 project(l.kv, e.x, e.z)
@@ -423,7 +423,7 @@ class Draft:
         elif e.graphs and (
             n <= 16 or n == e.chunk or (n == 2048 and len(g.graphs) < 40)
         ):
-            g.replay(("commit", n, skip), build)
+            g.replay(("commit", getattr(e, "slot", 0), n, skip), build)
         else:
             build()
 
@@ -655,6 +655,7 @@ class Draft:
         g.replay(
             (
                 "verify_tree",
+                getattr(e, "slot", 0),
                 candidate is None,
                 tail is not None,
                 compact,
