@@ -1009,14 +1009,14 @@ class HttpTests(unittest.TestCase):
                 "backend": "int4",
                 "device": 1,
                 "max_context": 262144,
-                "version": "2.0.0-rc.1",
+                "version": "2.0.0",
             },
         )
         self.rt.engine = self.engine
         self.assertTrue(self.request("/health", auth=False)["loaded"])
         self.request("/v1/models", auth=False, status=401)
         model = self.request("/v1/models")["data"][0]
-        self.assertEqual(model["engine_version"], "2.0.0-rc.1")
+        self.assertEqual(model["engine_version"], "2.0.0")
         self.assertEqual((model["id"], model["kv_cache_dtype"]), ("local-int4", "fp16"))
         self.request(body={**self.body, "model": api.MODEL}, status=400)
         self.rt.backend, self.rt.model_id = "nvfp4", api.MODEL
@@ -1111,7 +1111,7 @@ class HttpTests(unittest.TestCase):
             data = self.request("/metrics", auth=False)
             self.assertEqual(
                 data["engine"],
-                {"model": "local-int4", "version": "2.0.0-rc.1", "backend": "int4"},
+                {"model": "local-int4", "version": "2.0.0", "backend": "int4"},
             )
             self.assertEqual(
                 data["hardware"],

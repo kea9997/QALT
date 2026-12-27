@@ -1,4 +1,4 @@
-# QALT 2.0 RC1 クイックスタート
+# QALT 2.0.0 クイックスタート
 
 [English](../README.md) · [한국어](../README_KO.md) · [简体中文](START_ZH.md)
 
@@ -6,7 +6,7 @@ Muse Glimmer 1.5 30B を 24 GB の GPU で実行します。ブラウザーの�
 
 ## Windows · RTX 5090 Laptop
 
-64 ビット版 Python 3.13、py ランチャー、CUDA 13 対応ドライバー、25 GB の空き容量を用意します。RC1 の ZIP を書き込み可能な場所に展開し、`qalt-start.cmd` をダブルクリックしてください。初回は専用の仮想環境を作成します。[コミュニティ版 NVFP4 モデル](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) と [補助モデル](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) の利用条件を確認してから、約 19.3 GB のダウンロードを承認してください。
+64 ビット版 Python 3.13、py ランチャー、CUDA 13 対応ドライバー、25 GB の空き容量を用意します。[v2.0.0](https://github.com/kea9997/QALT/releases/download/v2.0.0/QALT-v2.0.0.zip) の ZIP を書き込み可能な場所に展開し、`qalt-start.cmd` をダブルクリックしてください。初回は専用の仮想環境を作成します。[コミュニティ版 NVFP4 モデル](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) と [補助モデル](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) の利用条件を確認してから、約 19.3 GB のダウンロードを承認してください。
 
 ## Linux · RTX 3090
 

@@ -237,7 +237,7 @@ function render(){
   words.forEach(el=>el.textContent=ko?el.dataset.ko:el.dataset.en);
   get("lang").textContent=ko?"English":"한국어";
   document.querySelector("[data-doc]").href=ko?docs+"README_KO.md":repo+"#readme";
-  document.querySelector(".version").href=docs+"docs/GLOBAL.md";
+  document.querySelector(".version").href=repo+"/releases/tag/v2.0.0";
   guide(); chart();
 }
 get("lang").onclick=()=>{
