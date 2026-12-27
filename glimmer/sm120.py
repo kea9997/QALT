@@ -80,11 +80,26 @@ class GPU:
             # park the host thread without changing primary-context flags.
             check(d.cuEventCreate(C.byref(self.fence), 1 | 2))
         self.kernels = {}
+        self.kv_arenas = []
         self.buffers = []
         self.buffer_sizes = {}
         self.host_buffers = []
         self.graphs = {}
         self.allocated = 0
+
+    def reserve_kv(self, ctx):
+        from .paged_kv import PagedKV
+
+        arena = PagedKV(self, ctx)
+        self.kv_arenas.append(arena)
+        return arena
+
+    def reserve_rings(self, size):
+        from .paged_kv import RingArena
+
+        arena = RingArena(self, size)
+        self.kv_arenas.append(arena)
+        return arena
 
     def free_memory(self):
         free, total = Z(), Z()
@@ -249,6 +264,9 @@ class GPU:
         for graph in self.graphs.values():
             check(self.d.cuGraphExecDestroy(graph))
         self.graphs.clear()
+        for arena in self.kv_arenas:
+            arena.close()
+        self.kv_arenas.clear()
         for p in self.host_buffers:
             check(self.d.cuMemFreeHost(p))
         self.host_buffers.clear()

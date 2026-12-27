@@ -20,8 +20,8 @@ def request(**opts):
     return {"messages": [{"role": "user", "content": "Describe a sunrise"}], **opts}
 
 
-def fake_pair():
-    # The fake graph proposes two different token IDs on every replay.
+def fake_pair(nslots=2):
+    # Each physical lane proposes its own token on every replay.
     gpu = Mock()
     pair = PairDecoder.__new__(PairDecoder)
 
@@ -39,17 +39,77 @@ def fake_pair():
             answer_budget=False,
             decode_options=None,
             ctx=8192,
+            paged_kv=None,
             prepare_sampling=Mock(),
             sample_status_host=np.zeros(16, np.int32),
             sample_row=Mock(return_value=31),
             generate=Mock(return_value=([token], {"prefill_s": 0.1})),
         )
 
-    pair.slots = (lane(11), lane(22))
+    pair.max_slots = nslots
+    pair.slots = tuple(lane(11 * (i + 1)) for i in range(nslots))
     return pair
 
 
 class PairTests(unittest.TestCase):
+    def test_direct_decoder_maps_unbacked_rings_before_prefill(self):
+        pair = fake_pair()
+        a, b = pair.slots
+        a.g.free_memory.return_value = 2 << 30
+        for lane in pair.slots:
+            lane.paged_kv = NS(
+                capacity=0, mapped_bytes=0, bytes_for=lambda n: 52 << 20, ensure=Mock()
+            )
+        b.rings = NS(
+            mapped_bytes=0, bytes_for=lambda: 334 << 20, map=Mock(), trim=Mock()
+        )
+        b.generate.side_effect = lambda *args, **kwargs: (
+            b.rings.map.assert_called_once() or [22],
+            {"prefill_s": 0.1},
+        )
+        pair.generate([[1], [2]], [1, 1])
+        b.paged_kv.ensure.assert_called_once_with(17, shrink=False)
+        b.rings.trim.assert_not_called()
+
+    def test_longer_second_prompt_can_reclaim_idle_tail(self):
+        pair = fake_pair(4)
+        a, b, c, d = pair.slots
+        a.paged_kv = NS(capacity=16384)
+        for lane in [b, c, d]:
+            lane.rings = NS(trim=Mock())
+            lane.paged_kv = NS(ensure=Mock())
+        pair.reserve_lane = Mock(side_effect=[True, False, True])
+        self.assertTrue(pair.reserve_batch([4096, 8192]))
+        d.rings.trim.assert_called_once()
+        d.paged_kv.ensure.assert_called_once_with(0, shrink=True)
+        for lane in [b, c]:
+            lane.rings.trim.assert_not_called()
+
+    def test_full_primary_releases_only_as_many_idle_slots_as_needed(self):
+        pair = fake_pair(4)
+        a, b, c, d = pair.slots
+        a.paged_kv = NS(
+            capacity=8192, mapped_bytes=52 << 20, bytes_for=lambda n: 936 << 20
+        )
+        for lane in [b, c, d]:
+            lane.rings = NS(trim=Mock())
+            lane.paged_kv = NS(ensure=Mock())
+        a.g.free_memory.side_effect = [512 << 20, 896 << 20, 1280 << 20]
+        pair.reclaim(262144)
+        for lane in [c, d]:
+            lane.paged_kv.ensure.assert_called_once_with(0, shrink=True)
+            lane.rings.trim.assert_called_once()
+        b.rings.trim.assert_not_called()
+
+    def test_narrow_secondary_cannot_drop_or_skip_fifo_head(self):
+        pair = fake_pair(4)
+        pair.slots[2].ctx = 32
+        pair.slots[3].ctx = 32
+        out, _, _ = pair.batch([[1], [2], [3] * 40, [4]], [4, 2, 2, 2])
+        self.assertEqual([len(x) for x in out], [4, 2, 2, 2])
+        self.assertEqual(out[2], [22, 22])
+        self.assertEqual(pair.admissions, 4)
+
     def test_report_matches_work_and_skips_warm_up(self):
         common = {
             "case": "pair",
@@ -227,6 +287,177 @@ class PairTests(unittest.TestCase):
         pair = fake_pair()
         out, _, _ = pair.batch([[i] for i in range(7)], [1] * 7)
         self.assertEqual(list(map(len, out)), [1] * 7)
+
+    def test_dynamic_rows_after_primary_finishes(self):
+        pair = fake_pair(4)
+        a, b, c, d = pair.slots
+        a.decode_options = d.decode_options = NS(shared_kv=True)
+        samplers = [NS(top_k=k) for k in (16, 32, 64)]
+        for lane, token in ((c, 35), (d, 46)):
+            lane.sample_status_host[0] = 2
+            lane.sample_row.return_value = token
+        waiting = iter(
+            [
+                LaneRequest([3], 4, sampling=samplers[1]),
+                LaneRequest([4] * 4096, 5, sampling=samplers[2]),
+            ]
+        )
+        replays = []
+        a.g.replay.side_effect = lambda key, build: replays.append(
+            (key, list(pair.layout))
+        )
+        out, _, _ = pair.generate(
+            [[1] * 4096, [2]],
+            [2, 3],
+            sampling=(samplers[0], None),
+            refill=lambda i: next(waiting, None),
+        )
+        # Indices in both masks stay physical even when row zero changes hands.
+        self.assertEqual(
+            replays,
+            [
+                (
+                    ("pair", False, 13, 9, (0, 1, 2, 3)),
+                    [(0, 0, 4), (1, 4, 4), (2, 8, 4), (3, 12, 4)],
+                ),
+                (("pair", False, 12, 8, (1, 2, 3)), [(1, 0, 8), (2, 8, 4), (3, 12, 4)]),
+                (("pair", False, 12, 8, (2, 3)), [(2, 0, 8), (3, 8, 8)]),
+            ],
+        )
+        self.assertEqual(
+            out, [[11] * 2, [22] * 3, [33, 35, 35, 35], [44, 46, 46, 46, 44]]
+        )
+        b.prepare_sampling.assert_not_called()
+        for lane, sampler, rows in (
+            (c, samplers[1], [8, 8, 0]),
+            (d, samplers[2], [12, 12, 8]),
+        ):
+            calls = lane.sample_row.call_args_list
+            self.assertEqual([call.args[1] for call in calls], rows)
+            self.assertTrue(all(call.args[0] is sampler for call in calls))
+        self.assertIs(d.draft.verify_tree.call_args.kwargs["sampling"], samplers[2])
+        self.assertEqual(pair.peak_slots, 4)
+        self.assertEqual(pair.active_slots, 0)
+
+    def test_live_slots_grow_their_own_kv_before_replay(self):
+        pair = fake_pair(4)
+        for lane in pair.slots:
+            arena = NS(
+                capacity=4096,
+                mapped_bytes=4096 * 13 * 288,
+                bytes_for=lambda n: ((n + 4095) // 4096) * 4096 * 13 * 288,
+            )
+            lane.g.free_memory.return_value = 4096 << 20
+            arena.ensure = Mock(
+                side_effect=lambda n, a=arena: setattr(a, "capacity", 8192)
+            )
+            lane.paged_kv = arena
+        snapshots = []
+        pair.slots[0].g.replay.side_effect = lambda *_: snapshots.append(
+            [e.paged_kv.capacity for e in pair.slots]
+        )
+        # C needs the next page immediately. D crosses after slot 0 exits.
+        pair.batch([[1], [2], [3] * 4081, [4] * 4080], [2, 3, 3, 3])
+        self.assertEqual(
+            snapshots,
+            [
+                [4096, 4096, 8192, 4096],
+                [4096, 4096, 8192, 8192],
+            ],
+        )
+        for lane in pair.slots[2:]:
+            lane.paged_kv.ensure.assert_called_once_with(4097)
+
+    def test_dynamic_batch_eos_refills_finished_slots_in_fifo_order(self):
+        pair = fake_pair(4)
+        a, _, c, _ = pair.slots
+        eos = next(iter(STOP))
+        a.draft.host_packet[1] = eos
+        # Slots 0 and 2 finish together. Distinct prefill tokens identify the
+        # next waiters even if a slot is reused more than once.
+        for lane in (a, c):
+            lane.generate.side_effect = lambda ids, *args, **kwargs: (
+                [ids[0]],
+                {"prefill_s": 0.1},
+            )
+        out, first, end = pair.batch([[i] for i in range(1, 8)], [8, 5, 2, 4, 1, 3, 1])
+        self.assertEqual(
+            out,
+            [
+                [1, eos],
+                [22] * 5,
+                [3, 33],
+                [44] * 4,
+                [5],
+                [6, 33, 33],
+                [7],
+            ],
+        )
+        self.assertEqual(pair.admissions, 7)
+        self.assertEqual(pair.peak_slots, 4)
+        self.assertLessEqual(max(end[0], end[2]), min(first[4], first[5]))
+        self.assertLessEqual(end[6], end[1])
+
+    def test_dynamic_sampler_failure_does_not_poison_reused_lane(self):
+        pair = fake_pair(4)
+        a, _, c, d = pair.slots
+        c.sample_status_host[0] = 1
+        pending = iter(
+            [
+                LaneRequest([3], 4, sampling=NS(top_k=16)),
+                LaneRequest([4], 2, sampling=NS(top_k=64)),
+                LaneRequest([5], 2),
+            ]
+        )
+        finished = []
+        pair.generate(
+            [[1], [2]],
+            [5, 4],
+            refill=lambda i, pending=pending: next(pending, None),
+            on_finish=lambda i, ids, *_: finished.append((i, len(ids))),
+        )
+        self.assertIsInstance(pair.errors[2], NonFiniteLogits)
+        self.assertEqual(pair.errors[:2] + pair.errors[3:], [None] * 3)
+        self.assertEqual(finished, [(3, 2), (3, 2), (1, 4), (0, 5)])
+        self.assertEqual(
+            [call.args[0][2] for call in a.g.replay.call_args_list], [12, 0, 0]
+        )
+        self.assertEqual(c.generate.call_count, 1)
+        d.generate.assert_called_with([5], 1, reuse=False, sampling=None, tools=False)
+        self.assertEqual(d.prepare_sampling.call_count, 1)
+
+    def test_fourth_lane_validates_before_prefill(self):
+        shared = NS(top_k=64)
+        for req in (
+            LaneRequest([4], 2, sampling=shared),
+            LaneRequest([4], 2, sampling=NS(top_k=257)),
+            LaneRequest([4], 0),
+            LaneRequest([4] * 8176, 2),
+        ):
+            with self.subTest(
+                limit=req.limit, length=len(req.ids), sampler=req.sampling
+            ):
+                pair = fake_pair(4)
+                pair.slots[0].ctx = 262144
+                pair.slots[1].ctx = pair.slots[2].ctx = 65536
+                pending = iter([LaneRequest([3], 3, sampling=shared), req])
+                with self.assertRaises(ValueError):
+                    pair.generate(
+                        [[1], [2]],
+                        [3, 3],
+                        refill=lambda i, pending=pending: next(pending, None),
+                    )
+                pair.slots[3].generate.assert_not_called()
+                pair.slots[0].g.replay.assert_not_called()
+
+    def test_batch_stays_at_two_when_extra_slots_do_not_fit(self):
+        pair = fake_pair()
+        pair.max_slots = 4
+        pair.grow = Mock(return_value=False)
+        out, _, _ = pair.batch([[i] for i in range(6)], [6, 2, 2, 2, 2, 2])
+        self.assertEqual(list(map(len, out)), [6, 2, 2, 2, 2, 2])
+        self.assertEqual(pair.admissions, 6)
+        self.assertEqual(pair.peak_slots, 2)
 
     def test_chunk_interleave_during_primary_prefill(self):
         pair = fake_pair()

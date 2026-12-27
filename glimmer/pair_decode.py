@@ -1,4 +1,4 @@
-"""Two independent DFlash lanes sharing a 16-row target pass on SM120."""
+"""Dynamic DFlash lanes sharing a 16-row target pass on SM120."""
 
 from copy import copy
 from dataclasses import dataclass
@@ -12,6 +12,7 @@ from .nvfp4 import (
     _SELF,
     STOP,
     AnswerBudget,
+    D,
     P,
     PhraseLoopGuard,
     RepeatTokenGuard,
@@ -45,7 +46,7 @@ class LaneRequest:
 
 
 class PairDecoder:
-    def __init__(self, engine):
+    def __init__(self, engine, max_slots=2):
         a = engine
         if not (
             a.draft
@@ -58,17 +59,66 @@ class PairDecoder:
             raise ValueError("Pair decode requires the grouped DFlash CUDA graph path")
         if getattr(a, "sparse_global", False):
             raise ValueError("Pair decode requires full global attention")
-        g = a.g
-        b = copy(a)
-        b.slot = 1
-        b.ctx = slot_capacity(a, g.free_memory())
-        if not b.ctx:
+        if max_slots not in (2, 3, 4):
+            raise ValueError("NVFP4 supports two to four running slots")
+        self.max_slots = max_slots if a.paged_kv is not None else 2
+        self.slots = (a,)
+        self.head_input = a.g.alloc(16 * D * 2)
+        self.accept_path = a.g.alloc(17 * 4)
+        self.peak_slots = 0
+        self.active_slots = 0
+        if not self.grow(1):
             raise MemoryError("No room for a second KV slot")
+
+    def grow(self, index):
+        """Keep captured pointers for the engine lifetime. Add rings only on demand."""
+        if index < len(self.slots):
+            return True
+        if index != len(self.slots) or index >= self.max_slots:
+            return False
+        a = self.slots[0]
+        g = a.g
+        free = g.free_memory()
+        b = copy(a)
+        b.slot = index
+        b.ctx = slot_capacity(a, free)
+        if not b.ctx:
+            return False
+        b.rings = None
+        if a.paged_kv is not None:
+            fixed = (
+                39 * a.layers[0].cap * 1024
+                + 5 * min(a.draft.layers[0].cap, 4096) * 4096
+            )
+            if free < fixed + (224 << 20):
+                return False
+            b.paged_kv = g.reserve_kv(b.ctx)
+            b.rings = g.reserve_rings(fixed)
+
+        used = 0
+
+        def ring(size):
+            nonlocal used
+            if b.rings is None:
+                return g.alloc(size)
+            start = at(b.rings.ptr, used)
+            used += size
+            if used > b.rings.bytes_for():
+                raise ValueError("Secondary ring allocation exceeds reservation")
+            return start
+
         b.layers = [copy(l) for l in a.layers]
-        for layer in b.layers:
+        for i, layer in enumerate(b.layers):
             if not layer.local:
                 layer.cap = b.ctx
-            layer.kv = g.alloc(layer.cap * (1024 if layer.local else 288))
+            if layer.local:
+                layer.kv = ring(layer.cap * 1024)
+            else:
+                layer.kv = (
+                    b.paged_kv.ptrs[i // 4]
+                    if b.paged_kv is not None
+                    else g.alloc(layer.cap * 288)
+                )
         b.kvptrs = g.put(np.array([layer.kv.value for layer in b.layers], np.uint64))
         b.start = g.alloc(b.inputs.nbytes)
         b.ids, b.layout = at(b.start, 4), at(b.start, 17 * 4)
@@ -87,41 +137,159 @@ class PairDecoder:
         for layer in d.layers:
             # Draft commits cover at most 2048 trailing tokens plus a 16-row tree.
             layer.cap = min(layer.cap, 4096)
-            layer.cache = g.alloc(layer.cap * 4096)
+            layer.cache = ring(layer.cap * 4096)
         d.ids = g.pinned(17, np.int32)
         d.ids.fill(201818)
         d.packet = g.alloc(17 * 4)
         d.host_packet = g.pinned(17, np.int32)
         d.control = g.alloc(8)
         d.initial = g.pinned(2, np.int32)
-        b.edit_cache = b.host_prefix = b.block_kv = None
-        self.slots = (a, b)
-        # The second attention reads the high eight rows of the joint QKV tile.
-        view = copy(b)
-        view.z = at(a.z, 8 * 8704 * 2)
-        view.a = at(a.a, 8 * 4096 * 2)
-        self.views = (a, view)
+        b.edit_cache = b.host_prefix = b.block_kv = b.pair_decoder = None
+        self.slots += (b,)
+        return True
+
+    def reclaim(self, tokens):
+        """Before a new primary request, return *idle* secondary pages as needed."""
+        a = self.slots[0]
+        if a.paged_kv is None or tokens <= a.paged_kv.capacity:
+            return
+        minimum = a.paged_kv.bytes_for(tokens) - a.paged_kv.mapped_bytes + (160 << 20)
+        if minimum <= a.g.free_memory():
+            return
+        for b in reversed(self.slots[1:]):
+            b.paged_kv.ensure(0, shrink=True)
+            b.rings.trim()
+            if a.g.free_memory() >= minimum:
+                break
+
+    def reserve_lane(self, index, tokens):
+        lane = self.slots[index]
+        if tokens > lane.ctx:
+            return False
+        if getattr(self.slots[1], "rings", None) is None:
+            return True
+        pages = lane.paged_kv
+        rings = getattr(lane, "rings", None)
+        needed = max(0, pages.bytes_for(tokens) - pages.mapped_bytes)
+        if rings:
+            needed += rings.bytes_for() - rings.mapped_bytes
+        if needed and lane.g.free_memory() < needed + (128 << 20):
+            return False
+        # Check the entire generation allowance before dequeuing. Already
+        # active lanes must never have to race a newcomer for the final page.
+        try:
+            if rings:
+                rings.map()
+            pages.ensure(tokens, shrink=index != 0 and pages.capacity > tokens + 16384)
+        except MemoryError:
+            if rings:
+                rings.trim()
+            return False
+        return True
+
+    def reserve_batch(self, lengths):
+        if getattr(self.slots[1], "rings", None) is None:
+            return True
+        self.reclaim(lengths[0])
+        idle = list(self.slots[len(lengths) :])
+        for i, n in enumerate(lengths):
+            if n > self.slots[i].ctx:
+                return False
+            # A short primary can be followed by a *longer second* prompt.
+            # Before admission only, evict idle tail slots until both fit.
+            while not self.reserve_lane(i, n):
+                if not idle:
+                    return False
+                peer = idle.pop()
+                peer.paged_kv.ensure(0, shrink=True)
+                peer.rings.trim()
+        return True
 
     def attention(self, i):
-        for slot, e in enumerate(self.views):
-            e.write_attention(
-                e.layers[i], 8, e.layout, P(), bool(self.share_mask & (1 << slot))
+        for view, width, shared in self.views:
+            view.write_attention(view.layers[i], width, view.layout, P(), shared)
+
+    def draft_attention(self, layer):
+        """Each DFlash proposal sees just its own anchor, masks and history."""
+        a = self.slots[0]
+        for (view, width, _), (_, offset, _) in zip(self.views, self.layout):
+            draft = view.draft.layers[layer]
+            a.g.launch(
+                "draftkv",
+                (40, width, 1),
+                64,
+                at(a.z, offset * 6144 * 2),
+                view.q,
+                draft.cache,
+                draft.qn,
+                draft.kn,
+                view.trig,
+                view.start,
+                draft.cap,
+                0,
             )
+            view.attention(width, draft, True)
+
+    def pack_ids(self):
+        a = self.slots[0]
+        for i, offset, width in self.layout:
+            if i != 0:
+                check(
+                    a.g.d.cuMemcpyDtoDAsync_v2(
+                        at(a.ids, offset * 4),
+                        self.slots[i].ids,
+                        Z(width * 4),
+                        a.g.stream,
+                    )
+                )
 
     def build(self):
-        a, b = self.slots
+        a = self.slots[0]
         g = a.g
-        for i, e in enumerate(self.slots):
+        self.views = []
+        for i, offset, width in self.layout:
+            e = self.slots[i]
+            view = copy(e)
+            view.z = at(a.z, offset * 8704 * 2)
+            view.a = at(a.a, offset * 4096 * 2)
+            view.q = at(a.q, offset * 4096 * 2)
+            self.views.append((view, width, bool(self.share_mask & (1 << i))))
             d = e.draft
             if self.sample_mask & (1 << i):
                 g.upload(e.sample_cfg_host, e.sample_cfg)
                 g.upload(e.sample_recent_host, e.sample_recent)
             g.upload(d.ids, e.start)
-            d.forward(True, self.compact, fused_mlp=True)
-            g.launch("proposal_tree", 1, 16, d.edges, e.ids, e.layout, d.control)
-        check(g.d.cuMemcpyDtoDAsync_v2(at(a.ids, 32), b.ids, Z(32), g.stream))
+            if len(self.layout) == 2:
+                d.hidden_rows(fused_mlp=True)
+                check(
+                    g.d.cuMemcpyDtoDAsync_v2(
+                        at(self.head_input, offset * D * 2),
+                        e.x,
+                        Z(width * D * 2),
+                        g.stream,
+                    )
+                )
+        if len(self.layout) > 2:
+            # Only proposals change. The target still verifies each selected
+            # token with full attention and the original per-request sampler.
+            self.pack_ids()
+            a.draft.hidden_rows(fused_mlp=True, batch=self)
+            a.draft.project_head(a.x, True, self.compact)
+        else:
+            a.draft.project_head(self.head_input, True, self.compact)
+        for view, _, _ in self.views:
+            view.q = a.q
+        for i, offset, width in self.layout:
+            e = self.slots[i]
+            d = e.draft
+            d.select_tree(offset, width, self.compact)
+            g.launch(
+                "proposal_narrow", 1, 16, d.edges, e.ids, e.layout, d.control, width
+            )
+        self.pack_ids()
         a.forward(16, 16, None, peer=self)
-        for index, e in enumerate(self.slots):
+        for index, offset, width in self.layout:
+            e = self.slots[index]
             d = e.draft
             g.launch(
                 "accept_narrow",
@@ -129,11 +297,11 @@ class PairDecoder:
                 16,
                 e.ids,
                 e.layout,
-                at(a.next, index * 32),
+                at(a.next, offset * 4),
                 e.path,
                 d.packet,
                 d.control,
-                8,
+                width,
             )
             g.launch(
                 "compact_path",
@@ -147,10 +315,35 @@ class PairDecoder:
                 e.layers[0].cap,
                 e.ctx,
             )
-            d.commit(16, path=e.path, offset=index * 8)
+            g.launch("pack_accept_path", 1, width, e.path, self.accept_path, offset)
+
+        # Project all accepted tap rows together. The per-slot count and
+        # position stay on device, including on a 4 -> 3 -> 2 transition.
+        a.draft.fc(a.taps, a.y, 16, path=self.accept_path)
+        g.launch("rmsdraft", 16, 256, a.y, a.draft.hidden, a.x, 0)
+        for layer, weights in enumerate(a.draft.layers):
+            weights.kv(a.x, a.z, 16)
+            for index, offset, width in self.layout:
+                e = self.slots[index]
+                cache = e.draft.layers[layer]
+                g.launch(
+                    "commit_kv",
+                    (8, width, 1),
+                    64,
+                    at(a.z, offset * 2048 * 2),
+                    cache.cache,
+                    weights.kn,
+                    e.trig,
+                    e.start,
+                    cache.cap,
+                    at(e.path, 16 * 4),
+                )
+        for index, offset, width in self.layout:
+            e = self.slots[index]
+            d = e.draft
             g.download(d.packet, d.host_packet)
             if self.sample_mask & (1 << index):
-                g.download(e.sample_status, e.sample_status_host[:8])
+                g.download(e.sample_status, e.sample_status_host[:width])
 
     def batch(self, prompts, limits):
         """Run a finite FIFO, preserving submission order in the result."""
@@ -163,20 +356,32 @@ class PairDecoder:
             for i, (ids, cap) in enumerate(zip(prompts, limits))
         ):
             raise ValueError("A prompt cannot fit in the available slots")
-        indices = [0, 1]
-        queue = iter(range(2, len(prompts)))
+        needs = [len(ids) + limit + 15 for ids, limit in zip(prompts, limits)]
+        indices = list(range(getattr(self, "max_slots", 2)))
+        cursor = 2
         result = [None] * len(prompts)
+        declined = set()
 
         def refill(i):
-            n = next(queue, None)
-            if n is not None:
-                indices[i] = n
-                return LaneRequest(prompts[n], limits[n])
+            nonlocal cursor
+            if cursor >= len(prompts) or i in declined:
+                return
+            if (i >= len(self.slots) and not self.grow(i)) or not self.reserve_lane(
+                i, needs[cursor]
+            ):
+                declined.add(i)
+                return
+            indices[i] = cursor
+            cursor += 1
+            declined.clear()
+            return LaneRequest(prompts[cursor - 1], limits[cursor - 1])
 
         def finish(i, tokens, first, end):
             result[indices[i]] = tokens, first, end
 
         self.generate(prompts[:2], limits[:2], on_finish=finish, refill=refill)
+        if cursor != len(prompts):
+            raise MemoryError("No slot can admit the queued prompt")
         for error in self.errors:
             if error is not None:
                 raise error
@@ -198,7 +403,7 @@ class PairDecoder:
         refill=None,
         reuse_primary=False,
     ):
-        """Two physical KV slots. Refill only after all GPU results were consumed."""
+        """Start up to two lanes and admit more only between complete GPU steps."""
         if any(
             len(v) != 2 for v in (prompts, limits, concise, sampling, tools, stop_when)
         ):
@@ -225,27 +430,42 @@ class PairDecoder:
             validate(i, req)
         if sampling[0] is not None and sampling[0] is sampling[1]:
             raise ValueError("Each slot needs an independent sampler")
+        # Direct generate() callers (including bench_concurrent) do not
+        # necessarily perform the server's optional pre-admission check.
+        if not self.reserve_batch([len(req.ids) + req.limit + 15 for req in initial]):
+            raise MemoryError("Insufficient memory for the initial requests")
         prompts, limits, sampling, stop_when = map(
             list, (prompts, limits, sampling, stop_when)
         )
+        nslots = getattr(self, "max_slots", 2)
+        for arr in (prompts, limits, sampling, stop_when):
+            arr.extend([None] * (nslots - 2))
         self.sample_mask = 0
-        self.errors = [None, None]
-        self.widths = [None, None]
-        self.steps, self.proposed, self.accepted = [0, 0], [0, 0], [0, 0]
-        self.prefill = [0.0, 0.0]
-        self.paired = [False, False]
-        self.chunk_yields = [0, 0]
-        self.ordinals = [0, 0]
-        self.cached = [0, 0]
+        self.errors = [None] * nslots
+        self.widths = [None] * nslots
+        self.steps, self.proposed, self.accepted = ([0] * nslots for _ in range(3))
+        self.prefill = [0.0] * nslots
+        self.paired = [False] * nslots
+        self.chunk_yields = [0] * nslots
+        self.ordinals = [0] * nslots
+        self.cached = [0] * nslots
         self.admissions = 0
-        self.starts = [0.0, 0.0]
-        out = [[], []]
-        first, end = [None, None], [None, None]
-        if solo:
-            end[1] = 0.0
-        guards, budgets = [None, None], [None, None]
+        self.peak_slots = 0
+        self.active_slots = 0
+        self.batch_width = [1] * nslots
+        self.starts = [0.0] * nslots
+        out = [[] for _ in range(nslots)]
+        first = [None] * nslots
+        end = [None] * len(initial) + [0.0] * (nslots - len(initial))
+        guards, budgets = [None] * nslots, [None] * nslots
         excluded = self.slots[0].draft.excluded
-        compact = [False, False]
+        compact = [False] * nslots
+
+        def back(i, pos):
+            arena = getattr(self.slots[i], "paged_kv", None)
+            if arena is not None and pos + 16 > arena.capacity:
+                arena.ensure(pos + 16)
+
         self.compact = False
         start = perf_counter()
 
@@ -307,6 +527,7 @@ class PairDecoder:
             # may nest inside graph capture or an unconsumed paired packet.
             e = self.slots[i]
             pos = len(prompts[i]) + len(out[i]) - 1
+            back(i, pos)
             try:
                 tokens = e.draft.verify_tree(
                     pos,
@@ -329,8 +550,14 @@ class PairDecoder:
             request = refill(i)
             if request is not None:
                 validate(i, request)
-                if request.sampling is not None and request.sampling is sampling[1 - i]:
+                if request.sampling is not None and any(
+                    request.sampling is sampler
+                    for j, sampler in enumerate(sampling)
+                    if j != i
+                ):
                     raise ValueError("Each slot needs an independent sampler")
+                if not self.reserve_lane(i, len(request.ids) + request.limit + 15):
+                    raise MemoryError("Insufficient memory for batch refill")
                 admit(i, request, False)
 
         def admit(i, req, original):
@@ -348,8 +575,9 @@ class PairDecoder:
             self.steps[i] = self.proposed[i] = self.accepted[i] = self.chunk_yields[
                 i
             ] = 0
-            self.widths[i] = {8: 0, 12: 0, 16: 0}
+            self.widths[i] = {4: 0, 8: 0, 12: 0, 16: 0}
             self.paired[i] = False
+            self.batch_width[i] = 1
             self.errors[i] = first[i] = end[i] = None
             self.prefill[i] = 0.0
             out[i] = []
@@ -363,26 +591,30 @@ class PairDecoder:
                 else None
             )
             compact[i] = bool(excluded and excluded.isdisjoint(ids))
-            peer = 1 - i
             paused = 0.0
 
             def tick():
                 nonlocal paused
                 before = perf_counter()
-                if end[peer] is not None:
-                    replace(peer)
-                if (
-                    first[peer] is not None
-                    and end[peer] is None
-                    and not (budgets[peer] and budgets[peer].pending)
-                ):
-                    advance(peer)
-                    self.chunk_yields[i] += 1
+                # Only the two initial lanes may nest a new prefill.
+                # Other live lanes can all decode at this safe boundary.
+                if original and i < 2 and end[1 - i] is not None:
+                    replace(1 - i)
+                for peer in range(nslots):
+                    if (
+                        peer != i
+                        and first[peer] is not None
+                        and end[peer] is None
+                        and not (budgets[peer] and budgets[peer].pending)
+                    ):
+                        advance(peer)
+                        self.chunk_yields[i] += 1
                 paused += perf_counter() - before
 
             opts = {}
             if len(ids) > getattr(e, "chunk", 4608):
                 opts["on_chunk"] = tick
+            e.batch_reserve = len(ids) + limit + 15
             try:
                 tokens, stats = e.generate(
                     ids,
@@ -395,6 +627,8 @@ class PairDecoder:
             except NonFiniteLogits as exc:
                 reject(i, exc)
                 return
+            finally:
+                e.batch_reserve = 0
             self.cached[i] = stats.get("cached", 0)
             self.prefill[i] = max(0.0, stats["prefill_s"] - paused)
             first[i] = perf_counter() - start
@@ -410,7 +644,7 @@ class PairDecoder:
         g = self.slots[0].g
         while True:
             previous = self.admissions
-            for i in range(2):
+            for i in range(nslots):
                 if end[i] is not None:
                     replace(i)
             if all(t is not None for t in end):
@@ -423,6 +657,7 @@ class PairDecoder:
                 e = self.slots[i]
                 pos = len(prompts[i]) + len(out[i]) - 1
                 batch = [out[i][-1], *_FINAL]
+                back(i, pos)
                 pred = e.run(batch, pos, 1)[0]
                 if sampling[i] is not None and pred not in STOP:
                     try:
@@ -434,20 +669,28 @@ class PairDecoder:
                 budgets[i] = None
                 update(i, [*_FINAL, pred])
                 e.draft.begin_tree(limits[i] - len(out[i]))
-            active = [i for i in range(2) if end[i] is None]
+            active = [i for i in range(nslots) if end[i] is None]
+            self.active_slots = len(active)
+            self.peak_slots = max(self.peak_slots, len(active))
             if len(active) < 2:
                 if active:
                     advance(active[0])
                 continue
-            self.paired[0] = self.paired[1] = True
-            self.compact = all(compact)
-            self.sample_mask = int(sampling[0] is not None) + 2 * int(
-                sampling[1] is not None
-            )
+            self.compact = all(compact[i] for i in active)
+            self.sample_mask = sum(1 << i for i in active if sampling[i] is not None)
+            widths = {2: (8, 8), 3: (8, 4, 4), 4: (4, 4, 4, 4)}[len(active)]
+            self.layout = []
+            offset = 0
+            for i, width in zip(active, widths):
+                self.layout.append((i, offset, width))
+                offset += width
+                self.paired[i] = True
+                self.batch_width[i] = max(self.batch_width[i], len(active))
             self.share_mask = 0
             for i in active:
                 d = self.slots[i].draft
                 pos = len(prompts[i]) + len(out[i]) - 1
+                back(i, pos)
                 if pos >= 4096 and getattr(
                     self.slots[i].decode_options, "shared_kv", False
                 ):
@@ -455,13 +698,15 @@ class PairDecoder:
                 d.ids[0], d.ids[1] = pos, out[i][-1]
                 if sampling[i] is not None:
                     self.slots[i].prepare_sampling(sampling[i], out[i][-128:], pos)
-            g.replay(
-                ("pair", self.compact, self.sample_mask, self.share_mask), self.build
-            )
+            key = ("pair", self.compact, self.sample_mask, self.share_mask)
+            if active != [0, 1]:
+                key += (tuple(active),)
+            g.replay(key, self.build)
             g.sync()
-            for i, e in enumerate(self.slots):
+            for i, offset, width in self.layout:
+                e = self.slots[i]
                 if sampling[i] is not None:
-                    status = e.sample_status_host[:8]
+                    status = e.sample_status_host[:width]
                     if 1 in status:
                         reject(
                             i, NonFiniteLogits("GPU sampler detected non-finite logits")
@@ -469,16 +714,17 @@ class PairDecoder:
                         continue
                     if 2 in status:
                         try:
-                            update(i, fallback(i, 8 * i), 8)
+                            update(i, fallback(i, offset), width)
                         except NonFiniteLogits as exc:
                             reject(i, exc)
                         continue
                 packet = e.draft.host_packet
                 count = int(packet[0])
-                if not 1 <= count <= 8:
+                if not 1 <= count <= width:
                     raise RuntimeError("Invalid paired token count")
-                update(i, packet[1 : count + 1].tolist(), 8)
+                update(i, packet[1 : count + 1].tolist(), width)
         g.sync()
+        self.active_slots = 0
         if reuse_primary:
             # The shared target scratch is transient. Only publish the primary
             # lane's committed prefix, with a conservative ring overwrite bound.

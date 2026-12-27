@@ -427,11 +427,11 @@ class Draft:
         else:
             build()
 
-    def forward(self, native_head, compact=False, *, fused_mlp=False):
+    def hidden_rows(self, *, fused_mlp=False, batch=None):
         e = self.e
         launch, emb = e.g.launch, e.embedding
         launch("embed", 16, 256, emb.w, emb.ws, emb.mult, e.ids, e.r, P(), P())
-        for l in self.layers:
+        for layer_idx, l in enumerate(self.layers):
             for j, (base, proj) in enumerate(l.conv):
                 launch("rmsdraft", 16, 256, e.r, l.post if j else l.pre, e.x, 1)
                 launch("interleave16", D // 64, 128, e.x, e.g.repack[0], 16, D)
@@ -439,21 +439,24 @@ class Draft:
                 launch("mix", 416, 256, e.x, self.conv, base, e.h, P(), 0)
                 if j == 0:
                     l.qkv(e.h, e.z, 16)
-                    launch(
-                        "draftkv",
-                        (40, 16, 1),
-                        64,
-                        e.z,
-                        e.q,
-                        l.cache,
-                        l.qn,
-                        l.kn,
-                        e.trig,
-                        e.start,
-                        l.cap,
-                        0,
-                    )
-                    e.attention(16, l, True)
+                    if batch is None:
+                        launch(
+                            "draftkv",
+                            (40, 16, 1),
+                            64,
+                            e.z,
+                            e.q,
+                            l.cache,
+                            l.qn,
+                            l.kn,
+                            e.trig,
+                            e.start,
+                            l.cap,
+                            0,
+                        )
+                        e.attention(16, l, True)
+                    else:
+                        batch.draft_attention(layer_idx)
                     l.o(e.a, e.y, 16)
                 elif fused_mlp and l.gu.residual and l.down.residual:
                     q, s = e.g.repack
@@ -495,20 +498,35 @@ class Draft:
                         l.down(e.h, e.y, 16)
                 launch("mix", 416, 256, e.y, self.conv, base, P(), e.r, 1)
         launch("rmsdraft", 16, 256, e.r, self.norm, e.x, 1)
+
+    def forward(self, native_head, compact=False, *, fused_mlp=False):
+        self.hidden_rows(fused_mlp=fused_mlp)
+        self.project_head(self.e.x, native_head, compact)
+        self.select_tree(0, 16, compact)
+
+    def project_head(self, x, native_head, compact):
+        e = self.e
+        launch = e.g.launch
         # Only the BF16 head leaves interleaved inputs for the selector.
         active = VOCAB - len(self.excluded) if compact else VOCAB
-        order = self.head.order if compact else P()
         if not native_head:
-            e.head(e.x, e.logits, 16, scores=True)
+            e.head(x, e.logits, 16, scores=True)
         else:
-            self.head(e.x, e.logits, 16, scores=True, score_rows=active)
-            launch("interleave16", D // 64, 128, e.x, e.g.repack[0], 16, D)
+            self.head(x, e.logits, 16, scores=True, score_rows=active)
+            launch("interleave16", D // 64, 128, x, e.g.repack[0], 16, D)
         launch("dense16", 32, 128, self.rank, e.g.repack[0], self.conv, 256)
+
+    def select_tree(self, offset, width, compact):
+        e = self.e
+        launch = e.g.launch
+        active = VOCAB - len(self.excluded) if compact else VOCAB
+        order = self.head.order if compact else P()
+        logits = at(e.logits, offset * VOCAB * 4)
         launch(
             "shortlist",
-            (64, 15, 1),
+            (64, width - 1, 1),
             256,
-            e.logits,
+            logits,
             self.partials,
             self.top,
             0,
@@ -517,9 +535,9 @@ class Draft:
         )
         launch(
             "shortlist",
-            (1, 15, 1),
+            (1, width - 1, 1),
             256,
-            e.logits,
+            logits,
             self.partials,
             self.top,
             1,
@@ -529,12 +547,12 @@ class Draft:
         if e.tree:
             launch(
                 "edges16",
-                (16, 15, 1),
+                (16, width - 1, 1),
                 512,
-                e.logits,
+                logits,
                 self.top,
                 e.ids,
-                self.conv,
+                at(self.conv, offset * 256 * 2),
                 self.pred,
                 self.succ,
                 self.edges,

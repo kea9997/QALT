@@ -1,4 +1,4 @@
-"""Compare two resident engines under a FIFO backlog with two running slots.
+"""Compare two resident engines under a FIFO backlog with two or four running slots.
 
 Run once per engine, then use "report basalt.jsonl qalt.jsonl". The Basalt
 clock includes native pipe transit. Both exclude model loading, tokenization
@@ -44,12 +44,16 @@ def workloads(tok):
     }
 
 
-def basalt_batch(proc, prompts, limits):
+def basalt_batch(proc, prompts, limits, max_slots=2, stats=None):
     """Route admission tokens and batch tokens by slot generation.
 
     Pre-encode every request before starting the timer. One queued BGEN
     replaces each BDONE, even if the other slot is still decoding.
     """
+    if max_slots not in (2, 4) or len(prompts) != len(limits) or not prompts:
+        raise ValueError("Invalid slot ceiling or batch")
+    active = set()
+    peak = 0
     ids = [",".join(map(str, seq)) for seq in prompts]
     out = [[] for _ in ids]
     first, end = [None] * len(ids), [None] * len(ids)
@@ -67,8 +71,9 @@ def basalt_batch(proc, prompts, limits):
             proc.stdin.flush()
 
     start = perf_counter()
-    admit(0, True)
-    admit(1)
+    initial = min(len(ids), max_slots)
+    for i in range(initial):
+        admit(i, more=i + 1 < initial)
     while slots:
         line = proc.stdout.readline()
         if not line:
@@ -87,7 +92,11 @@ def basalt_batch(proc, prompts, limits):
             continue
         if tag not in ("T", "BT", "BADM", "BDONE"):
             continue
+        if tag in ("T", "BADM") and not admitting:
+            raise RuntimeError(line)
         slot = admitting[0] if tag == "T" else int(fields[1])
+        if slot not in slots:
+            raise RuntimeError(line)
         index = slots[slot]
         now = perf_counter() - start
         if tag in ("T", "BT"):
@@ -99,18 +108,23 @@ def basalt_batch(proc, prompts, limits):
             if admitting.popleft() != slot or fields[2] not in ("0", "1", "2"):
                 raise RuntimeError(line)
             if fields[2] != "0":
+                active.add(slot)
+                peak = max(peak, len(active))
                 continue
         elif fields[3] not in ("length", "stop") or int(fields[2]) != len(out[index]):
             raise RuntimeError(line)
         end[index] = now
+        active.discard(slot)
         del slots[slot]
         if pending:
             admit(slot)
+    if stats is not None:
+        stats["peak_slots"] = peak
     return out, first, end
 
 
 @contextmanager
-def basalt(a):
+def basalt(a, stats):
     env = os.environ.copy()
     env["PATH"] = (
         str(Path(sys.prefix) / "Lib/site-packages/nvidia/cu13/bin/x86_64")
@@ -130,7 +144,7 @@ def basalt(a):
         "--max-context",
         str(a.ctx),
         "--max-running",
-        "2",
+        str(a.slots),
         "--stop-eos",
         "--eos-ids",
         ",".join(map(str, STOP)),
@@ -160,8 +174,10 @@ def basalt(a):
                 raise RuntimeError("No Basalt READY")
 
             def run(prompts, limits):
-                basalt_batch(proc, [[1], [2]], [1, 1])
-                return basalt_batch(proc, prompts, limits)
+                basalt_batch(
+                    proc, [[i + 1] for i in range(a.slots)], [1] * a.slots, a.slots
+                )
+                return basalt_batch(proc, prompts, limits, a.slots, stats)
 
             yield run
         finally:
@@ -175,7 +191,7 @@ def basalt(a):
 
 
 @contextmanager
-def qalt(a):
+def qalt(a, stats):
     from .pair_decode import PairDecoder
 
     e = Engine(
@@ -186,11 +202,24 @@ def qalt(a):
         a.assistant,
         answer_budget=False,
         number_grammar=False,
+        paged_kv=a.paged_kv,
     )
     try:
         print("chunk", e.chunk, file=sys.stderr)
         if a.engine == "qalt":
-            yield PairDecoder(e).batch
+            decoder = PairDecoder(e, max_slots=a.slots)
+
+            def run(prompts, limits):
+                result = decoder.batch(prompts, limits)
+                stats["peak_slots"] = decoder.peak_slots
+                stats["available_slots"] = len(decoder.slots)
+                pages = [getattr(slot, "paged_kv", None) for slot in decoder.slots]
+                stats["paged_kv"] = any(p is not None for p in pages)
+                if stats["paged_kv"]:
+                    stats["mapped_bytes"] = [p.mapped_bytes if p else 0 for p in pages]
+                return result
+
+            yield run
         else:
 
             def serial(prompts, limits):
@@ -207,6 +236,8 @@ def qalt(a):
                     outputs.append(tokens)
                 return outputs, first, end
 
+            stats["paged_kv"] = getattr(e, "paged_kv", None) is not None
+            stats["peak_slots"] = 1
             yield serial
     finally:
         e.g.close()
@@ -218,6 +249,17 @@ def verify(row):
         len(row[k]) != count for k in ("hashes", "cap", "n", "ttft", "end", "outputs")
     ):
         raise ValueError("Missing result")
+    slots = row.get("slots", 1 if row["engine"] == "serial" else 2)
+    if type(slots) is not int or slots not in (
+        (1,) if row["engine"] == "serial" else (2, 4)
+    ):
+        raise ValueError("Invalid slot ceiling")
+    if "peak_slots" in row:
+        peak = row["peak_slots"]
+        if type(peak) is not int or not 1 <= peak <= min(slots, count):
+            raise ValueError("Invalid peak slots")
+    if any(type(x) is not int or x < 1 for k in ("cap", "n", "prompt") for x in row[k]):
+        raise ValueError("Invalid token count")
     if row["cap"] != row["n"]:
         raise ValueError(f"Different generated lengths in {row['case']}: {row['n']}")
     if not all(
@@ -227,7 +269,7 @@ def verify(row):
         raise ValueError("Invalid clock")
 
 
-def compare(base, candidate, serial=None):
+def compare(base, candidate, serial=None, *, aggregate=False):
     def index(rows, engines):
         data = {}
         for row in rows:
@@ -242,12 +284,17 @@ def compare(base, candidate, serial=None):
     controls = index(serial, {"serial"}) if serial is not None else None
     if b.keys() != q.keys() or not b:
         raise ValueError("Unmatched workloads")
+    ceilings = {row.get("slots", 2) for data in (b, q) for row in data.values()}
+    if len(ceilings) != 1:
+        raise ValueError("Unequal or inconsistent slot ceilings")
+    slots = ceilings.pop()
     last = max(t for _, t in b)
     if last < 1:
         raise ValueError("Missing timed runs")
-    for name in dict.fromkeys(k[0] for k in b):
+    cases = list(dict.fromkeys(k[0] for k in b))
+    for name in cases:
         ref = b.get((name, 0))
-        report = {"case": name, "trials": last}
+        report = {"case": name, "trials": last, "slots": slots}
         for label, data in (("basalt", b), ("qalt", q)):
             rows = [data.get((name, t)) for t in range(last + 1)]
             if not ref or any(
@@ -258,7 +305,14 @@ def compare(base, candidate, serial=None):
                 for r in rows
             ):
                 raise ValueError("Missing trials or unequal work")
-            report[label] = median(sum(r["n"]) / max(r["end"]) for r in rows[1:])
+            timed = rows[1:]
+            report[label] = median(sum(r["n"]) / max(r["end"]) for r in timed)
+            if all("peak_slots" in row for row in timed):
+                report[label + "_peak_slots"] = [row["peak_slots"] for row in timed]
+            if label == "qalt" and all("mapped_bytes" in row for row in timed):
+                report["qalt_mapped_bytes_after_batch"] = [
+                    sum(row["mapped_bytes"]) for row in timed
+                ]
             for field in ("ttft", "end"):
                 report[label + "_" + field] = [
                     median(x) for x in zip(*(r[field] for r in rows[1:]))
@@ -275,6 +329,37 @@ def compare(base, candidate, serial=None):
                 for i, expected in enumerate(control["outputs"])
             ]
         yield report
+    if aggregate:
+        # A complete trial is a series of separate workloads. Sum wall
+        # durations first, then take the median rate over complete trials.
+        tokens = sum(sum(b[name, 0]["n"]) for name in cases)
+        requests = sum(len(b[name, 0]["n"]) for name in cases)
+        total = {
+            "case": "total",
+            "trials": last,
+            "slots": slots,
+            "requests_per_trial": requests,
+            "tokens_per_trial": tokens,
+        }
+        for label, data in (("basalt", b), ("qalt", q)):
+            seconds = [
+                sum(max(data[name, t]["end"]) for name in cases)
+                for t in range(1, last + 1)
+            ]
+            total[label + "_seconds"] = seconds
+            total[label] = median(tokens / sec for sec in seconds)
+        total["improvement_pct"] = 100 * (total["qalt"] / total["basalt"] - 1)
+        if controls is not None:
+            total["matched_timed_outputs"] = sum(
+                actual == expected
+                for name in cases
+                for t in range(1, last + 1)
+                for actual, expected in zip(
+                    q[name, t]["outputs"], controls[name, 0]["outputs"]
+                )
+            )
+            total["timed_outputs"] = requests * last
+        yield total
 
 
 def main():
@@ -288,6 +373,11 @@ def main():
         )
         p.add_argument(
             "--serial", type=Path, help="Optional serial control run with --repeat 0"
+        )
+        p.add_argument(
+            "--aggregate",
+            action="store_true",
+            help="Append aggregate throughput from the sum of case times in each timed trial",
         )
         args = p.parse_args(sys.argv[2:])
         if len(args.files) not in (1, 2) or (len(args.files) == 1 and args.serial):
@@ -312,7 +402,7 @@ def main():
             runs = [[r for r in combined if r["engine"] == name] for name in names]
             if not runs[-1]:
                 runs.pop()
-        for row in compare(*runs):
+        for row in compare(*runs, aggregate=args.aggregate):
             print(json.dumps(row))
         return
     p.add_argument("--engine", required=True, choices=["basalt", "qalt", "serial"])
@@ -329,13 +419,20 @@ def main():
     p.add_argument("--ctx", type=int, default=262144)
     p.add_argument("--date", type=date.fromisoformat, default=date.today())
     p.add_argument("--chunk", type=int)
+    p.add_argument("--slots", type=int, choices=(2, 4), default=2)
+    p.add_argument(
+        "--no-paged-kv",
+        action="store_false",
+        dest="paged_kv",
+        help="Use contiguous KV on QALT or the serial reference",
+    )
     a = p.parse_args()
     if (
         a.repeat < 0
         or len(set(a.cases)) != len(a.cases)
-        or (a.chunk is not None and a.engine == "basalt")
+        or ((a.chunk is not None or not a.paged_kv) and a.engine == "basalt")
     ):
-        p.error("Invalid repeat count, duplicate case or QALT-only chunk setting")
+        p.error("Invalid repeat count, duplicate case or QALT-only configuration")
     tok = TextTokenizer(a.model)
     tok.template.globals["strftime_now"] = a.date.strftime
     cases = workloads(tok)
@@ -343,8 +440,9 @@ def main():
         prompts, limits = cases[name]
         if any(len(ids) + cap + 15 > a.ctx for ids, cap in zip(prompts, limits)):
             p.error("Insufficient context")
+    stats = {}
     with (
-        (basalt if a.engine == "basalt" else qalt)(a) as run,
+        (basalt if a.engine == "basalt" else qalt)(a, stats) as run,
         a.output.open("w", encoding="utf8") as file,
     ):
         for trial in range(a.repeat + 1):
@@ -353,6 +451,8 @@ def main():
                 out, first, end = run(prompts, limits)
                 row = {
                     "engine": a.engine,
+                    "slots": a.slots if a.engine != "serial" else 1,
+                    **stats,
                     "date": a.date.isoformat(),
                     "ctx": a.ctx,
                     "trial": trial,
@@ -366,10 +466,10 @@ def main():
                     "end": end,
                     "tps": sum(map(len, out)) / max(end),
                 }
+                verify(row)
                 line = json.dumps(row)
                 print(line, file=file, flush=True)
                 print(line, flush=True)
-                verify(row)
 
 
 if __name__ == "__main__":

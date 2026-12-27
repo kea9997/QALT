@@ -844,7 +844,25 @@ class Runtime:
         def mean(field):
             return round(sum(row[field] for row in rows) / max(len(rows), 1), 2)
 
+        kv = {}
+        arena = getattr(self.engine, "paged_kv", None)
+        if (
+            arena is not None
+            and self.backend == "nvfp4"
+            and isinstance(arena.mapped_bytes, int)
+        ):
+            pair = getattr(self.engine, "pair_decoder", None)
+            lanes = pair.slots if pair else (self.engine,)
+            kv["kv"] = {
+                "paged": True,
+                "active_slots": pair.active_slots if pair else 0,
+                "peak_slots": pair.peak_slots if pair else 0,
+                "mapped_bytes": [lane.paged_kv.mapped_bytes for lane in lanes],
+                "ring_bytes": [lane.rings.mapped_bytes for lane in lanes[1:]],
+                "primary_full_bytes": arena.bytes_for(self.ctx),
+            }
         return {
+            **kv,
             "engine": {
                 "model": self.model_id,
                 "version": VERSION,
@@ -980,6 +998,7 @@ class LocalServer(ThreadingHTTPServer):
     dashboard = None
     no_auth = False
     pair_decode = False
+    max_batch_size = 4
 
     def dispatch(self, job):
         jobs = [job]
@@ -1585,7 +1604,9 @@ class Handler(BaseHTTPRequestHandler):
             effective["draft_mode"] = stats["draft_mode"]
         if "batch_index" in stats:
             effective.update(
-                batch_index=stats["batch_index"], prefill_yields=stats["chunk_yields"]
+                batch_index=stats["batch_index"],
+                batch_size=stats.get("batch_size", 2),
+                prefill_yields=stats["chunk_yields"],
             )
         timings = build_timings(stats)
         if self.streaming:
@@ -1649,7 +1670,19 @@ def main():
         "--pair-decode",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Continuously batch NVFP4 chats with two KV slots and interleaved prefill",
+        help="Continuously batch NVFP4 chats with interleaved prefill",
+    )
+    parser.add_argument(
+        "--max-batch-size",
+        type=int,
+        choices=range(1, 5),
+        default=4,
+        help="Limit active NVFP4 requests (1 disables batching, default 4)",
+    )
+    parser.add_argument(
+        "--no-paged-kv",
+        action="store_true",
+        help="Use contiguous KV storage (at most two active requests)",
     )
     parser.add_argument(
         "--preload", action="store_true", help="Load weights before serving"
@@ -1756,6 +1789,8 @@ def main():
         help="DFlash-2 directory, 'ko', 'stock', or 'none' (INT4 only)",
     )
     args = parser.parse_args()
+    if args.no_paged_kv:
+        os.environ["QALT_PAGED_KV"] = "0"
     if (args.dashboard_tailnet or args.dashboard_history) and not args.dashboard_port:
         parser.error("Dashboard options require --dashboard-port")
     if not 1 <= args.ctx <= 262144 or (args.device is not None and args.device < 0):
@@ -1795,7 +1830,8 @@ def main():
         parser.error("--cold-idle and --battery-idle must be non-negative")
     with LocalServer(("127.0.0.1", args.port), Handler) as server:
         server.no_auth = args.no_auth
-        server.pair_decode = args.pair_decode
+        server.max_batch_size = args.max_batch_size
+        server.pair_decode = args.pair_decode and args.max_batch_size > 1
         server.auth = None if args.no_auth else ("Bearer " + key).encode()
         server.runtime = Runtime(
             args.ctx,

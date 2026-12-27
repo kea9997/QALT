@@ -1001,7 +1001,7 @@ __device__ __forceinline__ int continuation(const int* index, const int* end) {
 // one extra rank for a copy missing from the assistant's top sixteen.
 template<bool Copy>
 __device__ __forceinline__ void rank_tree(const float* lattice, int* ids, int* layout,
-                                          const int* control, const int* index, int calibration=100) {
+                                          const int* control, const int* index, int calibration=100, int nodes=16) {
     constexpr unsigned mask=Copy ? 0xffffffffu : 0xffffu;
     constexpr int width=Copy ? 32 : 16;
     __shared__ int tail[32], extra[16];
@@ -1017,7 +1017,7 @@ __device__ __forceinline__ void rank_tree(const float* lattice, int* ids, int* l
         layout[16+lane]=0;
     }
     __syncwarp(mask);
-    for(int j=1;j<=15;j++) {
+    for(int j=1;j<nodes;j++) {
         int off=depth*272;
         double score=lattice[off+16+rank*16+(lane&15)];
         double top=score;
@@ -1081,6 +1081,11 @@ __device__ __forceinline__ void rank_tree(const float* lattice, int* ids, int* l
 }
 extern "C" __global__ void proposal_tree(const float* lattice,int* ids,int* layout,const int* control) {
     rank_tree<false>(lattice,ids,layout,control,nullptr);
+}
+// Only the packed prefix of each lane has vocabulary scores.
+extern "C" __global__ void proposal_narrow(const float* lattice,int* ids,int* layout,
+                                          const int* control,int width) {
+    rank_tree<false>(lattice,ids,layout,control,nullptr,100,width);
 }
 extern "C" __global__ void calibrated_tree(const float* lattice,int* ids,int* layout,const int* control,int calibration) {
     rank_tree<false>(lattice,ids,layout,control,nullptr,calibration);
@@ -1457,6 +1462,15 @@ extern "C" __global__ void output16(const uint2* w,const unsigned* ws,const floa
 TILE16(16,16)
 TILE16(8,16)
 TILE16(32,64)
+
+// Construct a single 16-row gather for the draft feature projection.
+// Duplicate only the last valid row inside this lane. commit_kv checks
+// the individual counts, so padding never enters any persistent ring.
+extern "C" __global__ void pack_accept_path(const int* path, int* packed, int offset) {
+    int i=threadIdx.x;
+    packed[offset+i]=offset+path[min(i,path[16]-1)];
+    if(!offset && !i) packed[16]=16;
+}
 
 // Fuse accepted feature selection with the assistant FC input packing.
 extern "C" __global__ void gather_taps(const unsigned* x, uint4* out, const int* path) {

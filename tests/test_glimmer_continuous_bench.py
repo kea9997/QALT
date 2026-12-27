@@ -60,6 +60,51 @@ BDONE 1 2 length 1.0
         self.assertLessEqual(end[0], first[3])
         self.assertLessEqual(end[3], end[2])
 
+    def test_four_slots_and_out_of_order_completions(self):
+        engine = proc("""BADM 0 2
+BADM 1 2
+T 12
+BADM 2 1
+BADM 3 2
+BT 1 21 22
+BDONE 1 2 length 1.0
+BT 3 31 32
+BDONE 3 2 length 1.0
+BT 0 41 42
+BDONE 0 2 length 1.0
+BT 2 13
+BDONE 2 2 length 1.0
+""")
+        stats = {}
+        out, _, _ = basalt_batch(engine, [[40], [41], [42], [43]], [2] * 4, 4, stats)
+        self.assertEqual(
+            engine.stdin.getvalue().splitlines(),
+            [
+                "BGEN 0 2 more=1 40",
+                "BGEN 1 2 more=1 41",
+                "BGEN 2 2 more=1 42",
+                "BGEN 3 2 43",
+            ],
+        )
+        self.assertEqual(out, [[41, 42], [21, 22], [12, 13], [31, 32]])
+        self.assertEqual(stats["peak_slots"], 4)
+
+    def test_short_queue_never_waits_for_a_nonexistent_slot(self):
+        engine = proc("""BADM 0 1
+BADM 1 2
+BT 0 44
+BDONE 0 1 length 0.5
+BT 1 55
+BDONE 1 1 length 0.5
+""")
+        stats = {}
+        out, _, _ = basalt_batch(engine, [[1], [2]], [1, 1], 4, stats)
+        self.assertEqual(out, [[44], [55]])
+        self.assertEqual(stats["peak_slots"], 2)
+        self.assertEqual(
+            engine.stdin.getvalue().splitlines(), ["BGEN 0 1 more=1 1", "BGEN 1 1 2"]
+        )
+
     def test_incomplete_and_invalid_runs_fail(self):
         for line in (
             "BWAIT 0",
@@ -94,6 +139,50 @@ BDONE 1 2 length 1.0
         control[0]["hashes"][0] = "different"
         with self.assertRaises(ValueError):
             list(compare(base, candidate, control))
+
+    def test_mixed_or_impossible_slot_limits_rejected(self):
+        for change in (
+            {"slots": 4},
+            {"slots": 3},
+            {"slots": 2, "peak_slots": 3},
+            {"peak_slots": 0},
+            {"n": [0, 64], "cap": [0, 64]},
+        ):
+            candidate = rows("qalt")
+            candidate[1].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                list(compare(rows("basalt"), candidate))
+        candidate = rows("qalt")
+        for r in candidate:
+            r.update(slots=2, peak_slots=1)
+        (report,) = compare(rows("basalt"), candidate)
+        self.assertEqual(report["qalt_peak_slots"], [1, 1, 1])
+
+    def test_aggregate_uses_matched_trials_and_skips_warmup(self):
+        def data(engine):
+            a, b = rows(engine), rows(engine)
+            for r, delay in zip(b, [999.0, 6.0, 3.0, 1.0]):
+                r.update(case="second", end=[0.8, delay])
+            for r in a + b:
+                r["slots"] = 1 if engine == "serial" else 4
+            return a + b
+
+        base = data("basalt")
+        candidate = data("qalt")
+        control = [r for r in data("serial") if r["trial"] == 0]
+        for r in candidate:
+            r.update(end=[0.5, 1.0], mapped_bytes=[1, 2])
+        candidate[0]["outputs"][0] = "warmup"
+        candidate[1]["outputs"][1] = "different"
+        first, second, total = compare(base, candidate, control, aggregate=True)
+        self.assertEqual(first["qalt_mapped_bytes_after_batch"], [3, 3, 3])
+        self.assertEqual(second["slots"], 4)
+        self.assertEqual(total["tokens_per_trial"], 192)
+        self.assertEqual(total["basalt_seconds"], [7.0, 5.0, 4.0])
+        self.assertEqual(total["basalt"], 192 / 5)
+        self.assertEqual(total["qalt"], 96.0)
+        self.assertEqual(total["matched_timed_outputs"], 11)
+        self.assertEqual(total["timed_outputs"], 12)
 
     def test_compare_requires_same_work_and_complete_timing(self):
         base = rows("basalt")

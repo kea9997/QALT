@@ -12,7 +12,7 @@ def eligible(req):
     messages = req.get("messages")
     k = req.get("top_k")
     # This is only the queue filter. Full validation and tool normalization
-    # happen before admitting either request to the GPU.
+    # happen before admitting a request to the GPU.
     return (
         not any(req.get(k) for k in ("stop", "selective_prefill", "functions"))
         and req.get("draft_mode", "auto") in ("auto", "on")
@@ -65,7 +65,7 @@ def prepare(api, rt, req, slot):
 
 
 class DeferredMonitor:
-    """Only the primary stream owns the dashboard live row. Record both on finish."""
+    """Only the primary stream owns the dashboard live row. Record each on finish."""
 
     def __init__(self, board):
         self.board = board
@@ -119,7 +119,13 @@ def try_pair(server, jobs, api):
         ):
             return False
         if pair is None:
-            pair = e.pair_decoder = PairDecoder(e)
+            pair = e.pair_decoder = PairDecoder(
+                e, max_slots=getattr(server, "max_batch_size", 4)
+            )
+        if hasattr(pair, "reserve_batch") and not pair.reserve_batch(
+            [len(row[0]) + row[1] + 15 for row in ready]
+        ):
+            return False
     except (
         KeyError,
         ValueError,
@@ -134,12 +140,13 @@ def try_pair(server, jobs, api):
     # The driver is the only queue consumer. Never bypass an incompatible
     # head, even when the other physical slot has more room.
     jobs = list(jobs)
-    if len(jobs) == 1:
-        jobs.append(None)
-        ready.append(None)
-    flows = [None, None]
-    callbacks = [None, None]
-    options = [None, None]
+    nslots = getattr(pair, "max_slots", 2)
+    jobs.extend([None] * (nslots - len(jobs)))
+    ready.extend([None] * (nslots - len(ready)))
+    flows = [None] * nslots
+    callbacks = [None] * nslots
+    options = [None] * nslots
+    budget_blocked = set()
     deferred = []
     blocked = None
     draining = False
@@ -213,6 +220,7 @@ def try_pair(server, jobs, api):
             else jobs[i][1].get("draft_mode", "auto"),
             "chunk_yields": pair.chunk_yields[i],
             "batch_index": pair.ordinals[i],
+            "batch_size": pair.batch_width[i] if hasattr(pair, "batch_width") else 2,
             "proposed": pair.proposed[i],
             "accepted": pair.accepted[i],
             "steps": pair.steps[i],
@@ -232,7 +240,7 @@ def try_pair(server, jobs, api):
     def early(i, tokens, first_s, end_s):
         nonlocal draining
         # Cross-turn tool recovery may run another forward pass. Wait for
-        # both graphs to finish before reusing either lane's scratch space.
+        # all graphs to finish before reusing either lane's scratch space.
         if not ready[i][4] or not api.recent_turn_tool_signatures(ready[i][3]):
             finish(i, tokens, first_s, end_s)
         else:
@@ -304,11 +312,21 @@ def try_pair(server, jobs, api):
                 return
             blocked = candidate, row
         candidate, row = blocked
-        if len(row[0]) + row[1] + 15 > pair.slots[i].ctx:
+        tokens = len(row[0]) + row[1] + 15
+        if i in budget_blocked:
+            return
+        if i >= len(pair.slots) and (tokens > 65536 or not pair.grow(i)):
+            budget_blocked.add(i)
+            return
+        if tokens > pair.slots[i].ctx or (
+            hasattr(pair, "reserve_lane") and not pair.reserve_lane(i, tokens)
+        ):
+            budget_blocked.add(i)
             return
         if pending.get_nowait() is not candidate:
             raise RuntimeError("Unexpected queue consumer")
         blocked = None
+        budget_blocked.clear()
         admitted += 1
         if flows[i]:
             flows[i].close()
@@ -334,12 +352,12 @@ def try_pair(server, jobs, api):
             tools=[r.tools for r in lanes],
             stop_when=[r.stop_when for r in lanes],
         )
-        for i in range(2):
+        for i in range(nslots):
             finish(i, out[i], first[i], end[i])
     except (MemoryError, RuntimeError, ValueError, OSError) as exc:
         if isinstance(exc, (MemoryError, RuntimeError)):
             rt.unload()
-        for i in range(2):
+        for i in range(nslots):
             fail(i, exc)
     finally:
         for job in jobs:

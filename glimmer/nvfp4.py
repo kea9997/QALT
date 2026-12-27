@@ -575,7 +575,11 @@ class Layer:
         self.cap = (
             local_capacity(engine.ctx, engine.chunk) if self.local else engine.ctx
         )
-        self.kv = g.alloc(self.cap * (1024 if self.local else 288))
+        self.kv = (
+            engine.paged_kv.ptrs[i // 4]
+            if not self.local and engine.paged_kv is not None
+            else g.alloc(self.cap * (1024 if self.local else 288))
+        )
         self.bounds = None if self.local else g.alloc(((self.cap + 63) // 64) * 1024)
         p = PREFIX + f"layers.{i}."
         a, m = p + "self_attn.", p + "mlp."
@@ -645,6 +649,7 @@ class Layer:
 
 
 class Engine:
+    paged_kv = None
     decode_options = DecodeOptions(
         adaptive=True, fused_mlp=True, shared_kv=True, native_lookup=True, calibration=0
     )
@@ -672,6 +677,7 @@ class Engine:
         sparse_k_mid=128,
         sparse_rad_alpha=0.25,
         warm_snapshot=None,
+        paged_kv=None,
     ):
         auto = chunk is None
         if auto:
@@ -741,6 +747,29 @@ class Engine:
             raise MemoryError(
                 "Insufficient dedicated VRAM. Check for another loaded model, reduce --ctx or omit --assistant."
             )
+        # Preserve the full-context VRAM preflight above. Only the 13 global
+        # layers grow with the sequence. The 39 local rings stay resident.
+        self.paged_kv = None
+        if paged_kv is True or (
+            paged_kv is None
+            and ctx >= 32768
+            and os.environ.get("QALT_PAGED_KV", "1") != "0"
+        ):
+            try:
+                self.paged_kv = g.reserve_kv(ctx)
+            except (
+                AttributeError,
+                RuntimeError,
+                MemoryError,
+                OSError,
+                ValueError,
+            ) as exc:
+                if paged_kv is True:
+                    g.close()
+                    raise
+                warnings.warn(
+                    f"Paged KV unavailable ({exc}), using flat KV", RuntimeWarning
+                )
         self.chunk = chunk
         # The same packed weights serve small residual projections and
         # cuBLASLt prefill. Without Lt, keep the BF16 projection layout.
@@ -891,6 +920,7 @@ class Engine:
                     sparse_k_mid=sparse_k_mid,
                     sparse_rad_alpha=sparse_rad_alpha,
                     warm_snapshot=None,
+                    paged_kv=paged_kv,
                 )
                 return
         if f is None:
@@ -1218,8 +1248,11 @@ class Engine:
         if peer is not None and peer.sample_mask:
             # Offset the output and logits together. Each lane's CUDA kernel
             # starts at local row zero and sees its own tree, history and seed.
-            for i, lane in enumerate(peer.slots):
-                lane.select_rows(8, peer.sample_mask & (1 << i), lane.layout, i * 8)
+            for i, offset, width in peer.layout:
+                lane = peer.slots[i]
+                lane.select_rows(
+                    width, peer.sample_mask & (1 << i), lane.layout, offset
+                )
         else:
             self.select_rows(scores, sample_mode, tree)
 
@@ -1284,6 +1317,8 @@ class Engine:
             raise ValueError("Invalid context or chunk range")
         if min(ids) < 0 or max(ids) >= VOCAB:
             raise ValueError("Invalid token")
+        if self.paged_kv is not None and offset + n > self.paged_kv.capacity:
+            self.paged_kv.ensure(offset + n)
         g = self.g
         self.inputs[0] = offset
         self.inputs[1 : 1 + n] = ids
@@ -1424,6 +1459,10 @@ class Engine:
                 selective_applied = True
         if not prompt or limit <= 0 or len(prompt) + limit > self.ctx:
             raise ValueError("Prompt and generation must fit --ctx")
+        pair = getattr(self, "pair_decoder", None)
+        reserved = getattr(self, "batch_reserve", 0)
+        if pair is not None and not reserved:
+            pair.reclaim(min(self.ctx, len(prompt) + limit + 15))
         image_spans = find_image_spans(prompt) if has_images else ()
         cache_prompt = (
             build_cache_prompt(prompt, image_spans, images) if has_images else prompt
@@ -1464,6 +1503,11 @@ class Engine:
             on_prefix(cached)
         floor = self.draft_floor if cached else 0
         self._clear_active()
+        if self.paged_kv is not None:
+            # Map before copying prefix blocks. Leave verification headroom,
+            # but don't pin the entire requested output budget.
+            need = min(self.ctx, max(len(prompt) + 16, reserved))
+            self.paged_kv.ensure(need, shrink=self.paged_kv.capacity > need + 16384)
         checkpoints = ()
         if edits is not None:
             if reuse:
@@ -1621,6 +1665,8 @@ class Engine:
             and not repeat_guard.tripped
             and not phrase_guard.tripped
         ):
+            if self.paged_kv is not None and pos + 16 > self.paged_kv.capacity:
+                self.paged_kv.ensure(min(pos + 16, self.ctx))
             self.sync_global_bounds(pos)
             # Stop between committed blocks so prefix reuse and accounting
             # follow the normal completion path.

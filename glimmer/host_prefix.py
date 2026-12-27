@@ -191,13 +191,22 @@ class HostPrefix:
                 best_idx = idx
         if best_idx is not None:
             chosen = self.slots[best_idx]
-            del self.slots[best_idx]
-            self.used_bytes = max(0, self.used_bytes - chosen.size)
             spans = list(regions(engine, len(chosen.tokens)))
-            if len(spans) != len(chosen.blocks) or not all(
+            valid = len(spans) == len(chosen.blocks) and all(
                 _block_size_matches(block, span_len)
                 for (_, span_len), block in zip(spans, chosen.blocks)
-            ):
+            )
+            arena = getattr(engine, "paged_kv", None)
+            if valid and arena is not None:
+                # A snapshot can exceed the requested prompt. If its complete
+                # planes do not fit, keep both prefixes and use the live one.
+                try:
+                    arena.ensure(len(chosen.tokens))
+                except MemoryError:
+                    return cached, None, 0
+            del self.slots[best_idx]
+            self.used_bytes = max(0, self.used_bytes - chosen.size)
+            if not valid:
                 return cached, None, 0
             # Archive the displaced live GPU prefix if eligible before overwriting GPU KV.
             if cached == 0:
