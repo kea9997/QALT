@@ -16,7 +16,32 @@ The NVFP4 scheduler prefers a free lane with the same session while retaining qu
 
 For long uncached input, short outputs and tool calls can make additional decode progress before prefill and between chunks. This preserves the 4,608-token prefill shape. Tool arguments are checked before they enter a stream. Checks cover common JSON types, required fields, nested arrays and objects, constants, enumerations, duplicate keys, finite numbers and closed objects. Tool providers still need their own validation for complex schemas such as references and patterns.
 
-## Local HTTP results
+## Packed attention and four-slot retest
+
+The updated CUDA graph submits one KV write, one attention kernel and one merge for the whole 16-row target tile in each layer. Each lane uses its own KV address, ring capacity, start position and tree. With four newly admitted requests, the scheduler can give the two smaller output budgets up to four paired verification steps after all requests have received their first token. It uses admission order to break ties. With three active requests, the smallest output budget gets eight rows and the other two get four each. The CUDA graph key distinguishes all three layouts.
+
+QALT and Basalt 0.11.0 ran separately on the same RTX 5090 Laptop GPU with stock DFlash 2 and the fixed-output protocol below. After warm-up each engine ran three passes. Each pass processed 14 requests and 1,920 output tokens. QALT reached **121.80 tok/s** versus **115.32 tok/s** for Basalt, a 5.63% increase in queue throughput. [Measurements](glimmer-2.5-packed-4slots.jsonl) include both new runs and the saved contiguous QALT serial control.
+
+| Metric | Lower QALT median per request | Lower QALT time by individual trial index |
+|---|---:|---:|
+| First model token | 14/14 | 41/42 |
+| Completion | 14/14 | 38/42 |
+
+The three previously slower completions had these median times.
+
+| Request | Basalt | QALT |
+|---|---:|---:|
+| Second, mixed limits | 0.962 s | 0.839 s |
+| Second, equal limits | 1.756 s | 1.663 s |
+| Third, 16,206-token input | 5.523 s | 5.203 s |
+
+The smallest median first-token lead was 8 ms. In one pass both completions in the long-first workload were slower. In another pass the last two equal-budget requests were slower. The engines ran at different times and laptop clocks varied. All 42 timed QALT outputs matched the serial token digests. The [updated API run](glimmer-2.5-packed-api100.jsonl) matched the 100 earlier answer digests, with visible text and a stop on every case and all 19 reference answers correct. The 25 paged checks and four remapped retrievals also matched. The timing run preceded a graph-key cleanup that removes redundant widths for fixed two- and four-lane layouts. The quality runs used the final key.
+
+```powershell
+python -m glimmer.bench_continuous report docs/glimmer-2.5-packed-4slots.jsonl --aggregate
+```
+
+## Earlier local HTTP results
 
 One RTX 5090 Laptop GPU with 24 GB, Windows, Muse Glimmer 1.5 30B NVFP4 uncensored, KO-DFlash2, 262,144 context, 2026-12-28. The installed 2.4.0 service and an isolated development server ran separately. Each cycle used new conversation labels. Each conversation had two synthetic station lookups, each followed by a tool result and an exact platform-code check. All 56 requests in each build passed with zero retries. No external tools or live messaging clients participated.
 
@@ -38,7 +63,7 @@ A separate 30-second smoke test produced 76 successful requests across 16 comple
 - A 3,314-token identical prompt sent as A, B, A, untagged and A after clearing the cache reused 0, 0, 3,313, 0 and 0 tokens respectively. All five responses produced the requested word.
 - The paged rerun reproduced the [2.4 records](glimmer-2.4-paged.jsonl) exactly and matched the saved contiguous control on 19 exact answers, four retrievals and two replays. All four retrievals also matched after releasing the secondary rings, mapping and releasing the full 936 MiB primary KV arena, then rerunning the inputs. The longest retrieval used 16,495 tokens. The longest prompt in the full quality run used 16,554.
 
-## Fixed-output scheduling
+## Earlier fixed-output scheduling
 
 The [2.4 protocol](Glimmer-2.4.md) uses stock DFlash 2 and a fixed total of 1,920 output tokens across 14 requests per pass, without prompt reuse. Only the development engine was rerun. Basalt 0.11.0 and contiguous serial measurements come from the same day's 2.4 data. The table gives the median rate of three complete passes after a warm-up, including input processing and queue time. The last column counts requests with lower median completion time than the saved Basalt measurement.
 
@@ -65,4 +90,4 @@ python -m glimmer.bench_kv_quality --mode paged --stress-remap --date 2026-12-28
 python -m glimmer.bench_kv_quality report docs/glimmer-2.4-flat.jsonl paged.jsonl
 ```
 
-Before a release, repeat the cold-call tests, integrate session labels in real clients and run the sustained test on a dedicated GPU. The maximum supported duration is 1,440 minutes.
+Before a release, repeat the cold-call tests and run the sustained test on a dedicated GPU. The maximum supported duration is 1,440 minutes.

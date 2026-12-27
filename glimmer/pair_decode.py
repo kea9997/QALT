@@ -1,5 +1,6 @@
 """Dynamic DFlash lanes sharing a 16-row target pass on SM120."""
 
+import ctypes as C
 from copy import copy
 from dataclasses import dataclass
 from time import perf_counter
@@ -10,6 +11,7 @@ from .guards import NonFiniteLogits
 from .nvfp4 import (
     _FINAL,
     _SELF,
+    DECODE_SPLITS,
     STOP,
     AnswerBudget,
     D,
@@ -44,6 +46,57 @@ class LaneRequest:
     tools: bool = False
     stop_when: object = None
     session: str = ""
+
+
+def decode_group(active, limits, ordinals, steps):
+    """Give two short jobs a bounded head start on a newly filled queue.
+
+    Every lane already has its first token. Keep physical order for the
+    packed ID buffer. In particular, a participating lane zero owns row zero.
+    Never wait for another arrival and never pause a lane beyond four steps.
+    """
+    if len(active) == 4 and min(limits[i] for i in active) >= 32:
+        shortest = min(limits[i] for i in active)
+        longest = max(limits[i] for i in active)
+        burst = 4 if shortest * 2 <= longest else 3
+        if max(steps[i] for i in active) < burst:
+            ranked = sorted(active, key=lambda i: (limits[i], ordinals[i]))
+            active = sorted(ranked[:2])
+    if len(active) == 3:
+        # One lane can use a wider proposal. Choose by requested budget,
+        # keeping the layout stable until the next admission or completion.
+        lead = min(active, key=lambda i: (limits[i], ordinals[i]))
+        return active, tuple(8 if i == lead else 4 for i in active)
+    return active, (8, 8) if len(active) == 2 else (4, 4, 4, 4)
+
+
+class DecodeLanes(C.Structure):
+    """CUDA graph parameter for four consecutive groups of four target rows."""
+
+    _fields_ = [
+        ("kv", P * 4),
+        ("start", P * 4),
+        ("cap", C.c_int * 4),
+        ("base", C.c_int * 4),
+    ]
+
+    @classmethod
+    def for_layer(cls, views, index):
+        lanes = cls()
+        row = 0
+        for view, width, _ in views:
+            if width not in (4, 8):
+                raise ValueError("Expected complete four-row groups")
+            layer = view.layers[index]
+            for k in range(row // 4, (row + width) // 4):
+                lanes.kv[k] = layer.kv
+                lanes.start[k] = view.start
+                lanes.cap[k] = layer.cap
+                lanes.base[k] = row
+            row += width
+        if row != 16:
+            raise ValueError("Expected 16 target rows")
+        return lanes
 
 
 class PairDecoder:
@@ -217,8 +270,25 @@ class PairDecoder:
         return True
 
     def attention(self, i):
-        for view, width, shared in self.views:
-            view.write_attention(view.layers[i], width, view.layout, P(), shared)
+        # A single packed tile has space for all sixteen independent rows.
+        # The graph captures the descriptor by value, with no host upload
+        # on replay. The lane starts and tree layouts stay on the device.
+        a = self.slots[0]
+        local = a.layers[i].local
+        shared = not local and bool(self.share_mask)
+        lanes = DecodeLanes.for_layer(self.views, i)
+        launch = a.g.launch
+        launch("writekv_lanes", 16 * 9, 128, a.z, a.q, local, a.trig, lanes)
+        launch(
+            "lanes_local" if local else "lanes_shared" if shared else "lanes_global",
+            (2, 4, DECODE_SPLITS) if shared else (2, 16, DECODE_SPLITS // 4),
+            128,
+            a.q,
+            a.attn,
+            DECODE_SPLITS,
+            lanes,
+        )
+        launch("merge16", 32 * 16, 128, a.attn, a.z, a.a, DECODE_SPLITS, P())
 
     def draft_attention(self, layer):
         """Each DFlash proposal sees just its own anchor, masks and history."""
@@ -755,9 +825,9 @@ class PairDecoder:
                 if active:
                     advance(active[0])
                 continue
+            active, widths = decode_group(active, limits, self.ordinals, self.steps)
             self.compact = all(compact[i] for i in active)
             self.sample_mask = sum(1 << i for i in active if sampling[i] is not None)
-            widths = {2: (8, 8), 3: (8, 4, 4), 4: (4, 4, 4, 4)}[len(active)]
             self.layout = []
             offset = 0
             for i, width in zip(active, widths):
@@ -780,6 +850,10 @@ class PairDecoder:
             key = ("pair", self.compact, self.sample_mask, self.share_mask)
             if active != [0, 1]:
                 key += (tuple(active),)
+            # Only a three-lane group has multiple layouts for the same
+            # physical slots. Each wide lane needs its own captured graph.
+            if len(active) == 3:
+                key += (widths,)
             g.replay(key, self.build)
             g.sync()
             for i, offset, width in self.layout:

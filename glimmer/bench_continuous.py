@@ -292,6 +292,7 @@ def compare(base, candidate, serial=None, *, aggregate=False):
     if last < 1:
         raise ValueError("Missing timed runs")
     cases = list(dict.fromkeys(k[0] for k in b))
+    faster = {"ttft": 0, "end": 0}
     for name in cases:
         ref = b.get((name, 0))
         report = {"case": name, "trials": last, "slots": slots}
@@ -317,6 +318,13 @@ def compare(base, candidate, serial=None, *, aggregate=False):
                 report[label + "_" + field] = [
                     median(x) for x in zip(*(r[field] for r in rows[1:]))
                 ]
+        for field in faster:
+            faster[field] += sum(
+                left < right
+                for left, right in zip(
+                    report["qalt_" + field], report["basalt_" + field], strict=True
+                )
+            )
         report["improvement_pct"] = 100 * (report["qalt"] / report["basalt"] - 1)
         if controls is not None:
             control = controls.get((name, 0))
@@ -348,6 +356,19 @@ def compare(base, candidate, serial=None, *, aggregate=False):
             ]
             total[label + "_seconds"] = seconds
             total[label] = median(tokens / sec for sec in seconds)
+        # Report request-wise medians and individual trial pairs separately.
+        # Pair by trial index only. The engines run at different times.
+        total["timed_requests"] = requests * last
+        for field, count in faster.items():
+            total["faster_median_" + field] = count
+            total["faster_timed_" + field] = sum(
+                left < right
+                for name in cases
+                for t in range(1, last + 1)
+                for left, right in zip(
+                    q[name, t][field], b[name, t][field], strict=True
+                )
+            )
         total["improvement_pct"] = 100 * (total["qalt"] / total["basalt"] - 1)
         if controls is not None:
             total["matched_timed_outputs"] = sum(

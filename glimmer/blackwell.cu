@@ -235,13 +235,13 @@ extern "C" __global__ void swiglu(const u16* gu, u16* y) {
 
 // One warp per head. Global K/V use NVFP4 unit scale. Local K/V use a
 // bounded BF16 ring with enough slack for an entire speculative block.
-extern "C" __global__ void writekv(const u16* z, u16* query, u8* kv,
+__device__ __forceinline__ void writekv_row(const u16* z, u16* query, u8* kv,
                                    const int* start, int local, int capacity,
-                                   const float2* trig, const int* tree, const float* gains) {
+                                   const float2* trig, const int* tree, const float* gains, int base) {
     int idx = (blockIdx.x * blockDim.x + threadIdx.x)/32;
-    int r = idx/36, h = idx%36, d = threadIdx.x%32;
+    int r = idx/36-base, h = idx%36, d = threadIdx.x%32;
     int pos = *start + (tree ? tree[r] : r);
-    const u16* src = z + r*8704 + h*128;
+    const u16* src = z + (r+base)*8704 + h*128;
     float v[4], ss = 0;
     #pragma unroll
     for (int j = 0; j < 4; j++) {
@@ -261,7 +261,7 @@ extern "C" __global__ void writekv(const u16* z, u16* query, u8* kv,
     int slot = (*start+r) % capacity;
     int off = slot*512+(h-32)*128;
     if (local || h < 32) {
-        u16* dest = h < 32 ? query+r*4096+h*128 : ((u16*)kv)+off;
+        u16* dest = h < 32 ? query+(r+base)*4096+h*128 : ((u16*)kv)+off;
         #pragma unroll
         for (int j = 0; j < 4; j++) dest[d+32*j] = rb(v[j]*norm);
     } else {
@@ -283,6 +283,27 @@ extern "C" __global__ void writekv(const u16* z, u16* query, u8* kv,
             ((u64*)kv)[b] = data;
         }
     }
+}
+
+extern "C" __global__ void writekv(const u16* z, u16* query, u8* kv,
+                                   const int* start, int local, int capacity,
+                                   const float2* trig, const int* tree, const float* gains) {
+    writekv_row(z,query,kv,start,local,capacity,trig,tree,gains,0);
+}
+
+// A 16-row target tile is partitioned into groups of four rows. Repeated
+// entries can point at the same lane. "base" addresses its first tree node,
+// while query, projection and merge use absolute rows of the packed tile.
+struct DecodeLanes {
+    u8* kv[4];
+    const int* start[4];
+    int cap[4], base[4];
+};
+extern "C" __global__ void writekv_lanes(const u16* z, u16* query, int local,
+                     const float2* trig, const __grid_constant__ DecodeLanes lanes) {
+    int k = blockIdx.x / 36;
+    auto start = lanes.start[k];
+    writekv_row(z,query,lanes.kv[k],start,local,lanes.cap[k],trig,start+17,nullptr,lanes.base[k]);
 }
 
 // Online softmax. A block owns a query head, with independent partial
@@ -1510,12 +1531,12 @@ __device__ __forceinline__ void mac16(float *c,uint4 a,uint2 b) {
 template<bool Local, bool Draft, bool Grouped=false, bool Share=false, bool Sparse=false>
 __device__ __forceinline__ void stripes(const unsigned* q,const u8* kv,float* tmp,
                                     const int* start,int cap,int rows,int splits,
-                                    const int* tree=nullptr,const int* keep=nullptr) {
+                                    const int* tree=nullptr,const int* keep=nullptr,int row_base=0) {
     int lane=threadIdx.x%32, g=lane/4,t=lane%4;
     int h=blockIdx.x, r0=blockIdx.y*16, part=blockIdx.z*4+threadIdx.x/32;
     int beg=*start+r0, end=min(*start+rows,beg+16);
     if constexpr(Grouped) {
-        r0=Share ? blockIdx.y*4+threadIdx.x/32 : blockIdx.y;
+        r0=(Share ? blockIdx.y*4+threadIdx.x/32 : blockIdx.y) - row_base;
         if constexpr(Share) part=blockIdx.z;
         h*=16;
         beg=*start+(tree ? tree[r0] : r0);
@@ -1703,6 +1724,22 @@ STRIPES(draft16,true,true)
 #define GROUPED(NAME,L) extern "C" __global__ void NAME(const unsigned* q,const u8* kv,float* tmp,const int* start,int cap,int rows,int splits,const int* tree){stripes<L,false,true>(q,kv,tmp,start,cap,rows,splits,tree);}
 GROUPED(grouped_local,true)
 GROUPED(grouped_global,false)
+// The warp reduction, KV representation and physical lane ring never
+// change. Only the launch grid and the offsets in the shared scratch do.
+template<bool Local, bool Share>
+__device__ __forceinline__ void lane_stripes(const unsigned* q, float* tmp,
+        int splits, const DecodeLanes& lanes) {
+    int k=Share ? blockIdx.y : blockIdx.y/4;
+    int base=lanes.base[k];
+    auto start=lanes.start[k];
+    stripes<Local,false,true,Share>(q+base*2048,lanes.kv[k],tmp+base*32*splits*132,
+        start,lanes.cap[k],16-base,splits,start+17,nullptr,base);
+}
+#define LANE_ATTN(NAME,L,S) extern "C" __global__ void NAME(const unsigned* q,float* tmp,int splits,const __grid_constant__ DecodeLanes lanes){lane_stripes<L,S>(q,tmp,splits,lanes);}
+LANE_ATTN(lanes_local,true,false)
+LANE_ATTN(lanes_global,false,false)
+LANE_ATTN(lanes_shared,false,true)
+#undef LANE_ATTN
 extern "C" __global__ void shared_global(const unsigned* q,const u8* kv,float* tmp,
         const int* start,int cap,int rows,int splits,const int* tree){
     stripes<false,false,true,true>(q,kv,tmp,start,cap,rows,splits,tree);

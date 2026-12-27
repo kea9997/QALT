@@ -840,6 +840,107 @@ class Blackwell(unittest.TestCase):
             with self.subTest(local=local):
                 check_cache(local)
 
+    def test_packed_decode_attention(self):
+        """Compare one shared tile with separate writekv, attention and merge calls."""
+        from types import SimpleNamespace
+
+        from glimmer.nvfp4 import DECODE_SPLITS, Engine, at
+        from glimmer.pair_decode import PairDecoder
+
+        g = self.g
+        rng = np.random.default_rng(391)
+        trig = g.put(rng.normal(size=(4608, 64, 2)).astype(np.float32))
+        z = g.put(bf(rng.normal(size=(16, 8704))))
+        # Independent scratch and KV prevent a missed packed write from
+        # passing because the reference kernel already wrote the right bytes.
+        q, out, ref_q, ref_out = [g.alloc(16 * 8192) for _ in range(4)]
+        tmp, ref_tmp = [g.alloc(16 * 32 * DECODE_SPLITS * 132 * 4) for _ in range(2)]
+        caches = [(g.alloc(2176 * 1024), g.alloc(2176 * 1024)) for _ in range(4)]
+
+        def compare(widths, mode):
+            pair = PairDecoder.__new__(PairDecoder)
+            pair.views, pair.slots, pair.share_mask = [], [], 0
+            local = mode == "local"
+            sizes = []
+            offset = 0
+            for i, width in enumerate(widths):
+                # Cross the end of a different ring in every local lane.
+                # Only one long lane should select the shared global kernel.
+                share = mode == "mixed" and i == 1
+                if local:
+                    cap = 2080 + i * 16
+                    pos = cap * (1 + i % 2) - 2
+                    data = bf(rng.normal(size=(cap, 512)))
+                else:
+                    pos = 4219 if share else 55 + 19 * i
+                    cap = pos + 32
+                    raw = rng.integers(0, 256, cap * 256, np.uint8)
+                    scales = rng.integers(1, 68, cap * 32, np.uint8)
+                    data = np.concatenate((raw, scales))
+                sizes.append(data.nbytes)
+                kv, ref_kv = caches[i]
+                g.put(data, kv)
+                g.put(data, ref_kv)
+
+                # Production layout is position, sixteen IDs and the tree.
+                # Include siblings so each row must follow its own ancestors.
+                inputs = np.zeros(17 + 272, np.int32)
+                inputs[0] = pos
+                paths = [[0]]
+                for row in range(width):
+                    if row:
+                        paths.append(paths[(row - 1) // (2 + i % 2)] + [row])
+                    path = paths[row]
+                    inputs[17 + row] = len(path) - 1
+                    begin = 17 + 16 + row * 16
+                    inputs[begin : begin + len(path)] = path
+                start = g.put(inputs)
+                ref = SimpleNamespace(
+                    g=g,
+                    grouped=True,
+                    start=start,
+                    trig=trig,
+                    attn=ref_tmp,
+                    z=at(z, offset * 8704 * 2),
+                    q=at(ref_q, offset * 8192),
+                    a=at(ref_out, offset * 8192),
+                )
+                layer = SimpleNamespace(local=local, cap=cap, kv=ref_kv)
+                Engine.write_attention(ref, layer, width, at(start, 17 * 4), P(), share)
+                view = SimpleNamespace(
+                    g=g,
+                    start=start,
+                    trig=trig,
+                    attn=tmp,
+                    z=z,
+                    q=q,
+                    a=out,
+                    layers=[SimpleNamespace(local=local, cap=cap, kv=kv)],
+                )
+                pair.slots.append(view)
+                pair.views.append((view, width, share))
+                pair.share_mask |= int(share) << i
+                offset += width
+
+            pair.attention(0)
+            for actual, expected in ((q, ref_q), (out, ref_out)):
+                np.testing.assert_array_equal(
+                    g.get(actual, (16, 4096), np.uint16),
+                    g.get(expected, (16, 4096), np.uint16),
+                )
+            for i, size in enumerate(sizes):
+                kv, ref_kv = caches[i]
+                np.testing.assert_array_equal(
+                    g.get(kv, size, np.uint8),
+                    g.get(ref_kv, size, np.uint8),
+                    err_msg=f"physical KV for lane {i}",
+                )
+
+        for widths in ((4, 4, 4, 4), (8, 4, 4), (4, 8, 4), (4, 4, 8), (8, 8)):
+            for mode in ("local", "global", "mixed"):
+                with self.subTest(widths=widths, mode=mode):
+                    compare(widths, mode)
+
     def test_draft_gain(self):
         g = self.g
         rng = np.random.default_rng(309)

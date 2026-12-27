@@ -130,6 +130,19 @@ BDONE 1 1 length 0.5
         self.assertEqual(report["qalt"], 96)
         self.assertEqual(report["improvement_pct"], 100)
 
+    def test_medians_and_trial_pairs_ignore_warmup_and_exclude_ties(self):
+        base, candidate = rows("basalt"), rows("qalt")
+        candidate[0].update(ttft=[0.1, 0.1], end=[0.3, 0.9])
+        for row in candidate[1:]:
+            row.update(ttft=[0.1, 0.4], end=[0.8, 1.5])
+        _, total = compare(base, candidate, aggregate=True)
+        self.assertEqual(total["requests_per_trial"], 2)
+        self.assertEqual(total["timed_requests"], 6)
+        self.assertEqual(total["faster_median_ttft"], 1)
+        self.assertEqual(total["faster_median_end"], 1)
+        self.assertEqual(total["faster_timed_ttft"], 3)
+        self.assertEqual(total["faster_timed_end"], 2)
+
     def test_optional_serial_control_checks_every_trial(self):
         base, candidate = rows("basalt"), rows("qalt")
         control = rows("serial")[:1]

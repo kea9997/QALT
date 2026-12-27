@@ -19,7 +19,7 @@ from glimmer.pair_api import (
     sticky_order,
     try_pair,
 )
-from glimmer.pair_decode import LaneRequest, PairDecoder, slot_capacity
+from glimmer.pair_decode import LaneRequest, PairDecoder, decode_group, slot_capacity
 
 
 def request(**opts):
@@ -58,6 +58,41 @@ def fake_pair(nslots=2):
 
 
 class PairTests(unittest.TestCase):
+    def test_short_head_start_is_bounded_and_preserves_physical_order(self):
+        all_slots = [0, 1, 2, 3]
+        caps = [256, 128, 240, 64]
+        order = [1, 4, 3, 2]
+        self.assertEqual(
+            decode_group(all_slots, caps, order, [0, 3, 0, 3]), ([1, 3], (8, 8))
+        )
+        self.assertEqual(
+            decode_group(all_slots, caps, order, [0, 4, 0, 4]),
+            (all_slots, (4, 4, 4, 4)),
+        )
+        # A late refill must not repeatedly delay a lane already decoding.
+        self.assertEqual(
+            decode_group(all_slots, caps, order, [5, 0, 0, 0])[0], all_slots
+        )
+        self.assertEqual(decode_group(all_slots, [64] * 4, order, [2] * 4)[0], [0, 3])
+        self.assertEqual(
+            decode_group(all_slots, [64] * 4, order, [3] * 4)[0], all_slots
+        )
+        self.assertEqual(
+            decode_group(all_slots, [2, 16, 4, 1], order, [0] * 4)[0], all_slots
+        )
+
+    def test_wide_proposal_uses_budget_then_admission_not_physical_index(self):
+        active = [0, 2, 3]
+        order = [3, 1, 4, 2]
+        for limits, widths in [
+            ([32, 0, 128, 128], (8, 4, 4)),
+            ([128, 0, 32, 128], (4, 8, 4)),
+            ([128, 0, 128, 128], (4, 4, 8)),
+        ]:
+            self.assertEqual(
+                decode_group(active, limits, order, [0] * 4), (active, widths)
+            )
+
     def test_windows_metrics_accept_decimal_temperatures(self):
         with patch(
             "glimmer.local_api.subprocess.check_output",
@@ -417,7 +452,10 @@ class PairTests(unittest.TestCase):
                     ("pair", False, 13, 9, (0, 1, 2, 3)),
                     [(0, 0, 4), (1, 4, 4), (2, 8, 4), (3, 12, 4)],
                 ),
-                (("pair", False, 12, 8, (1, 2, 3)), [(1, 0, 8), (2, 8, 4), (3, 12, 4)]),
+                (
+                    ("pair", False, 12, 8, (1, 2, 3), (8, 4, 4)),
+                    [(1, 0, 8), (2, 8, 4), (3, 12, 4)],
+                ),
                 (("pair", False, 12, 8, (2, 3)), [(2, 0, 8), (3, 8, 8)]),
             ],
         )

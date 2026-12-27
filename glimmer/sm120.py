@@ -191,7 +191,7 @@ class GPU:
                 self.d.cuModuleGetFunction(C.byref(f), self.module, name.encode()), name
             )
             self.kernels[name] = f
-        vals = [a if isinstance(a, P) else I(int(a)) for a in args]
+        vals = [a if isinstance(a, (P, C.Structure)) else I(int(a)) for a in args]
         pointers = (P * len(vals))(*(C.addressof(a) for a in vals))
         x, y, z = grid if isinstance(grid, tuple) else (grid, 1, 1)
         check(
