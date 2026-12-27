@@ -6,7 +6,7 @@ import unittest
 from http.client import HTTPConnection
 from unittest.mock import Mock, patch
 
-from glimmer.dashboard import Dashboard
+from glimmer.dashboard import Dashboard, Web
 from glimmer.local_api import DEFAULT, MODEL, Handler, LocalServer, Runtime, normalize
 from glimmer.nvfp4 import STOP, DecodeOptions, Engine
 
@@ -148,6 +148,32 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(
             self.request("/benchmark", headers={"Host": "example.org"})[0], 403
         )
+
+    def test_ignored_post_is_bounded_and_does_not_parse_content(self):
+        from email.message import Message
+
+        request = Mock()
+        request.headers = Message()
+        request.headers["Content-Length"] = "4"
+        request.rfile.read1.side_effect = [b"ab", b"cd"]
+        request.connection.gettimeout.return_value = 15
+        Web._discard_small_body(request)
+        self.assertEqual(
+            [c.args for c in request.rfile.read1.call_args_list], [(4,), (2,)]
+        )
+        request.connection.settimeout.assert_called_with(15)
+        request.rfile.reset_mock()
+        for length in ("4097", "-1", "bad", "0"):
+            request.headers.replace_header("Content-Length", length)
+            Web._discard_small_body(request)
+        request.headers.replace_header("Content-Length", "2")
+        request.headers["Content-Length"] = "2"
+        Web._discard_small_body(request)
+        del request.headers["Content-Length"]
+        request.headers["Content-Length"] = "2"
+        request.headers["Transfer-Encoding"] = "chunked"
+        Web._discard_small_body(request)
+        request.rfile.read1.assert_not_called()
 
     def test_isolation(self):
         status, html = self.request("/")

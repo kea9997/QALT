@@ -561,8 +561,40 @@ class Web:
         self.wfile.write(raw)
         self.close_connection = True
 
+    def _discard_small_body(self):
+        # Windows can reset a socket closed with unread POST data before
+        # the client receives the status line. Never parse rejected content.
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or "Transfer-Encoding" in self.headers:
+            return
+        length = lengths[0]
+        if not (length.isascii() and 1 <= len(length) <= 4 and length.isdigit()):
+            return
+        remaining = int(length)
+        if not 0 < remaining <= 4096:
+            return
+        original = self.connection.gettimeout()
+        deadline = time.monotonic() + 0.2
+        try:
+            while remaining:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+                self.connection.settimeout(timeout)
+                part = self.rfile.read1(remaining)
+                if not part:
+                    break
+                remaining -= len(part)
+        except OSError:
+            pass
+        finally:
+            self.connection.settimeout(original)
+
     def do_POST(self):
-        if not self.allowed():
+        allowed = self.allowed()
+        if not allowed or self.path not in self.routes or self.path == "/api/reset-kv":
+            self._discard_small_body()
+        if not allowed:
             return self.reply(403, {"error": "Dashboard access denied"})
         if self.path not in self.routes:
             return self.reply(404, {"error": "Unknown route"})
