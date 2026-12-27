@@ -2,24 +2,28 @@
 
 [한국어](README_KO.md) · [日本語](docs/START_JA.md) · [简体中文](docs/START_ZH.md) · [Benchmarks](docs/GLOBAL.md#measurements) · [Advanced models](REFERENCE.md) · [MIT](LICENSE)
 
-**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** On supported NVFP4 GPUs, QALT 2.4.0 adjusts the batch size from one to four requests as the queue and available VRAM change. Use an OpenAI-compatible client or the local dashboard.
+**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** On supported NVFP4 GPUs, QALT 2.5.0 adjusts the batch size from one to four requests as the queue and available VRAM change. Use an OpenAI-compatible client or the local dashboard.
 
 [![QALT 2.0 with two RTX 3090s. Short-suite throughput at concurrency 1 and 2.](docs/assets/global.png)](docs/GLOBAL.md)
 
-[**Download v2.4.0**](https://github.com/kea9997/QALT/releases/download/v2.4.0/QALT-v2.4.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
+[**Download v2.5.0**](https://github.com/kea9997/QALT/releases/download/v2.5.0/QALT-v2.5.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
 
-## New in 2.4 · Paged KV cache and dynamic batching
+## New in 2.5 · Faster follow-ups and concurrent chats
 
-With up to four requests running at once, QALT finished a queue of 14 requests in **15.48 s** on a Windows RTX 5090 Laptop GPU (24 GB). Basalt 0.11.0 took 16.83 s.
+Send a stable `X-QALT-Session` header for each conversation to reuse its prompt cache across tool calls. QALT checks typed tool arguments before streaming them. On supported SM120 NVFP4 GPUs, up to four requests share the attention kernels while keeping separate KV state. [Client setup and limits](docs/Glimmer-2.5.md#client-setup)
 
-| Active request limit | Basalt 0.11.0 | QALT 2.4 | Throughput gain |
-|---|---:|---:|---:|
-| 2 | 98.13 tok/s | **109.94 tok/s** | +12.04% |
-| 4 | 114.06 tok/s | **124.01 tok/s** | +8.73% |
+**14/14 requests had lower median time to first token and lower median completion time** than Basalt 0.11.0 on one Windows RTX 5090 Laptop GPU. We timed the same 14 requests three times after warm-up, with a four-slot limit.
 
-Each rate covers 1,920 output tokens including queue time and prefill. Medians of three warm passes used identical NVFP4 weights, stock Meta DFlash 2, greedy settings, input IDs and output counts. Basalt used native pipes and QALT ran in process. Timings preceded a fix for memory pressure. [Measurements, limits and reproduction](docs/Glimmer-2.4.md)
+| Four-slot queue | Basalt 0.11.0 | QALT 2.5 |
+|---|---:|---:|
+| Throughput including prefill | 115.32 tok/s | **121.80 tok/s** |
+| Time to generate 1,920 tokens | 16.65 s | **15.76 s** |
 
-**Quality check.** In a separate [Fresh100 API run](docs/glimmer-2.4-api100.jsonl) with KO DFlash 2, all 100 responses contained visible text and ended with `stop` without client retries. All **19 questions with reference answers** matched exactly. The other 81 had no exact-answer score.
+Across the 42 individual timings, QALT delivered the first token sooner 41 times and finished sooner 38 times. The smallest median first-token lead was 8 ms. These rates include queue time. Basalt used native pipes and QALT ran in process. [Protocol, data and trade-offs](docs/Glimmer-2.5.md#packed-attention-and-four-slot-retest)
+
+In a separate [Fresh100 run](docs/glimmer-2.5-packed-api100.jsonl) with KO DFlash 2, all 100 responses returned visible text and stopped naturally. All **19/19** answers with references were correct. The other 81 were unscored.
+
+## 2.4 · [Paged KV and dynamic batching](docs/Glimmer-2.4.md)
 
 **Memory and controls.** On supported NVFP4 devices, paging starts automatically at a configured context of 32,768 tokens. On this GPU the global KV cache alone mapped 52 MiB for the first 8,192 positions and 936 MiB at 262,144. The server still checks full-context memory at startup.
 
@@ -72,7 +76,7 @@ Aggregate rates include prefill and 256 generated tokens per request. Medians of
 
 ### Windows
 
-Extract the [**2.4.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.4.0/QALT-v2.4.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
+Extract the [**2.5.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.5.0/QALT-v2.5.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
 
 1. Double-click **`qalt-start.cmd`**. It checks GPU 0 and installs pinned dependencies in the local virtual environment.
 2. Review the [target model](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) and [assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) terms before confirming the 19.3 GB download. QALT verifies downloaded files. The default target is a community uncensored variant.

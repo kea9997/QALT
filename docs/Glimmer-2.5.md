@@ -1,6 +1,6 @@
-# QALT 2.5 development · Repeated tool calls
+# QALT 2.5.0 · Session caching and four-slot inference
 
-This development build targets clients that keep the same system prompt, tool definitions and conversation history across several turns. The largest measured change was on follow-ups. The first tool call in a new session still has to process the full prompt.
+QALT 2.5 improves follow-up latency for clients that keep the same system prompt, tool definitions and conversation history across several turns. The largest measured change was on follow-ups. The first tool call in a new session still has to process the full prompt.
 
 ## Client setup
 
@@ -16,9 +16,15 @@ The NVFP4 scheduler prefers a free lane with the same session while retaining qu
 
 For long uncached input, short outputs and tool calls can make additional decode progress before prefill and between chunks. This preserves the 4,608-token prefill shape. Tool arguments are checked before they enter a stream. Checks cover common JSON types, required fields, nested arrays and objects, constants, enumerations, duplicate keys, finite numbers and closed objects. Tool providers still need their own validation for complex schemas such as references and patterns.
 
+## Hermes integration check
+
+The test used Hermes Agent 1.0.8 with a local client plugin that supplies the session header and a router that forwards it to the NVFP4 worker. The QALT source kit provides the server and benchmark. Configure your client or proxy separately to send the header. Do not put a conversation transcript, credential or personal identifier in the label.
+
+A real Hermes agent ran in an isolated profile with four concurrent conversations per run and two turns per conversation. We checked plain replies, a local lookup function with synthetic data, and the same lookup routed from the default client profile to the local worker. The server returned 32 successful streaming responses, including eight correct function calls, and the agent produced all 24 expected final answers. In the routed run the last four requests reused 21,032 of 21,140 input tokens. No external messaging account was used for this test.
+
 ## Packed attention and four-slot retest
 
-The updated CUDA graph submits one KV write, one attention kernel and one merge for the whole 16-row target tile in each layer. Each lane uses its own KV address, ring capacity, start position and tree. With four newly admitted requests, the scheduler can give the two smaller output budgets up to four paired verification steps after all requests have received their first token. It uses admission order to break ties. With three active requests, the smallest output budget gets eight rows and the other two get four each. The CUDA graph key distinguishes all three layouts.
+The SM120 NVFP4 CUDA graph submits one KV write, one attention kernel and one merge for the whole 16-row target tile in each layer. Each lane uses its own KV address, ring capacity, start position and tree. With four newly admitted requests, the scheduler can give the two smaller output budgets up to four paired verification steps after all requests have received their first token. It uses admission order to break ties. With three active requests, the smallest output budget gets eight rows and the other two get four each. The CUDA graph key distinguishes all three layouts.
 
 QALT and Basalt 0.11.0 ran separately on the same RTX 5090 Laptop GPU with stock DFlash 2 and the fixed-output protocol below. After warm-up each engine ran three passes. Each pass processed 14 requests and 1,920 output tokens. QALT reached **121.80 tok/s** versus **115.32 tok/s** for Basalt, a 5.63% increase in queue throughput. [Measurements](glimmer-2.5-packed-4slots.jsonl) include both new runs and the saved contiguous QALT serial control.
 
@@ -42,6 +48,8 @@ python -m glimmer.bench_continuous report docs/glimmer-2.5-packed-4slots.jsonl -
 ```
 
 ## Earlier local HTTP results
+
+The next two comparisons used the session-cache prototype before packed attention. They isolate changes during development. Use the [four-slot retest](#packed-attention-and-four-slot-retest) above for the release comparison.
 
 One RTX 5090 Laptop GPU with 24 GB, Windows, Muse Glimmer 1.5 30B NVFP4 uncensored, KO-DFlash2, 262,144 context, 2026-12-28. The installed 2.4.0 service and an isolated development server ran separately. Each cycle used new conversation labels. Each conversation had two synthetic station lookups, each followed by a tool result and an exact platform-code check. All 56 requests in each build passed with zero retries. No external tools or live messaging clients participated.
 
@@ -78,6 +86,8 @@ With four slots and the 16,206-token input third, the second request's 64-token 
 
 ## Reproduction
 
+To rerun the four-slot comparison, follow the [2.4 engine setup](Glimmer-2.4.md#reproduction) with stock DFlash 2, four slots and the same date. Run the engines separately on an idle GPU. Use the 2.5 release checkout for QALT. The saved 2.5 measurements are linked above.
+
 Set `QALT_API_KEY` for an authenticated local server. Start with an empty prefix cache and use a new output filename on every run. The agent benchmark only contacts localhost. The optional soak stops starting new stages at its deadline and lets the last submitted stage finish.
 
 ```powershell
@@ -90,4 +100,4 @@ python -m glimmer.bench_kv_quality --mode paged --stress-remap --date 2026-12-28
 python -m glimmer.bench_kv_quality report docs/glimmer-2.4-flat.jsonl paged.jsonl
 ```
 
-Before a release, repeat the cold-call tests and run the sustained test on a dedicated GPU. The maximum supported duration is 1,440 minutes.
+The sustained test supports up to 1,440 minutes. Only the 30-second smoke test was run for this report. Long-term stability and cold-call latency remain open measurements.

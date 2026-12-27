@@ -1,10 +1,10 @@
-# QALT 2.4.0
+# QALT 2.5.0
 
-On supported SM120 GPUs, the NVFP4 API uses [paged KV caching and dynamic batching](Glimmer-2.4.md) to serve up to four requests at once, including eligible [tool calls and sampled chats](paired-sampling.md). Fixed seeds can yield different results than in 2.1.
+For follow-up requests, keep a distinct `X-QALT-Session` value per conversation. See the [session cache guide](Glimmer-2.5.md#client-setup). On supported SM120 GPUs, the NVFP4 API uses [paged KV caching and dynamic batching](Glimmer-2.4.md) to serve up to four requests at once, including eligible [tool calls and sampled chats](paired-sampling.md). Fixed seeds can yield different results than in 2.1.
 
 [Installation](../README.md) · [한국어](../README_KO.md) · [Demo](assets/demo.mp4) · [Previous releases](https://github.com/kea9997/QALT/releases)
 
-Extract the [v2.4.0 source kit](https://github.com/kea9997/QALT/releases/download/v2.4.0/QALT-v2.4.0.zip) in a new writable directory. The published 1.x kit does not contain the new launcher. Leave existing services on their original ports until you are ready to switch.
+Extract the [v2.5.0 source kit](https://github.com/kea9997/QALT/releases/download/v2.5.0/QALT-v2.5.0.zip) in a new writable directory. The published 1.x kit does not contain the new launcher. Leave existing services on their original ports until you are ready to switch.
 
 ## Startup
 
@@ -57,9 +57,9 @@ python -m glimmer.pool --port 18090 --workers 18091 18092
 
 ## Measurements
 
-[QALT 2.4 measurements and reproduction steps](Glimmer-2.4.md) cover a queue of 14 requests on one 24 GB RTX 5090 Laptop GPU. With a four-slot limit, QALT completed 1,920 output tokens in a median 15.48 seconds versus 16.83 seconds for Basalt 0.11.0. That is **124.01 vs 114.06 output tokens/s (+8.73%)** across three runs, including prefill and queueing. With a two-slot limit, throughput was **109.94 vs 98.13 (+12.04%)**. These figures describe queue throughput. Single-chat decode rates will differ.
+[QALT 2.5 measurements and reproduction](Glimmer-2.5.md) cover 14 requests with a four-slot limit on one RTX 5090 Laptop GPU. Over three timed passes the median queue throughput was **121.80 tok/s** versus **115.32 tok/s** for Basalt 0.11.0 (+5.63%). QALT had lower median first-token and completion times for all 14 requests. It finished sooner in 38 of the 42 individual trial pairs. The [2.4 report](Glimmer-2.4.md) covers the earlier scheduler.
 
-In a separate [Fresh100 API check](glimmer-2.4-api100.jsonl), all 100 requests returned visible text and stopped naturally. All 19 answers with an exact reference matched. The other 81 were unscored.
+In a separate [Fresh100 API check](glimmer-2.5-packed-api100.jsonl), all 100 requests returned visible text and stopped naturally. All 19 answers with an exact reference matched. The other 81 were unscored.
 
 [QALT 2.3 with continuous batching and chunked prefill](Glimmer-2.3.md) covers four workloads with two active slots on a single RTX 5090 Laptop. The server exposes the admission order and peer decode steps in `effective_settings.batch_index` and `effective_settings.prefill_yields`.
 

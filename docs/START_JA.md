@@ -1,8 +1,8 @@
-# QALT 2.4.0 クイックスタート
+# QALT 2.5.0 クイックスタート
 
-2.4 では、SM120 向け NVFP4 API がグローバル KV キャッシュのメモリを必要に応じてページ単位で割り当てます。空き VRAM と待ち行列に応じて、同時に処理するリクエスト数を 1〜4 件に調整します。[ツール呼び出しやサンプリング](paired-sampling.md)も対象です。
+2.5 では、SM120 向け NVFP4 API が最大 4 件のリクエストをまとめて処理します。会話ごとに固有の `X-QALT-Session` ヘッダーを指定すると、[ツール呼び出し](paired-sampling.md)の後も同じ会話のキャッシュを再利用できます。
 
-RTX 5090 Laptop GPU 1 枚で同時実行の上限を 4 件に設定し、14 件のリクエストを処理しました。入力処理と待ち時間を含む全体の出力速度の中央値は、QALT が 124.01 トークン/秒、Basalt 0.11.0 が 114.06 トークン/秒でした。[測定条件と再現手順](Glimmer-2.4.md)
+RTX 5090 Laptop GPU 1 枚で 14 件のリクエストを同時実行上限 4 件で処理しました。待ち時間と入力処理を含む全体の処理速度の中央値は QALT が 121.80 トークン/秒、Basalt 0.11.0 が 115.32 トークン/秒でした。3 回の中央値では 14 件すべてで QALT の完了時間が短く、個別では 42 回中 38 回でした。[測定条件と再現手順](Glimmer-2.5.md)
 
 [English](../README.md) · [한국어](../README_KO.md) · [简体中文](START_ZH.md)
 
@@ -10,7 +10,7 @@ Muse Glimmer 1.5 30B を 24 GB の GPU で実行します。ブラウザーの�
 
 ## Windows · RTX 5090 Laptop
 
-64 ビット版 Python 3.13、py ランチャー、CUDA 13 対応ドライバー、25 GB の空き容量を用意します。[v2.4.0](https://github.com/kea9997/QALT/releases/download/v2.4.0/QALT-v2.4.0.zip) の ZIP を書き込み可能な場所に展開し、`qalt-start.cmd` をダブルクリックしてください。初回は専用の仮想環境を作成します。[コミュニティ版 NVFP4 モデル](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) と [補助モデル](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) の利用条件を確認してから、約 19.3 GB のダウンロードを承認してください。
+64 ビット版 Python 3.13、py ランチャー、CUDA 13 対応ドライバー、25 GB の空き容量を用意します。[v2.5.0](https://github.com/kea9997/QALT/releases/download/v2.5.0/QALT-v2.5.0.zip) の ZIP を書き込み可能な場所に展開し、`qalt-start.cmd` をダブルクリックしてください。初回は専用の仮想環境を作成します。[コミュニティ版 NVFP4 モデル](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) と [補助モデル](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) の利用条件を確認してから、約 19.3 GB のダウンロードを承認してください。
 
 [API を直接起動](../glimmer/README.md#single-gpu-api)する場合は、`python -m glimmer.local_api` に `--max-batch-size` を追加して上限を 1〜4 件に設定できます。既定値は 4 で、1 にすると逐次処理になります。ページングはコンテキスト長が 32,768 トークン以上で CUDA 仮想メモリを利用できる場合に自動で有効になります。`--no-paged-kv` で連続領域を使う場合は最大 2 件です。
 

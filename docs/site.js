@@ -47,7 +47,7 @@ if ([...prefix.options].some(o=>o.value===query.get("count"))) prefix.value=quer
 if ([...group.options].some(o=>o.value===query.get("group"))) group.value=query.get("group");
 if ([...suite.options].some(o=>o.value===query.get("suite"))) suite.value=query.get("suite");
 else if (Object.hasOwn(window.results,query.get("tokens"))) suite.value="legacy";
-let target=["parity","v240"].includes(suite.value)?(/Win/.test(navigator.platform)?"glimmer":"int4"):["v180","concise","glimmer"].includes(suite.value)?"glimmer":"nano";
+let target=["parity","v250","v240"].includes(suite.value)?(/Win/.test(navigator.platform)?"glimmer":"int4"):["v180","concise","glimmer"].includes(suite.value)?"glimmer":"nano";
 const words = document.querySelectorAll("[data-ko]");
 words.forEach(el=>el.dataset.en=el.textContent);
 function tabs(id,attr,selected){
@@ -90,7 +90,29 @@ function chart(){
   get("share").textContent=ko?"이 그래프 링크 복사":"Copy chart link";
   const update=suite.value==="v180";
   get("prefixLabel").hidden=!update;
-  get("workloadLabel").hidden=suite.value!=="v240";
+  get("workloadLabel").hidden=!["v240","v250"].includes(suite.value);
+  if(suite.value==="v250"){
+    get("metric").parentElement.hidden=true;
+    get("method").href=repo+"/blob/v2.5.0/docs/Glimmer-2.5.md#packed-attention-and-four-slot-retest";
+    // Medians from glimmer-2.5-packed-4slots.jsonl, with warm-up excluded.
+    const [base,current,gain]={
+      total:[115.32,121.80,5.63],
+      uneven:[190.64,220.58,15.71],
+      equal:[234.34,250.90,7.07],
+      "long-first":[53.18,53.60,0.78],
+      refill:[86.81,94.55,8.91]
+    }[workload.value];
+    bars(["Basalt 0.11.0","QALT 2.5"],[base,current],2);
+    text("protocol","RTX 5090 Laptop · Glimmer 30B NVFP4 · Four-slot limit",
+         "RTX 5090 Laptop · Glimmer 30B NVFP4 · 최대 4슬롯");
+    text("difference","QALT delivered "+gain.toFixed(2)+"% higher queue throughput than Basalt.",
+         "QALT의 전체 대기열 처리량이 Basalt보다 "+gain.toFixed(2)+"% 높았습니다.");
+    text("sample","Median of three runs after warm-up, including queue time, prefill and generation.",
+         "예열 후 3회 중앙값입니다. 대기, 입력 처리, 생성을 모두 포함합니다.");
+    text("fine","Across all 42 individual timings, QALT delivered the first token sooner 41 times and finished sooner 38 times. Basalt used native pipes and QALT ran in process.",
+         "전체 42회 측정 중 QALT가 첫 토큰은 41회, 완료는 38회 빨랐습니다. Basalt는 파이프 통신을 포함했고 QALT는 프로세스 내부에서 측정했습니다.");
+    return;
+  }
   if(suite.value==="v240"){
     get("metric").parentElement.hidden=true;
     get("method").href=repo+"/blob/v2.4.0/docs/Glimmer-2.4.md";
@@ -263,7 +285,7 @@ function render(){
   words.forEach(el=>el.textContent=ko?el.dataset.ko:el.dataset.en);
   get("lang").textContent=ko?"English":"한국어";
   document.querySelector("[data-doc]").href=ko?docs+"README_KO.md":repo+"#readme";
-  document.querySelector(".version").href=repo+"/releases/tag/v2.4.0";
+  document.querySelector(".version").href=repo+"/releases/tag/v2.5.0";
   guide(); chart();
 }
 get("lang").onclick=()=>{
@@ -276,7 +298,7 @@ get("share").onclick=async()=>{
   const url=new URL(location.pathname,location.origin);
   url.searchParams.set("suite",suite.value);
   if(suite.value==="legacy") url.searchParams.set("tokens",get("length").value);
-  if(suite.value==="v240") url.searchParams.set("workload",workload.value);
+  if(["v240","v250"].includes(suite.value)) url.searchParams.set("workload",workload.value);
   else if(suite.value==="v180") url.searchParams.set("count",prefix.value);
   else if(["concise","glimmer"].includes(suite.value)) url.searchParams.set("group",group.value);
   else if(suite.value!=="tasks") url.searchParams.set("metric",metric?"decode":"prefill");
