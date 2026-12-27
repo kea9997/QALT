@@ -541,9 +541,17 @@ class Web:
         path, _, query = self.path.partition("?")
         if path == "/api/status":
             return self.reply(200, self.server.dashboard.telemetry.snapshot(query))
-        if path not in ("/", "/chat"):
+        if path not in ("/", "/chat", "/benchmark"):
             return self.reply(404, {"error": "Unknown route"})
-        document = (SRC / "chat.html").read_text(encoding="utf-8")
+        if path == "/benchmark":
+            from .speedcheck import PROMPTS
+
+            document = (SRC / "speed.html").read_text(encoding="utf-8")
+            document = document.replace(
+                "__QALT_PROMPTS__", json.dumps(PROMPTS).replace("<", "\\u003c")
+            )
+        else:
+            document = (SRC / "chat.html").read_text(encoding="utf-8")
         raw = document.replace("<script>", f'<script nonce="{self.nonce}">').encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")

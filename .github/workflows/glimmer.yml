@@ -28,3 +28,10 @@ jobs:
           python -m unittest discover -s tests -p 'test_glimmer*.py' -v
           python -m unittest discover -s tests -p test_compare_basalt.py -v
           node --check docs/site.js
+          python -m glimmer.launch --help
+          python -m glimmer.pool --help
+          python -m glimmer.speedcheck --help
+          test -s qalt-start.cmd
+          test -s qalt.example.json
+          test -s docs/assets/demo.mp4
+          python -c "from pathlib import Path; print(Path('src/speed.html').read_text().split('<script>')[1].split('</script>')[0])" | node --check

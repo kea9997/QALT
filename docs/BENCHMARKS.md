@@ -61,7 +61,7 @@ foreach ($suite in @($mode, "$mode-chat", "$mode-quality", "$mode-code")) {
 }
 ```
 
-[Prompts and checks](../tests/deepseek_bench.py) · [한국어 결과와 실행 방법](../README_KO.md#벤치마크)
+[Prompts and checks](../tests/deepseek_bench.py) · [한국어 결과와 실행 방법](../REFERENCE_KO.md#벤치마크)
 
 ### Historical correction
 

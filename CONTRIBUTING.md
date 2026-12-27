@@ -8,7 +8,7 @@ Run `qalt-glimmer-setup.cmd --prepare` and follow the [Glimmer tests](docs/G16.m
 
 ## Build and check
 
-Follow the [Windows setup](README.md#quick-start). Run from the repository root in an x64 MSVC shell with CUDA 13, cuBLAS and Rust available. Use Python 3.12 with `regex`, `numpy` and `jinja2`.
+Follow the [Windows setup](REFERENCE.md#quick-start). Run from the repository root in an x64 MSVC shell with CUDA 13, cuBLAS and Rust available. Use Python 3.12 with `regex`, `numpy` and `jinja2`.
 
 ```powershell
 .\setup.ps1 -Build

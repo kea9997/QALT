@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QALT · Speed check</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0d0c15;color:#f7f3ff;font:16px/1.55 system-ui,sans-serif;min-height:100vh}
+main{max-width:1000px;margin:auto;padding:28px clamp(16px,4vw,44px)}
+nav,.buttons,.line{display:flex;align-items:center;gap:12px;flex-wrap:wrap}nav{justify-content:space-between}
+a{color:#f7f3ff;text-decoration:none}a:hover{text-decoration:underline}
+header{padding:46px 0 26px}b,.pink{color:#ff62b1}h1{font-size:clamp(32px,6vw,58px);letter-spacing:-.05em;line-height:1.05;margin:15px 0}
+p,small{color:#b7b2c8}p{max-width:740px}small,.num,.tag{font:14px/1.5 ui-monospace,Consolas,monospace}
+.tag{letter-spacing:.13em;color:#6ef2c5}button{cursor:pointer;background:#201e2c;border:1px solid #41394d;border-radius:8px;padding:10px 17px;color:inherit;font:600 14px system-ui}
+button:hover{border-color:#ff62b1}button:disabled{opacity:.45;cursor:default}
+#run{color:#190716;background:#ff62b1;border-color:transparent}#run:hover{background:#ff96c8}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:24px 0}
+article,section{background:#191723;border:1px solid #32303f;border-radius:14px;padding:20px}
+article{display:flex;flex-direction:column;gap:8px;color:#c2bbd1}
+strong{font:600 clamp(24px,4vw,40px) ui-monospace,Consolas,monospace;color:white;letter-spacing:-.04em}
+.line{justify-content:space-between;margin-bottom:16px}#status{overflow-wrap:anywhere}
+.row{display:grid;grid-template-columns:1fr 2fr 1.1fr 1fr;gap:12px;align-items:center;padding:14px 0;border-top:1px solid #333040}
+.track{height:9px;border-radius:4px;background:#302a3e;overflow:hidden}.bar{height:100%;background:#6ef2c5;width:0;transition:width .35s}
+.row span:last-child{text-align:right}.foot{font-size:13px}#trace{width:100%;min-height:4em;overflow-wrap:anywhere;white-space:pre-wrap;max-height:9em;overflow:auto;color:#ddd8ee;font:14px/1.6 ui-monospace,monospace}
+html:lang(ko) {word-break:keep-all}
+@media(min-width:641px){header{padding:22px 0 8px}h1{font-size:46px;margin:8px 0}.stats{margin:13px 0}.stats article{padding:12px 18px;gap:4px}strong{font-size:32px}.row{padding:9px 0}#trace{max-height:5em}main{padding-top:18px}section{padding:16px}}
+@media(max-width:640px){header{padding:28px 0 14px}.stats{gap:6px}.stats article{padding:10px;font-size:12px}.stats small{font-size:11px}strong{font-size:20px}.row{grid-template-columns:1fr 1fr 1fr;gap:6px;font-size:13px}.track{display:none}section{padding:14px}.num{font-size:12px}}
+</style>
+<main>
+<nav><a href="/"><b>◈ QALT</b> &nbsp; / &nbsp; <span data-ko="대시보드">Dashboard</span></a><button id="lang">한국어</button></nav>
+<header>
+<div class="tag">GLIMMER &nbsp; / &nbsp; SHORT SUITE 01</div>
+<h1 data-ko="내 GPU 속도 측정">Test your GPU</h1>
+<p data-ko="준비 요청 한 번 후 짧은 질문 4개를 순서대로 실행합니다. 각 답변의 상한은 256토큰입니다. 현재 대화는 전송하지 않습니다.">One warm-up, then four short prompts in sequence. Each answer is capped at 256 tokens. Your conversation stays out of this test.</p>
+<div class="buttons"><button id="run" data-ko="측정 시작">Run benchmark</button><button id="stop" data-ko="중지" disabled>Stop</button><button id="save" data-ko="결과 저장" disabled>Save JSON</button></div>
+</header>
+<div class="stats">
+<article><span data-ko="전체 처리량">End to end</span><strong id="tps">—</strong><small>tok/s</small></article>
+<article><span data-ko="첫 본문 중앙값">First text</span><strong id="first">—</strong><small>ms · median</small></article>
+<article><span data-ko="자연 종료">Natural stops</span><strong id="stops">—</strong><small data-ko="전체 4건">of 4</small></article>
+</div>
+<section>
+<div class="line"><span id="status" role="status"></span><small data-ko="순수 생성 · tok/s">Decode · tok/s</small></div>
+<div id="rows"></div>
+<pre id="trace" hidden></pre>
+</section>
+<p class="foot" data-ko="전체 처리량은 준비 요청을 제외한 총 생성 토큰 수를 실제 경과 시간으로 나눈 값입니다. 막대는 각 응답의 엔진 디코드 속도이며, 자연 종료는 정답 여부와 무관합니다.">End-to-end throughput divides reported completion tokens by elapsed time after warm-up. Bars show per-request engine decode speed. A natural stop does not measure correctness.</p>
+</main>
+<script>
+const prompts=__QALT_PROMPTS__;
+const $=id=>document.getElementById(id), names=[['Planning','계획'],['Code','코딩'],['Explanation','설명'],['Story','창작']];
+let ko=navigator.language.startsWith('ko'), ctl, report, stage=['Ready','준비 완료'];
+try {const saved=localStorage.getItem('qalt.lang');if(saved)ko=saved==='ko'}catch{}
+const tr=(en,kr)=>ko?kr:en;
+function status(...s){stage=s;$('status').textContent=tr(...stage)}
+function translate(){
+ document.documentElement.lang=ko?'ko':'en';
+ document.querySelectorAll('[data-ko]').forEach(el=>{el.dataset.en??=el.textContent;el.textContent=tr(el.dataset.en,el.dataset.ko)});
+ $('lang').textContent=tr('한국어','English');status(...stage);
+ names.forEach((pair,i)=>$('label'+i).textContent=tr(...pair));
+}
+for(let i=0;i<4;i++){
+ const row=document.createElement('div');row.className='row';
+ row.innerHTML='<span id="label'+i+'"></span><div class="track"><div class="bar" id="bar'+i+'"></div></div><span class="num" id="rate'+i+'">—</span><span class="num" id="end'+i+'">—</span>';
+ $('rows').append(row);
+}
+translate();
+$('lang').onclick=()=>{ko=!ko;try{localStorage.setItem('qalt.lang',ko?'ko':'en')}catch{}translate()};
+async function ask(prompt,limit){
+ const start=performance.now();
+ const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+ body:JSON.stringify({messages:[{role:'user',content:prompt}],stream:true,stream_options:{include_usage:true},max_tokens:limit,temperature:0,reasoning_effort:"low"}),signal:ctl.signal});
+ if(!res.ok)throw Error('HTTP '+res.status);
+ const reader=res.body.pipeThrough(new TextDecoderStream()).getReader();
+ let tail='',first=null,finish='',tokens,rate,model,text='';
+ while(true){
+  const chunk=await reader.read();
+  if(chunk.done)throw Error('Incomplete stream');
+  const lines=(tail+chunk.value).split('\n');tail=lines.pop();
+  for(const line of lines){
+   if(!line.startsWith('data:'))continue;
+   const raw=line.slice(5).trim();
+   if(raw==='[DONE]'){
+    if(!first||!tokens||!finish)throw Error('Incomplete response');
+    return {model,first_text_ms:Math.round(first),completion_tokens:tokens,decode_tps:rate,finish,seconds:(performance.now()-start)/1000};
+   }
+   const d=JSON.parse(raw);
+   if(d.error)throw Error(d.error.code||'API error');
+   const c=d.choices?.[0];
+   if(c?.delta?.content){first??=performance.now()-start;text+=c.delta.content;$('trace').textContent=text.slice(-450)}
+   model=d.model||model;finish=c?.finish_reason||finish;
+   if(d.usage){tokens=d.usage.completion_tokens;rate=d.timings?.predicted_per_second}
+  }
+ }
+}
+$('run').onclick=async()=>{
+ ctl=new AbortController();$('stop').disabled=false;$('run').disabled=$('save').disabled=true;
+ $('trace').hidden=false;$('trace').textContent='';report=null;
+ for(const id of ['tps','first','stops'])$(id).textContent='—';
+ names.forEach((_,i)=>{$('bar'+i).style.width='0';$('rate'+i).textContent=$('end'+i).textContent='—'});
+ try{
+  status('Warming up…','준비 중…');await ask('What is 8 times 7? Reply with the number only.',128);
+  const rows=[],start=performance.now();
+  for(const [i,prompt] of prompts.entries()){
+   status('Running '+(i+1)+' / 4','측정 중 '+(i+1)+' / 4');
+   const row=await ask(prompt,256);rows.push(row);
+   const seconds=(performance.now()-start)/1000;
+   const rates=rows.map(r=>r.decode_tps??0);
+   rates.forEach((v,j)=>$('bar'+j).style.width=(100*v/Math.max(1,...rates))+'%');
+   $('rate'+i).textContent=row.decode_tps?.toFixed(1)??'—';$('end'+i).textContent=row.finish;
+   const ms=rows.map(r=>r.first_text_ms).sort((a,b)=>a-b);
+   const median=(ms[(ms.length-1)>>1]+ms[ms.length>>1])/2;
+   const tps=rows.reduce((s,r)=>s+r.completion_tokens,0)/seconds,stops=rows.filter(r=>r.finish==='stop').length;
+   $('tps').textContent=tps.toFixed(1);$('first').textContent=Math.round(median);$('stops').textContent=stops;
+   report={suite:'qalt-short-v1',model:row.model,parallel:1,wall_s:seconds,requests:rows.length,end_to_end_tps:tps,median_first_text_ms:median,stops,rows};
+  }
+  status('Complete','완료');$('save').disabled=false;
+ }catch(e){
+  if(ctl.signal.aborted)status('Stopped','중지됨');
+  else status('Test failed · '+e.message,'측정 실패 · '+e.message);
+ }finally{ctl.abort();$('stop').disabled=true;$('run').disabled=false}
+};
+$('stop').onclick=()=>ctl?.abort();
+$('save').onclick=()=>{
+ const url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
+ const a=document.createElement('a');a.href=url;a.download='qalt-speed.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);
+};
+</script>
+</html>

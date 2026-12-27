@@ -5,6 +5,12 @@
 !/CONTRIBUTING.md
 !/README.md
 !/README_KO.md
+!/REFERENCE.md
+!/REFERENCE_KO.md
+!/docs/global-pool.csv
+!/docs/assets/global.png
+!/docs/assets/benchmark.png
+!/docs/assets/demo.mp4
 !/.gitattributes
 !/requirements.txt
 !/setup.ps1
@@ -34,6 +40,7 @@
 !/src/*.h
 !/src/*.hpp
 !/src/chat.html
+!/src/speed.html
 !/src/CMakeLists.txt
 !/src/LICENSE-ggml.txt
 !/src/qwen_rank.txt

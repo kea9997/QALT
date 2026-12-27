@@ -5,6 +5,7 @@
 *.vbs text eol=crlf
 *.ps1 text eol=crlf
 *.png binary
+*.mp4 binary
 *.ico binary
 *.bin binary
 *.exe binary

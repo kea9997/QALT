@@ -20,7 +20,7 @@ except ImportError:
     torch = None
 
 
-MODEL = Path("/home/k/.local/share/muse-glimmer-15/models/INT4")
+MODEL = Path.home() / ".local/share/muse-glimmer-15/models/INT4"
 TOWER = "model.vision_tower."
 
 

@@ -1,6 +1,6 @@
 # Mistral Nano 95B · 256K on two RTX 3090s
 
-[Interactive chart](https://kea9997.github.io/QALT/?suite=256k#results) · [Per-run data and prompts](nano-256k.json) · [Setup and weights](../nano/README.md#reproduce-the-benchmark-model) · [한국어 요약](../README_KO.md#벤치마크)
+[Interactive chart](https://kea9997.github.io/QALT/?suite=256k#results) · [Per-run data and prompts](nano-256k.json) · [Setup and weights](../nano/README.md#reproduce-the-benchmark-model) · [한국어 요약](../REFERENCE_KO.md#벤치마크)
 
 QALT Native averaged **195.4 tok/s** across 12 completed requests. With 16,384 tokens of CUDA source as input, it processed **4,159.0 tok/s** and generated **169.2 tok/s**. The 256K setting reserves room for input and output together. Each workload below uses a different part of that window.
 

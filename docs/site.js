@@ -4,15 +4,16 @@ const repo = "https://github.com/kea9997/QALT";
 const docs = repo + "/blob/main/";
 const starts = {
   glimmer: {
-    shell:"POWERSHELL",commands:".\\qalt-glimmer-setup.cmd\n.\\qalt-glimmer.cmd",
-    note:["Windows · Python 3.13 x64 with py · CUDA 13 driver · 24 GB VRAM. Allow 25 GB on disk. Setup checks your GPU before offering the 19.3 GB model download.", "Windows · Python 3.13 x64와 py · CUDA 13 드라이버 · VRAM 24GB. 디스크 25GB를 확보하세요. GPU 확인 후 모델 19.3GB 다운로드를 선택합니다."],
-    url:["docs/G16.md","docs/G16.md"]
+    shell:"POWERSHELL",commands:".\\qalt-start.cmd",
+    note:["Windows · Python 3.13 x64 with py · CUDA 13 driver · 24 GB VRAM. Leave 25 GB free. Double-click qalt-start.cmd in an extracted source kit, or run the commands above. Review model terms before downloading 19.3 GB.",
+          "Windows · 64비트 Python 3.13과 py · CUDA 13 드라이버 · VRAM 24GB. 디스크 25GB를 확보하세요. 압축을 푼 뒤 qalt-start.cmd를 더블클릭하거나 위 명령을 실행하세요. 모델 19.3GB 다운로드 전 약관을 확인하세요."],
+    url:["docs/GLOBAL.md","README_KO.md"]
   },
   int4: {
-    shell:"BASH", commands:"# Set MODEL and ASSISTANT to the two local weight directories.\nexport QALT_API_KEY=\"$(python -c 'import secrets; print(secrets.token_urlsafe(32))')\"\nbash glimmer/build.sh\npython -m glimmer.local_api --backend int4 --device 0 --ctx 262144 --port 18090 --dashboard-port 8089 --idle 0 --smart-unload \\\n  --model \"$MODEL\" --assistant \"$ASSISTANT\"",
-    note:["Linux · CUDA 13.2 · RTX 3090 24 GB. Set MODEL and ASSISTANT to the INT4 QAT and stock DFlash-2 directories. For KO-DFlash2 in the default layout, run python -m glimmer.apply_ko_dflash2 --format int4 before starting the API and use --assistant ko. Stock and uncensored INT4 are supported. On a two-card host, --device 1 leaves GPU 0 entirely free. API on port 18090, dashboard on 8089.",
-          "리눅스 · CUDA 13.2 · RTX 3090 24GB. MODEL에 INT4 QAT 경로를, ASSISTANT에 기본 DFlash-2 경로를 지정하세요. 기본 경로에서 KO-DFlash2를 쓰려면 python -m glimmer.apply_ko_dflash2 --format int4 실행 후 --assistant ko 옵션으로 서버를 시작하세요. 기본 INT4와 무검열 INT4를 모두 지원합니다. GPU가 두 장이면 --device 1로 GPU 0을 다른 작업에 온전히 남겨 둘 수 있습니다. API 포트는 18090, 대시보드 포트는 8089입니다."],
-    url:["glimmer/README.md#build-and-run","README_KO.md#리눅스-rtx-3090-한-장으로-빠른-시작"]
+    shell:"BASH",commands:"export MODEL=/path/to/INT4\nexport ASSISTANT=/path/to/INT4-assistant\nexport QALT_API_KEY=\"$(python -c 'import secrets; print(secrets.token_urlsafe(32))')\"\nbash glimmer/build.sh\npython -m glimmer.launch",
+    note:["Linux · CUDA 13.2 and PyTorch required. Set both weight paths before running. QALT selects available RTX 3090 cards. Pass --device 0 to use only one.",
+          "리눅스 · CUDA 13.2와 PyTorch가 필요합니다. 두 가중치 경로를 지정하세요. 사용 가능한 RTX 3090을 자동 선택합니다. 한 장만 쓰려면 --device 0을 붙이세요."],
+    url:["docs/GLOBAL.md","README_KO.md"]
   },
   nano: {
     shell:"BASH", commands:"mkdir -p models\n# Download both GGUF files into models/ first.\npython3 nano/prepare_mtp.py\nQALT_NANO_CONTEXT=262144 bash nano/start.sh",
@@ -23,7 +24,7 @@ const starts = {
     shell:"DEVELOPER POWERSHELL",commands:".\\setup.ps1 -Build\n.\\qalt.cmd doctor",
     note:["Use an x64 MSVC shell with CUDA 13, Rust and Python 3.12. This builds the engine and checks your system. See the guide for model files.",
           "CUDA 13, Rust, Python 3.12를 준비하고 MSVC x64 개발자 PowerShell에서 빌드와 환경 점검을 실행하세요. 모델 준비 방법은 아래 안내를 참고하세요."],
-    url:["README.md#quick-start","README_KO.md#빠른-시작"]
+    url:["REFERENCE.md#quick-start","REFERENCE_KO.md#빠른-시작"]
   },
   deepseek: {
     shell:"BASH",commands:"python3 src/install_1214.py",
@@ -44,7 +45,7 @@ if ([...prefix.options].some(o=>o.value===query.get("count"))) prefix.value=quer
 if ([...group.options].some(o=>o.value===query.get("group"))) group.value=query.get("group");
 if ([...suite.options].some(o=>o.value===query.get("suite"))) suite.value=query.get("suite");
 else if (Object.hasOwn(window.results,query.get("tokens"))) suite.value="legacy";
-let target=suite.value==="parity"?"int4":["v180","concise","glimmer"].includes(suite.value)?"glimmer":"nano";
+let target=suite.value==="parity"?(/Win/.test(navigator.platform)?"glimmer":"int4"):["v180","concise","glimmer"].includes(suite.value)?"glimmer":"nano";
 const words = document.querySelectorAll("[data-ko]");
 words.forEach(el=>el.dataset.en=el.textContent);
 function tabs(id,attr,selected){
@@ -88,7 +89,7 @@ function chart(){
   const update=suite.value==="v180";
   get("prefixLabel").hidden=!update;
   if(suite.value==="parity"){
-    get("method").href=docs+(ko?"README_KO.md#rtx-3090과-rtx-5090-laptop-비교":"glimmer/README.md#rtx-3090-vs-rtx-5090-laptop");
+    get("method").href=docs+(ko?"REFERENCE_KO.md#rtx-3090과-rtx-5090-laptop-비교":"glimmer/README.md#rtx-3090-vs-rtx-5090-laptop");
     if(metric===0){
       text("protocol","One RTX 3090 24 GB · Glimmer 1.5 30B INT4 QAT + KO-DFlash2 · before and after SM86 INT8 Tensor Core prefill",
            "RTX 3090 24GB 한 장 · Glimmer 1.5 30B INT4 QAT + KO-DFlash2 · SM86 INT8 Tensor Core 프리필 적용 전후");
@@ -236,7 +237,7 @@ function render(){
   words.forEach(el=>el.textContent=ko?el.dataset.ko:el.dataset.en);
   get("lang").textContent=ko?"English":"한국어";
   document.querySelector("[data-doc]").href=ko?docs+"README_KO.md":repo+"#readme";
-  document.querySelector(".version").href=repo+"/releases/tag/v1.12.0";
+  document.querySelector(".version").href=docs+"docs/GLOBAL.md";
   guide(); chart();
 }
 get("lang").onclick=()=>{

@@ -138,6 +138,17 @@ class DashboardTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_benchmark(self):
+        status, html = self.request("/benchmark")
+        self.assertEqual(status, 200)
+        self.assertIn("qalt-short-v1", html)
+        self.assertIn('<script nonce="', html)
+        self.assertNotIn("__QALT_PROMPTS__", html)
+        self.assertNotIn("private-test-key", html)
+        self.assertEqual(
+            self.request("/benchmark", headers={"Host": "example.org"})[0], 403
+        )
+
     def test_isolation(self):
         status, html = self.request("/")
         self.assertEqual(status, 200)

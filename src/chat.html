@@ -711,6 +711,7 @@ aside .wideSpeed,aside #speedNote { display:none }
           <div><span class="label" data-en="TTFT · s">첫 토큰 · 초</span><output id="avgTT"></output></div>
         </div>
         <div id="speedTotals"></div>
+        <a href="/benchmark" target="_blank" rel="noopener" style="color:var(--mint)" id="speedTest" hidden data-en="Run benchmark ↗">속도 벤치마크 실행 ↗</a>
         <div class="row trendTools">
           <div><button id="trendTG" aria-pressed="true" data-en="Decode">디코드</button><button id="trendPP" aria-pressed="false" data-en="Prefill">프리필</button></div>
           <small id="speedDelta"></small>
@@ -819,8 +820,8 @@ const width = (element,pct) => element.style.width = Math.max(0,Math.min(100,pct
 const narrow = matchMedia('(max-width:800px)');
 const input = $('input'), chat = $('chat');
 let controller = null, ready = false, resetting = false, messages = [], model, lastFeed;
-let lang = 'ko', latest, phase = 'connecting', draftPolicy = false;
-try { if (localStorage.getItem('qalt.lang')==='en') lang='en' } catch {}
+let lang = navigator.language.toLowerCase().startsWith('ko') ? 'ko' : 'en', latest, phase = 'connecting', draftPolicy = false;
+try { const savedLang=localStorage.getItem('qalt.lang'); if (['ko','en'].includes(savedLang)) lang=savedLang } catch {}
 const tr = (ko,en) => lang==='ko' ? ko : en;
 const glimmer = () => latest?.engine.arch==='glimmer';
 const chatReady = () => ready || (glimmer() && phase==='standby' && latest.engine.auto_load);
@@ -1224,6 +1225,7 @@ function speedControls() {
     dock();
     bilingual(expand,'크게 보기','Expand');
   };
+  $('speedTest').hidden=false;
   $('speedOpen').onclick=expand.onclick=()=>{
     if(dialog.open) return dialog.close();
     dialog.append(card);
