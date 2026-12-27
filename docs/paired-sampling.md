@@ -1,6 +1,6 @@
 # Concurrent sampling and tool calls
 
-This development branch extends the [2.1.0 scheduler](Glimmer-2.1.md). Two independent OpenAI chat requests can share the NVFP4 target pass. Tools are returned to the client for validation and execution by the calling application. QALT does not run them.
+QALT 2.2 extends the [2.1.0 scheduler](Glimmer-2.1.md). Two independent OpenAI chat requests can share the NVFP4 target pass. Tools are returned to the client for validation and execution by the calling application. QALT does not run them.
 
 ## Behavior
 
@@ -25,6 +25,8 @@ RTX 5090 Laptop 24 GB, Muse Glimmer 1.5 30B NVFP4, KO DFlash 2, context 262,144,
 In the mixed pair, the tool response arrived after a median 0.617 s. An isolated request for that tool took about 0.4 s. Pairing improves total throughput and can increase individual latency. These are synthetic cases with short tool calls. The small timing differences can vary with system load.
 
 All 56 paired responses matched their serial controls by decoded content, reasoning, normalized tool calls and completion count. This includes warm-ups, six streaming pairs, a tool follow-up and a separate 5,663-token retrieval per lane. The benchmark checks the expected tool names and arguments and never executes a tool. Answer quality requires a separate evaluation.
+
+[Measurement records](glimmer-2.2.jsonl) include per-request durations from the HTTP send to response parsing. The pair totals include connection setup and scheduling, so they can differ from the per-request durations. Trial zero is the warm-up or a single consistency check. Digests cover the decoded fields and exclude random call identifiers.
 
 ## Reproduce
 

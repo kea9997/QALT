@@ -2,13 +2,25 @@
 
 [한국어](README_KO.md) · [日本語](docs/START_JA.md) · [简体中文](docs/START_ZH.md) · [Benchmarks](docs/GLOBAL.md#measurements) · [Advanced models](REFERENCE.md) · [MIT](LICENSE)
 
-**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** QALT 2.1.0 can decode two independent greedy chats together on a single RTX 5090 Laptop GPU. Use an OpenAI-compatible client or the local dashboard.
+**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** QALT 2.2.0 can decode two independent chats together, including tool calls and sampling on a single RTX 5090 Laptop GPU. Use an OpenAI-compatible client or the local dashboard.
 
 [![QALT 2.0 with two RTX 3090s. Short-suite throughput at concurrency 1 and 2.](docs/assets/global.png)](docs/GLOBAL.md)
 
-[**Download v2.1.0**](https://github.com/kea9997/QALT/releases/download/v2.1.0/QALT-v2.1.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
+[**Download v2.2.0**](https://github.com/kea9997/QALT/releases/download/v2.2.0/QALT-v2.2.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
 
-## What changed in 2.1
+## New in 2.2 · Concurrent tool calls and sampling
+
+On one RTX 5090 Laptop, two sampled chats finished in **2.917 s** together versus 3.659 s in sequence. With one sampled chat and one tool request, the tool response arrived after **0.617 s** while the longer chat continued.
+
+| Two requests | Sequential | Concurrent | Throughput gain |
+|---|---:|---:|---:|
+| Two sampled chats | 3.659 s | 2.917 s | **25.5%** |
+| Two tool calls | 0.831 s | 0.789 s | **5.2%** |
+| Sampled chat and tool call | 2.881 s | 2.751 s | **4.7%** |
+
+Medians of three warm runs on QALT 2.2 with KO DFlash 2. All 56 paired outputs matched their serial controls in these tests. Individual requests may take longer. Fixed seeds can yield different answers from 2.1. [Eligibility and reproduction](docs/paired-sampling.md) · [Measurements](docs/glimmer-2.2.jsonl)
+
+## QALT 2.1 and Basalt 0.11.0
 
 On one RTX 5090 Laptop, QALT returned the first token **6.3–11.7% sooner** than Basalt 0.11.0 on three uncached shipping logs (4,015–31,007 tokens). Both engines retrieved the correct tracking number on all nine timed requests.
 
@@ -17,9 +29,7 @@ On one RTX 5090 Laptop, QALT returned the first token **6.3–11.7% sooner** tha
 | Short prompts | 138.5 tok/s | **173.6 tok/s** | +25.3% |
 | Long prompts | 111.7 tok/s | **132.7 tok/s** | +18.7% |
 
-Aggregate rates include prefill and 256 generated tokens per request. Medians of three warm runs with the same prompt IDs, NVFP4 target, stock DFlash 2 and 262,144-token context setting. Pairing applies to eligible greedy text chats. Tool calls, sampled requests and requests that exceed spare VRAM stay in the regular queue. [Method and limits](docs/Glimmer-2.1.md) · [Raw measurements](docs/glimmer-2.1.jsonl)
-
-**Development branch** · [Concurrent tool calls and sampling](docs/paired-sampling.md) extends pairing beyond the 2.1.0 release.
+Aggregate rates include prefill and 256 generated tokens per request. Medians of three warm runs with the same prompt IDs, NVFP4 target, stock DFlash 2 and 262,144-token context setting. This earlier comparison used greedy text chats. [Method and limits](docs/Glimmer-2.1.md) · [Raw measurements](docs/glimmer-2.1.jsonl)
 
 ## Choose your GPU
 
@@ -31,7 +41,7 @@ Aggregate rates include prefill and 256 generated tokens per request. Medians of
 
 ### Windows
 
-Extract the [**2.1.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.1.0/QALT-v2.1.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
+Extract the [**2.2.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.2.0/QALT-v2.2.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
 
 1. Double-click **`qalt-start.cmd`**. It checks GPU 0 and installs pinned dependencies in the local virtual environment.
 2. Review the [target model](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) and [assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) terms before confirming the 19.3 GB download. QALT verifies downloaded files. The default target is a community uncensored variant.
