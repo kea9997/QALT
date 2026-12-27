@@ -1098,7 +1098,7 @@ class Engine:
                 else P()
             )
             call("sandwich", n, 256, self.y, self.r, l.end, pre, self.x, tap, P())
-        self.output(n, scores, sample_mode)
+        self.output(n, scores, sample_mode, tree, peer)
 
     def write_attention(self, l, n, tree, gain, share, panel_limit=None):
         call = self.g.launch
@@ -1211,35 +1211,47 @@ class Engine:
                 tree,
             )
 
-    def output(self, n, scores, sample_mode):
-        call = self.g.launch
-        if scores:
-            self.head(
-                at(self.x, (n - scores) * D * 2), self.logits, scores, scores=True
-            )
-            if sample_mode:
-                call(
-                    "sample_rows",
-                    scores,
-                    512,
-                    self.logits,
-                    self.sample_cfg,
-                    self.sample_recent,
-                    self.next,
-                    self.sample_status,
-                )
-            else:
-                parts = self.g.repack[0]
-                call("greedy_parts", (64, scores, 1), 256, self.logits, parts)
-                call("greedy", scores, 32, parts, self.next)
+    def output(self, n, scores, sample_mode, tree, peer):
+        if not scores:
+            return
+        self.head(at(self.x, (n - scores) * D * 2), self.logits, scores, scores=True)
+        if peer is not None and peer.sample_mask:
+            # Offset the output and logits together. Each lane's CUDA kernel
+            # starts at local row zero and sees its own tree, history and seed.
+            for i, lane in enumerate(peer.slots):
+                lane.select_rows(8, peer.sample_mask & (1 << i), lane.layout, i * 8)
+        else:
+            self.select_rows(scores, sample_mode, tree)
 
-    def prepare_sampling(self, sampling, recent):
+    def select_rows(self, scores, sample_mode, tree, offset=0):
+        call = self.g.launch
+        logits = at(self.logits, offset * VOCAB * 4)
+        dest = at(self.next, offset * 4)
+        if sample_mode:
+            call(
+                "sample_rows",
+                scores,
+                512,
+                logits,
+                self.sample_cfg,
+                self.sample_recent,
+                dest,
+                self.sample_status,
+                tree or P(),
+                self.ids,
+            )
+        else:
+            parts = self.g.repack[0]
+            call("greedy_parts", (64, scores, 1), 256, logits, parts)
+            call("greedy", scores, 32, parts, dest)
+
+    def prepare_sampling(self, sampling, recent, position):
         use_rep = bool(sampling.repetition_penalty > 1.0 and recent)
         seed = int(sampling.gpu_seed)
         rec_len = min(128, len(recent)) if use_rep else 0
         self.sample_cfg_host[0] = seed & 0xFFFFFFFF
         self.sample_cfg_host[1] = (seed >> 32) & 0xFFFFFFFF
-        self.sample_cfg_host[2] = sampling.next_step()
+        self.sample_cfg_host[2] = position
         self.sample_cfg_host[3] = int(sampling.top_k)
         self.sample_cfg_host[4] = int(np.float32(sampling.temperature).view(np.uint32))
         self.sample_cfg_host[5] = int(np.float32(sampling.top_p).view(np.uint32))
@@ -1316,7 +1328,9 @@ class Engine:
         # The graph owns both transfers. Always fence before reusing host
         # arrays, including prompt passes with no logits.
         use_sample = sampler is not None
-        use_rep = self.prepare_sampling(sampler, recent) if use_sample else False
+        use_rep = (
+            self.prepare_sampling(sampler, recent, offset) if use_sample else False
+        )
 
         # Round up the live global prefix, including this chunk. The bucket
         # is part of the graph key so later replays never skip a live tile.
@@ -1796,7 +1810,7 @@ class Engine:
                 )
             written = max(written, pos + len(batch))
             gpu_single = bool(
-                single
+                (single or (fused and len(batch) == 1))
                 and sampling is not None
                 and sampling.top_k <= 256
                 and getattr(self, "sample_cfg", None) is not None

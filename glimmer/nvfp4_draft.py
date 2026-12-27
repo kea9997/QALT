@@ -579,7 +579,7 @@ class Draft:
         if width not in (8, 12, 16):
             raise ValueError("Invalid verification width")
         use_sample = sampling is not None
-        use_rep = e.prepare_sampling(sampling, recent) if use_sample else False
+        use_rep = e.prepare_sampling(sampling, recent, pos) if use_sample else False
         share = options.shared_kv and pos >= 4096
         native = options.native_lookup and self.head is not None
         calibration = options.calibration

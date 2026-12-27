@@ -9,9 +9,10 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from glimmer.bench_concurrent import compare
+from glimmer.guards import NonFiniteLogits
 from glimmer.local_api import LocalServer
 from glimmer.nvfp4 import STOP
-from glimmer.pair_api import eligible
+from glimmer.pair_api import DeferredMonitor, eligible, try_pair
 from glimmer.pair_decode import PairDecoder, slot_capacity
 
 
@@ -38,6 +39,9 @@ def fake_pair():
             answer_budget=False,
             decode_options=None,
             ctx=8192,
+            prepare_sampling=Mock(),
+            sample_status_host=np.zeros(16, np.int32),
+            sample_row=Mock(return_value=31),
             generate=Mock(return_value=([token], {"prefill_s": 0.1})),
         )
 
@@ -83,8 +87,8 @@ class PairTests(unittest.TestCase):
         self.assertTrue(eligible(request()))
         for options in (
             {"stop": "END"},
-            {"tools": [{}]},
-            {"temperature": 0.1},
+            {"functions": [{}]},
+            {"top_k": 257},
             {"draft_mode": "off"},
             {"selective_prefill": True},
             {"messages": [{"role": "user", "content": [{}]}]},
@@ -92,11 +96,107 @@ class PairTests(unittest.TestCase):
             self.assertFalse(eligible(request(**options)))
         self.assertFalse(eligible(None))
 
+    def test_sampling_and_tool_followups(self):
+        self.assertTrue(eligible(request(temperature=0.8, top_k=256, seed=0)))
+        self.assertTrue(
+            eligible(
+                request(
+                    tools=[{"type": "function", "function": {"name": "weather"}}],
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": [{"type": "text", "text": "Weather?"}],
+                        },
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{"id": "1"}],
+                        },
+                        {"role": "tool", "tool_call_id": "1", "content": "sunny"},
+                    ],
+                )
+            )
+        )
+        self.assertFalse(
+            eligible(
+                request(messages=[{"role": "user", "content": [{"type": "image_url"}]}])
+            )
+        )
+
+    def test_sampling_isolation_and_guarded_tail(self):
+        pair = fake_pair()
+        a, b = pair.slots
+        s, t = NS(top_k=20), NS(top_k=60)
+        finished = []
+        out, _, _ = pair.generate(
+            [[1], [4, 5]],
+            [8, 4],
+            sampling=(s, t),
+            tools=(True, False),
+            stop_when=(lambda ids: len(ids) >= 2, None),
+            on_finish=lambda i, *args: finished.append(i),
+        )
+        self.assertEqual(out, [[11] * 2, [22] * 4])
+        self.assertEqual(finished, [1])  # guarded recovery must wait
+        a.generate.assert_called_once_with([1], 1, reuse=False, sampling=s, tools=True)
+        a.prepare_sampling.assert_called_once_with(s, [11], 1)
+        b.prepare_sampling.assert_called_once_with(t, [22], 2)
+        self.assertIs(b.draft.verify_tree.call_args.kwargs["sampling"], t)
+        self.assertEqual(a.g.replay.call_args.args[0], ("pair", False, 3))
+        self.assertEqual(pair.widths[1][16], 2)
+
+    def test_first_completion_before_peer_tail(self):
+        pair = fake_pair()
+        events = []
+        pair.generate(
+            [[1], [2]],
+            [4, 2],
+            emit=lambda i, ids: events.append((i, len(ids))),
+            on_finish=lambda i, *args: events.append((i, "done")),
+        )
+        self.assertLess(events.index((1, "done")), events.index((0, 3)))
+        self.assertEqual(events.count((1, "done")), 1)
+
+    def test_sampler_fault_only_rejects_its_own_lane(self):
+        pair = fake_pair()
+        pair.slots[1].sample_status_host[0] = 1
+        out, _, _ = pair.generate([[1], [2]], [4, 4], sampling=(None, NS(top_k=100)))
+        self.assertEqual(out[0], [11] * 4)
+        self.assertIsNone(pair.errors[0])
+        self.assertIsInstance(pair.errors[1], NonFiniteLogits)
+        self.assertEqual(pair.slots[0].g.replay.call_args.args[0], ("pair", False, 2))
+
+    def test_second_sampler_fallback_reads_high_rows(self):
+        pair = fake_pair()
+        s = NS(top_k=100)
+        pair.slots[1].sample_status_host[0] = 2
+        out, _, _ = pair.generate([[1], [2]], [2, 2], sampling=(None, s))
+        self.assertEqual(out, [[11, 11], [22, 31]])
+        pair.slots[1].sample_row.assert_called_once_with(s, 8, [22])
+
+    def test_invalid_or_shared_sampling_never_runs(self):
+        pair = fake_pair()
+        s = NS(top_k=100)
+        for sampling in ((s, s), (NS(top_k=257), None), (None,)):
+            with self.assertRaises(ValueError):
+                pair.generate([[1], [2]], [2, 2], sampling=sampling)
+        pair.slots[0].generate.assert_not_called()
+
+    def test_second_monitor_does_not_replace_live_primary(self):
+        board = Mock()
+        second = DeferredMonitor(board)
+        second.begin("api", 10)
+        second.finish({"generated": 2}, "tool_calls", 1)
+        board.begin.assert_not_called()
+        second.flush()
+        board.begin.assert_called_once_with("api", 10)
+        board.finish.assert_called_once_with({"generated": 2}, "tool_calls", 1)
+
     def test_memory_bound(self):
         layer = NS(cap=6656)
         engine = NS(layers=[layer], draft=NS(layers=[layer]), ctx=262144)
         self.assertEqual(slot_capacity(engine, 400 << 20), 0)
-        self.assertEqual(slot_capacity(engine, 713 << 20), 16384)
+        self.assertEqual(slot_capacity(engine, 713 << 20), 32768)
         self.assertEqual(slot_capacity(engine, 2048 << 20), 65536)
         self.assertEqual(engine.ctx, 262144)
 
@@ -142,6 +242,44 @@ class PairTests(unittest.TestCase):
         self.assertEqual(order, [1, 2])
         self.assertIsInstance(a[2].exception(), ValueError)
         self.assertIsNone(b[2].result())
+
+    def test_api_disconnect_and_invalid_tool_are_isolated(self):
+        for mode in ("headers", "stream", "tool"):
+            pair = fake_pair()
+            engine = NS(
+                draft=NS(head=True), prefix_length=lambda _: 0, pair_decoder=pair
+            )
+            rt = NS(engine=engine, legacy_decode=False, begin=Mock(), active_since=1)
+            srv = NS(runtime=rt, dashboard=None)
+            api = NS(
+                recent_turn_tool_signatures=lambda _: [],
+                generation_error=lambda _: {"error": "invalid_tool_call"},
+            )
+            done1, done2 = Future(), Future()
+            served = []
+
+            def broken(*args, mode=mode, engine=engine):
+                if mode == "headers":
+                    raise BrokenPipeError()
+                notify = (
+                    Mock(side_effect=BrokenPipeError()) if mode == "stream" else Mock()
+                )
+                yield engine, {"on_tokens": notify}
+                raise ValueError("invalid_tool_call")
+
+            def good(*args, engine=engine, served=served):
+                tokens, stats = yield engine, {"on_tokens": Mock()}
+                served.append((tokens, stats["generated"]))
+
+            bad = NS(completion_flow=broken, reply=Mock())
+            peer = NS(completion_flow=good)
+            jobs = [(bad, request(), done1), (peer, request(), done2)]
+            rows = [([1], 2, False, [], {"weather": {}}), ([2], 5, False, [], {})]
+            with patch("glimmer.pair_api.prepare", side_effect=rows):
+                self.assertTrue(try_pair(srv, jobs, api))
+            self.assertTrue(done1.done() and done2.done())
+            self.assertEqual(served, [([22] * 5, 5)])
+            self.assertEqual(bad.reply.call_count, int(mode == "tool"))
 
     def test_shared_failure_releases_both_readers(self):
         srv = NS(pair_decode=True, runtime=NS(backend="nvfp4"), pending=queue.Queue())

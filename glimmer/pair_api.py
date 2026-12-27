@@ -7,21 +7,36 @@ from .pair_decode import PairDecoder, slot_capacity
 
 
 def eligible(req):
-    if not isinstance(req, dict) or req.get("temperature") not in (None, 0):
+    if not isinstance(req, dict):
         return False
     messages = req.get("messages")
+    k = req.get("top_k")
+    # This is only the queue filter. Full validation and tool normalization
+    # happen before admitting either request to the GPU.
     return (
-        not any(req.get(k) for k in ("tools", "stop", "selective_prefill", "functions"))
+        not any(req.get(k) for k in ("stop", "selective_prefill", "functions"))
         and req.get("draft_mode", "auto") in ("auto", "on")
+        and (k is None or (type(k) is int and 1 <= k <= 256))
         and isinstance(messages, list)
-        and 0 < len(messages) <= 2
+        and bool(messages)
         and all(
             isinstance(m, dict)
-            and isinstance(m.get("content"), str)
-            and m.get("role") in ("user", "system", "developer")
+            and m.get("role") in ("user", "system", "developer", "assistant", "tool")
+            and (
+                isinstance(m.get("content"), str)
+                or (
+                    isinstance(m.get("content"), list)
+                    and all(
+                        isinstance(p, dict)
+                        and p.get("type") in ("text", "input_text", "output_text")
+                        for p in m["content"]
+                    )
+                )
+                or (m.get("role") == "assistant" and m.get("tool_calls"))
+            )
             for m in messages
         )
-        and messages[-1]["role"] == "user"
+        and messages[-1]["role"] in ("user", "tool")
     )
 
 
@@ -31,16 +46,22 @@ def prepare(api, rt, req, slot):
     messages, tools, functions, limit, effort = api.normalize(
         req, model_id=api.active_model(rt)
     )
-    if tools or functions or api.resolve_sampling(req, False) is not None:
+    if api.extract_image_urls(messages):
         return None
     ids, short = api.prepare_request(
-        rt.tok, messages, effort, limit, concise=rt.concise, ctx=rt.ctx
+        rt.tok,
+        messages,
+        effort,
+        limit,
+        tools=tools or None,
+        concise=rt.concise,
+        ctx=rt.ctx,
     )
     if len(ids) + limit + 15 > (min(rt.ctx, 65536) if slot else rt.ctx):
         return None
     if NumberGrammar.for_prompt(rt.engine.number_vocab, ids):
         return None
-    return ids, limit, short, messages
+    return ids, limit, short, messages, functions
 
 
 class DeferredMonitor:
@@ -48,6 +69,7 @@ class DeferredMonitor:
 
     def __init__(self, board):
         self.board = board
+        self.result = None
 
     def begin(self, *args):
         self.args = args
@@ -59,8 +81,12 @@ class DeferredMonitor:
         pass
 
     def finish(self, *args):
-        self.board.begin(*self.args)
-        return self.board.finish(*args)
+        self.result = args
+
+    def flush(self):
+        if self.result is not None:
+            self.board.begin(*self.args)
+            self.board.finish(*self.result)
 
 
 def try_pair(server, jobs, api):
@@ -84,7 +110,7 @@ def try_pair(server, jobs, api):
         ready = [prepare(api, rt, job[1], i) for i, job in enumerate(jobs)]
         if not all(ready):
             return False
-        if any(e.prefix_length(ids) >= 512 for ids, *_ in ready):
+        if any(e.prefix_length(ids) >= 2048 for ids, *_ in ready):
             return False
         pair = getattr(e, "pair_decoder", None)
         capacity = pair.slots[1].ctx if pair else slot_capacity(e, e.g.free_memory())
@@ -103,7 +129,7 @@ def try_pair(server, jobs, api):
     ):
         return False
 
-    flows, callbacks = [], []
+    flows, callbacks, options = [], [], []
     disconnected = set()
     rt.begin()
     started = rt.active_since
@@ -131,17 +157,63 @@ def try_pair(server, jobs, api):
             except OSError:
                 disconnected.add(i)
 
+    deferred = DeferredMonitor(server.dashboard) if server.dashboard else None
+
+    def finish(i, tokens, first_s, end_s):
+        done = jobs[i][2]
+        if done.done():
+            return
+        if i in disconnected:
+            done.set_result(None)
+            return
+        if pair.errors[i] is not None:
+            fail(i, pair.errors[i])
+            return
+        rt.active_since = started
+        pp, dec = pair.prefill[i], end_s - first_s
+        n, count = len(ready[i][0]), len(tokens)
+        stats = {
+            "prompt": n,
+            "generated": count,
+            "cached": 0,
+            "ttft": first_s,
+            "prefill_s": pp,
+            "decode_s": dec,
+            "pp": round(n / max(pp, 1e-6), 2),
+            "tg": round((count - 1) / max(dec, 1e-6), 2),
+            "draft_mode": "paired",
+            "proposed": pair.proposed[i],
+            "accepted": pair.accepted[i],
+            "steps": pair.steps[i],
+            "verify_widths": pair.widths[i],
+            "lookup_steps": 0,
+            "fused_steps": pair.steps[i],
+        }
+        try:
+            flows[i].send((tokens, stats))
+        except StopIteration:
+            done.set_result(None)
+        except (ValueError, OSError) as exc:
+            fail(i, exc)
+        finally:
+            rt.active_since = started
+
+    def early(i, tokens, first_s, end_s):
+        # Cross-turn tool recovery may run another forward pass. Wait for
+        # both graphs to finish before reusing either lane's scratch space.
+        if not ready[i][4] or not api.recent_turn_tool_signatures(ready[i][3]):
+            finish(i, tokens, first_s, end_s)
+
     try:
-        for i, ((handler, req, _), (ids, limit, short, messages)) in enumerate(
-            zip(jobs, ready)
-        ):
+        for i, (
+            (handler, req, _),
+            (ids, limit, short, messages, functions),
+        ) in enumerate(zip(jobs, ready)):
             handler.streaming = False
-            handler.monitor = (
-                DeferredMonitor(server.dashboard)
-                if i and server.dashboard
-                else server.dashboard
+            handler.monitor = deferred if i else server.dashboard
+            flow = handler.completion_flow(
+                rt, ids, functions, limit, req, short, messages
             )
-            flow = handler.completion_flow(rt, ids, {}, limit, req, short, messages)
             flows.append(flow)
             try:
                 _, opts = next(flow)
@@ -149,44 +221,37 @@ def try_pair(server, jobs, api):
                 # A disconnect during SSE headers must not fail the other lane.
                 disconnected.add(i)
                 callbacks.append(None)
+                options.append({})
             else:
                 callbacks.append(opts["on_tokens"])
+                options.append(opts)
         if len(disconnected) == 2:
             for _, _, done in jobs:
                 done.set_result(None)
             return True
         out, first, end = pair.generate(
-            [r[0] for r in ready], [r[1] for r in ready], emit, [r[2] for r in ready]
+            [r[0] for r in ready],
+            [r[1] for r in ready],
+            emit,
+            [r[2] for r in ready],
+            on_finish=early,
+            sampling=[opt.get("sampling") for opt in options],
+            tools=[bool(r[4]) for r in ready],
+            stop_when=[
+                (
+                    lambda tokens, i=i: (
+                        i in disconnected
+                        or (
+                            options[i].get("stop_when")
+                            and options[i]["stop_when"](tokens)
+                        )
+                    )
+                )
+                for i in range(2)
+            ],
         )
-        for i, (_, _, done) in enumerate(jobs):
-            if i in disconnected:
-                done.set_result(None)
-                continue
-            rt.active_since = started
-            pp, dec = pair.prefill[i], end[i] - first[i]
-            n, count = len(ready[i][0]), len(out[i])
-            stats = {
-                "prompt": n,
-                "generated": count,
-                "cached": 0,
-                "ttft": first[i],
-                "prefill_s": pp,
-                "decode_s": dec,
-                "pp": round(n / max(pp, 1e-6), 2),
-                "tg": round((count - 1) / max(dec, 1e-6), 2),
-                "draft_mode": "paired",
-                "proposed": pair.proposed[i],
-                "accepted": pair.accepted[i],
-                "steps": pair.steps[i],
-                "lookup_steps": 0,
-                "fused_steps": pair.steps[i],
-            }
-            try:
-                flows[i].send((out[i], stats))
-            except StopIteration:
-                done.set_result(None)
-            except (ValueError, OSError) as exc:
-                fail(i, exc)
+        for i in range(2):
+            finish(i, out[i], first[i], end[i])
     except (MemoryError, RuntimeError, ValueError, OSError) as exc:
         if isinstance(exc, (MemoryError, RuntimeError)):
             rt.unload()
@@ -197,6 +262,7 @@ def try_pair(server, jobs, api):
             flow.close()
         rt.active_since = None
         rt.last = time.monotonic()
-        if server.dashboard:
+        if deferred:
+            deferred.flush()
             server.dashboard.sync()
     return True

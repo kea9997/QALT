@@ -427,7 +427,7 @@ __device__ __forceinline__ unsigned float_order(float x) {
 // GPU softcapped top-k / top-p sampler with optional repetition penalty.
 // Exact 4-pass 8-bit MSB radix select handles arbitrary finite FP32 logits
 // (including sharp peaks, huge ranges, and ties) without range-fallback.
-// cfg: [0]=seed_lo, [1]=seed_hi, [2]=step, [3]=top_k, [4]=temp_bits,
+// cfg: [0]=seed_lo, [1]=seed_hi, [2]=anchor_position, [3]=top_k, [4]=temp_bits,
 //      [5]=top_p_bits, [6]=rep_bits, [7]=recent_len
 // status[row]: 0=ok, 1=non_finite, 2=fallback
 extern "C" __global__ void sample_rows(
@@ -435,7 +435,9 @@ extern "C" __global__ void sample_rows(
     const unsigned* __restrict__ cfg,
     const int* __restrict__ recent,
     int* __restrict__ ids,
-    int* __restrict__ status
+    int* __restrict__ status,
+    const int* __restrict__ tree,
+    const int* __restrict__ candidates
 ) {
     constexpr int V = 202048;
     constexpr int BINS = 512;
@@ -446,17 +448,21 @@ extern "C" __global__ void sample_rows(
     const float* row_logits = logits + row * V;
 
     const u64 seed64 = u64(cfg[0]) | (u64(cfg[1]) << 32);
-    const unsigned step = cfg[2];
+    // A draw belongs to a logical prediction position, independent of the
+    // lane, tree width, physical row and number of earlier graph replays.
+    const int depth = tree ? tree[row] : 0;
+    const unsigned step = cfg[2] + depth;
     const int top_k = min(V, max(int(cfg[3]), 1));
     const float temp = __uint_as_float(cfg[4]);
     const float top_p = __uint_as_float(cfg[5]);
     const float rep = __uint_as_float(cfg[6]);
-    const int recent_len = min(128, max(int(cfg[7]), 0));
+    const int history = min(128, max(int(cfg[7]), 0));
+    const int recent_len = rep > 1.0f ? min(128, history + depth) : 0;
     const bool use_rep = (rep > 1.0f && recent_len > 0);
     const int pool = use_rep ? min(V, max(top_k, 256)) : top_k;
 
     if (pool > BINS || top_k > 256) {
-        if (t == 0) status[row] = 2;
+        if (t == 0) { status[row] = 2; ids[row] = 200001; }
         return;
     }
 
@@ -472,7 +478,13 @@ extern "C" __global__ void sample_rows(
     __shared__ double s_vals[256];
     __shared__ double s_probs[256];
 
-    if (t < recent_len) s_recent[t] = recent[t];
+    // The committed history already includes the anchor. Append only the
+    // candidate path for this prediction, dropping the oldest excess IDs.
+    if (t < recent_len) {
+        int j = t + history + depth - recent_len;
+        s_recent[t] = j < history ? recent[j]
+            : candidates[tree[16 + row * 16 + 1 + j - history]];
+    }
     s_cand[t] = 0ULL;
     if (t == 0) {
         s_prefix = 0u;
@@ -508,7 +520,7 @@ extern "C" __global__ void sample_rows(
             }
         }
         if (pass == 0 && __syncthreads_or(local_bad)) {
-            if (t == 0) status[row] = 1;
+            if (t == 0) { status[row] = 1; ids[row] = 200001; }
             return;
         }
         __syncthreads();
@@ -622,7 +634,7 @@ extern "C" __global__ void sample_rows(
             for (int i = 0; i < k; ++i) s_probs[i] *= inv_sum;
             inv_sum = 1.0;
         }
-        u64 rng = splitmix64(seed64 ^ (u64(step) * 0xd6e8feb86659fd93ULL) ^ (u64(row) * 0x9e3779b97f4a7c15ULL));
+        u64 rng = splitmix64(seed64 ^ (u64(step) * 0xd6e8feb86659fd93ULL));
         double u = double(rng >> 11) * (1.0 / 9007199254740992.0);
         double cdf = 0.0;
         int chosen_idx = cutoff - 1;

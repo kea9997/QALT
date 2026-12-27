@@ -988,7 +988,7 @@ class LocalServer(ThreadingHTTPServer):
 
             if eligible(job[1]):
                 try:
-                    jobs.append(self.pending.get(timeout=0.004))
+                    jobs.append(self.pending.get(timeout=0.008))
                 except queue.Empty:
                     pass
                 if len(jobs) == 2:
@@ -1646,7 +1646,7 @@ def main():
         "--pair-decode",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Batch two eligible greedy NVFP4 chats on the same GPU",
+        help="Batch two eligible NVFP4 chats, including sampling and tools, on one GPU",
     )
     parser.add_argument(
         "--preload", action="store_true", help="Load weights before serving"

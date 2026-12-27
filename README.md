@@ -19,6 +19,8 @@ On one RTX 5090 Laptop, QALT returned the first token **6.3–11.7% sooner** tha
 
 Aggregate rates include prefill and 256 generated tokens per request. Medians of three warm runs with the same prompt IDs, NVFP4 target, stock DFlash 2 and 262,144-token context setting. Pairing applies to eligible greedy text chats. Tool calls, sampled requests and requests that exceed spare VRAM stay in the regular queue. [Method and limits](docs/Glimmer-2.1.md) · [Raw measurements](docs/glimmer-2.1.jsonl)
 
+**Development branch** · [Concurrent tool calls and sampling](docs/paired-sampling.md) extends pairing beyond the 2.1.0 release.
+
 ## Choose your GPU
 
 | Tested hardware | Profile | Start here |
