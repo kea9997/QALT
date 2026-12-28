@@ -1,14 +1,14 @@
-# QALT 2.6.0
+# QALT 2.7.0
 
 For follow-up requests, keep a distinct `X-QALT-Session` value per conversation. See the [session cache guide](Glimmer-2.5.md#client-setup). On supported SM120 GPUs, the NVFP4 API uses [paged KV caching and dynamic batching](Glimmer-2.4.md) to serve up to four requests at once, including eligible [tool calls and sampled chats](paired-sampling.md). Fixed seeds can yield different results than in 2.1.
 
 [Installation](../README.md) · [한국어](../README_KO.md) · [Demo](assets/demo.mp4) · [Previous releases](https://github.com/kea9997/QALT/releases)
 
-Extract the [v2.6.0 source kit](https://github.com/kea9997/QALT/releases/download/v2.6.0/QALT-v2.6.0.zip) in a new writable directory. The published 1.x kit does not contain the new launcher. Leave existing services on their original ports until you are ready to switch.
+Extract the [v2.7.0 source kit](https://github.com/kea9997/QALT/releases/download/v2.7.0/QALT-v2.7.0.zip) in a new writable directory. The published 1.x kit does not contain the new launcher. Leave existing services on their original ports until you are ready to switch.
 
 ## Startup
 
-- Windows requires 64-bit Python 3.13 with the py launcher, a CUDA 13 compatible driver and a supported 24 GB or larger SM120 GPU at index 0. The tested profile is the 5090 Laptop. Double-click `qalt-start.cmd` to prepare the environment, review the community NVFP4 model and stock assistant terms, and open the dashboard. Allow about 25 GB free on disk.
+- Windows requires 64-bit Python 3.13 with the py launcher, a CUDA 13 compatible driver and a supported 24 GB or larger SM120 GPU at index 0. The tested profile is the 5090 Laptop. Double-click `qalt-install.cmd` to prepare the environment, review the community NVFP4 model and stock assistant terms, and open the dashboard. Allow about 25 GB free on disk.
 - `qalt-start.cmd --check` inspects the GPU and checks for the expected model files. To resume or hash-check the pinned default pair, use `qalt-start.cmd --download`. Downloads use the revisions in [download_nvfp4.py](../glimmer/download_nvfp4.py). Move an invalid local file aside before retrying. QALT preserves existing files that fail verification.
 - Linux requires the [SM86 build prerequisites](../glimmer/README.md#build-and-run). Supply your own matching INT4 QAT and DFlash-2 directories via `MODEL` and `ASSISTANT`. Launch from the root after building. Run `python -m glimmer.launch --check` to inspect the hardware. The launcher selects RTX 3090 cards with at least 21 GiB free. This is an admission threshold. A long request or concurrent GPU workload can still run out of memory.
 - `--device 0` limits startup to one card. `--no-browser` is useful on headless hosts. Use the lower-level [API](../glimmer/README.md#single-gpu-api) if CUDA devices are remapped. The selector uses NVIDIA ordinals with PCI bus ordering.
@@ -20,7 +20,7 @@ The local dashboard is available without exposing a token to browser scripts. To
 
 ```powershell
 $env:QALT_API_KEY = py -3.13 -c "import secrets; print(secrets.token_urlsafe(32))"
-.\qalt-start.cmd
+.\qalt-install.cmd
 ```
 
 | Route | Purpose |
@@ -56,6 +56,8 @@ python -m glimmer.pool --port 18090 --workers 18091 18092
 ```
 
 ## Measurements
+
+[QALT 2.7 measurements and setup](Glimmer-2.7.md) cover GPU phase timing, monthly client usage, managed updates and rollback. Across six timed trials the median was 160.67 tok/s against 150.28 for Basalt 0.11.0 on the same RTX 5090 Laptop.
 
 [QALT 2.6 results](Glimmer-2.6.md) cover 18 requests including sparse code edits. Median throughput on one RTX 5090 Laptop rose from 157.46 to 162.83 tok/s relative to 2.5 on this expanded suite. The 14-request measurements below use a different mix.
 

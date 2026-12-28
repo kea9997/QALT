@@ -1,4 +1,4 @@
-# QALT 2.6.0 快速上手
+# QALT 2.7.0 快速上手
 
 2.5 版的 SM120 NVFP4 接口最多可同时处理 4 个请求。为每个会话分别设置固定的 `X-QALT-Session` 请求头，即可在[工具调用](paired-sampling.md)后复用同一会话的缓存。
 
@@ -10,7 +10,7 @@
 
 ## Windows · RTX 5090 Laptop
 
-请安装 64 位 Python 3.13、py 启动器和兼容 CUDA 13 的显卡驱动，并预留 25 GB 磁盘空间。将 [v2.6.0](https://github.com/kea9997/QALT/releases/download/v2.6.0/QALT-v2.6.0.zip) 压缩包解压到可写目录，双击 `qalt-start.cmd`。首次启动会创建独立的虚拟环境。请先阅读[社区版 NVFP4 模型](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored)和[草稿模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)的使用条款，再确认下载约 19.3 GB 的文件。
+请安装 64 位 Python 3.13、py 启动器和兼容 CUDA 13 的显卡驱动，并预留 25 GB 磁盘空间。将 [v2.7.0](https://github.com/kea9997/QALT/releases/download/v2.7.0/QALT-v2.7.0.zip) 压缩包解压到可写目录，双击 `qalt-install.cmd`。首次启动会创建独立的虚拟环境。请先阅读[社区版 NVFP4 模型](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored)和[草稿模型](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)的使用条款，再确认下载约 19.3 GB 的文件。
 
 使用 `python -m glimmer.local_api` [直接启动接口](../glimmer/README.md#single-gpu-api)时，可通过 `--max-batch-size` 将并发上限设为 1 至 4。默认值为 4，设为 1 则按顺序处理。当上下文长度至少为 32,768 个词元且设备支持 CUDA 虚拟内存时，系统会自动启用分页。使用 `--no-paged-kv` 可切换到连续存储模式，最多同时处理 2 个请求。
 

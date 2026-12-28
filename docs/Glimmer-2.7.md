@@ -1,4 +1,4 @@
-# QALT 2.7 preview
+# QALT 2.7.0
 
 ## Local usage and measured GPU activity
 
@@ -16,7 +16,7 @@ On mobile, tap the performance strip. Expand **Measured GPU phases**. Windows NV
 
 On supported Windows SM120 GPU 0 systems, run `qalt-install.cmd --check` for a prerequisite check or double-click `qalt-install.cmd`. Initial setup requires Python 3.13, the pinned dependencies and approval of the model download. A free-memory check skips workers below 21 GiB. NVFP4 uses a cap of two slots below 22 GiB free and four otherwise. The allocator can reduce capacity further. Linux RTX 3090 uses one INT4 request per worker with the existing Linux launcher.
 
-On the desktop loopback dashboard use **↻** to check for a stable release. Managed Windows launches can stage an official ZIP after digest, archive and source checks. Restart with the same launcher to activate it. Select rollback in the dashboard or use `qalt-install.cmd --rollback` to switch back. The launcher stores code side by side under `.qalt-releases` and shares the original weights, history and Python environment. A rollback switches code only. Updates requiring new external dependencies may need a fresh setup. Existing unmanaged and remote sessions cannot change the installed version. A v2.6.0 ZIP was staged in a temporary store and switched back to the original. A future 2.7 stable upgrade still needs a live release test.
+On the desktop loopback dashboard use **↻** to check for a stable release. Managed Windows launches can stage an official ZIP after digest, archive and source checks. Restart with the same launcher to activate it. Select rollback in the dashboard or use `qalt-install.cmd --rollback` to switch back. The launcher stores code side by side under `.qalt-releases` and shares the original weights, history and Python environment. A rollback switches code only. Updates requiring new external dependencies may need a fresh setup. Existing unmanaged and remote sessions cannot change the installed version. A v2.6.0 ZIP was staged in a temporary store and switched back to the original. The published ZIP includes source and launchers. Model files are downloaded separately.
 
 ## Four-slot measurements on 2026-12-28
 
@@ -33,7 +33,7 @@ Two sessions per engine, each with a warm-up and three measured trials. The file
 | Four code edits | 360.90 | 363.27 | +0.66% |
 | Overall | 150.28 | 160.67 | +6.92% |
 
-All six overall trials favored QALT. Code edits were faster in three of six trials, within observed variation. The [2.6 control](glimmer-2.7-baseline.jsonl) reached 161.23 tok/s in one three-trial session. The preview was 0.35% lower. First-token latency favored QALT on 17/18 median requests and completion on 14/18. The slower completions were unequal positions 2 and 3, equal position 2 and the Rust edit. All 108 timed QALT hashes matched the contiguous serial control.
+All six overall trials favored QALT. Code edits were faster in three of six trials, within observed variation. The [2.6 control](glimmer-2.7-baseline.jsonl) reached 161.23 tok/s in one three-trial session. The 2.7 median was 0.35% lower. First-token latency favored QALT on 17/18 median requests and completion on 14/18. The slower completions were unequal positions 2 and 3, equal position 2 and the Rust edit. All 108 timed QALT hashes matched the contiguous serial control.
 
 ```powershell
 python -m glimmer.bench_continuous report docs/glimmer-2.7-basalt.jsonl docs/glimmer-2.7-4slots.jsonl --serial docs/glimmer-2.7-serial.jsonl --aggregate
@@ -43,4 +43,4 @@ The [separate API check](glimmer-2.7-api100.jsonl) used the Korean DFlash2 assis
 
 The Linux dual RTX 3090 smoke check used isolated standby processes and the existing SM86 library. It verified discovery, API model metadata and dashboard state without evicting either production model. This is not a second throughput result.
 
-For an idle-only endurance check, set the local API key in the process environment and run `python -m glimmer.soak --output soak24.jsonl --minutes 1440 --interval 30`. Use a new file. It skips busy or hot devices and unloaded models, checks a short arithmetic response and increases the input every twentieth probe. Probes are excluded from dashboard usage and speed history. Inspect the final summary for duration, gaps, errors, deferrals and mismatches. A run interrupted by restart or a version change is incomplete.
+For an idle-only endurance check, set the local API key in the process environment and run `python -m glimmer.soak --output soak24.jsonl --minutes 1440 --interval 30`. Use a new file. It skips busy or hot devices and unloaded models, checks a short arithmetic response and increases the input every twentieth probe. Probes are excluded from dashboard usage and speed history. Inspect the final summary for duration, gaps, errors, deferrals and mismatches. A run interrupted by restart or a version change is incomplete. No 24-hour result is claimed for this release.

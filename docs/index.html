@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QALT 2.6.0 · Run Glimmer 30B on a 24 GB GPU</title>
-<meta name="description" content="Run Muse Glimmer locally on Windows or Linux. QALT 2.6 accelerates code edits on supported NVFP4 GPUs and tracks token reuse.">
+<title>QALT 2.7.0 · Run Glimmer 30B on a 24 GB GPU</title>
+<meta name="description" content="Run Muse Glimmer locally on Windows or Linux. QALT 2.7 accelerates code edits on supported NVFP4 GPUs and tracks token reuse.">
 <link rel="canonical" href="https://kea9997.github.io/QALT/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://kea9997.github.io/QALT/">
-<meta property="og:title" content="QALT 2.6.0 · Run Glimmer 30B on a 24 GB GPU">
-<meta property="og:description" content="Run Muse Glimmer locally on Windows or Linux. QALT 2.6 accelerates code edits on supported NVFP4 GPUs and tracks token reuse.">
+<meta property="og:title" content="QALT 2.7.0 · Run Glimmer 30B on a 24 GB GPU">
+<meta property="og:description" content="Run Muse Glimmer locally on Windows or Linux. QALT 2.7 accelerates code edits on supported NVFP4 GPUs and tracks token reuse.">
 <meta property="og:image" content="https://kea9997.github.io/QALT/assets/global.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -18,9 +18,9 @@
 <meta name="twitter:image" content="https://kea9997.github.io/QALT/assets/global.png">
 <meta name="theme-color" content="#07050c">
 <link rel="icon" href="assets/qalt.svg?v=magenta1" type="image/svg+xml">
-<link rel="stylesheet" href="site.css?v=2.6.0">
+<link rel="stylesheet" href="site.css?v=2.7.0">
 <script src="results.js?v=256k-8eb65f7" defer></script>
-<script src="site.js?v=2.6.0" defer></script>
+<script src="site.js?v=2.7.0" defer></script>
 </head>
 <body>
 <header><nav class="wrap" aria-label="Main">
@@ -37,10 +37,10 @@
 <main id="home">
 <section class="wrap hero">
 <div>
-<a class="version" href="https://github.com/kea9997/QALT/releases/tag/v2.6.0"><span>v2.6.0</span> <b data-ko="정식 릴리스 노트 ↗">Release notes ↗</b></a>
+<a class="version" href="https://github.com/kea9997/QALT/releases/tag/v2.7.0"><span>v2.7.0</span> <b data-ko="정식 릴리스 노트 ↗">Release notes ↗</b></a>
 <h1><span data-ko="24GB GPU로">Glimmer 30B.</span><br><em data-ko="Glimmer 30B.">One 24 GB GPU.</em></h1>
-<p data-ko="Windows와 Linux에서 내 GPU로 실행하세요. QALT 2.6에서 코드 편집이 빨라졌습니다. 채팅과 토큰 재사용량을 한 화면에서 확인하세요.">Run locally on Windows or Linux. QALT 2.6 speeds up code edits and shows chat and token reuse in one console.</p>
-<div class="actions"><a class="cta" href="https://github.com/kea9997/QALT/releases/download/v2.6.0/QALT-v2.6.0.zip" data-ko="v2.6.0 다운로드 ↓">Download v2.6.0 ↓</a><a href="#setup" data-ko="설치 안내">Setup</a><a href="#live" data-ko="실측 영상 ↓">Watch the test ↓</a></div>
+<p data-ko="Windows와 Linux에서 내 GPU로 실행하세요. QALT 2.7에서 GPU 단계별 시간과 앱별 토큰 사용량을 확인하세요.">Run locally on Windows or Linux. Track GPU timings and tokens by client in QALT 2.7.</p>
+<div class="actions"><a class="cta" href="https://github.com/kea9997/QALT/releases/download/v2.7.0/QALT-v2.7.0.zip" data-ko="v2.7.0 다운로드 ↓">Download v2.7.0 ↓</a><a href="#setup" data-ko="설치 안내">Setup</a><a href="#live" data-ko="실측 영상 ↓">Watch the test ↓</a></div>
 </div>
 <figure class="poolchart">
  <div class="pooltitle">2 × RTX 3090 &nbsp; / &nbsp; GLIMMER INT4</div>
@@ -93,10 +93,10 @@ python -m glimmer.launch</code></pre>
 <section id="results" class="wrap block">
 <div class="eyebrow" data-ko="02 / 실측 결과">02 / BENCHMARKS</div>
 <h2 data-ko="입력 길이와 작업에 따른 속도">Compare inference speeds.</h2>
-<p data-ko="RTX 5090 Laptop 한 장, 최대 4슬롯, 코드 편집 포함 18건에서 QALT 2.6은 Basalt 0.11.0보다 전체 처리량이 7.23% 높았습니다.">On one RTX 5090 Laptop with up to four slots, QALT 2.6 delivered 7.23% higher throughput than Basalt 0.11.0 across 18 requests including code edits.</p>
+<p data-ko="RTX 5090 Laptop 한 장, 최대 4슬롯, 코드 편집 포함 18건에서 QALT 2.7은 Basalt 0.11.0보다 전체 처리량이 6.92% 높았습니다.">On one RTX 5090 Laptop with up to four slots, QALT 2.7 delivered 6.92% higher throughput than Basalt 0.11.0 across 18 requests including code edits.</p>
 <label class="suite"><span data-ko="측정 항목">Benchmark</span>
 <select id="suite">
-<option value="v260" data-ko="Glimmer · QALT 2.6과 Basalt 비교">Glimmer · QALT 2.6 vs Basalt</option>
+<option value="v270" data-ko="Glimmer · QALT 2.7과 Basalt 비교">Glimmer · QALT 2.7 vs Basalt</option>
 <option value="v250" data-ko="Glimmer · QALT 2.5와 Basalt 비교">Glimmer · QALT 2.5 vs Basalt</option>
 <option value="v240" data-ko="Glimmer · QALT 2.4와 Basalt 비교">Glimmer · QALT 2.4 vs Basalt</option>
 <option value="parity" data-ko="Glimmer · RTX 3090과 RTX 5090 Laptop 비교">Glimmer · RTX 3090 vs RTX 5090 Laptop</option>
@@ -166,7 +166,7 @@ python -m glimmer.launch</code></pre>
 </main>
 <footer><div class="wrap"><a class="brand" href="#home"><img src="assets/qalt.svg?v=magenta1" width="30" height="30" alt=""><span>QALT</span></a>
 <a href="https://github.com/kea9997/QALT/blob/main/LICENSE">MIT</a>
-<a href="https://github.com/kea9997/QALT/releases/download/v2.6.0/QALT-v2.6.0.zip" data-ko="v2.6.0 다운로드 ↓">Download v2.6.0 ↓</a>
+<a href="https://github.com/kea9997/QALT/releases/download/v2.7.0/QALT-v2.7.0.zip" data-ko="v2.7.0 다운로드 ↓">Download v2.7.0 ↓</a>
 <a href="https://github.com/kea9997/QALT/releases" data-ko="전체 릴리스 ↗">Releases ↗</a>
 <a href="https://github.com/kea9997/QALT/issues">Issues ↗</a>
 </div></footer>

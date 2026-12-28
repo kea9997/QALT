@@ -2,22 +2,23 @@
 
 [한국어](README_KO.md) · [日本語](docs/START_JA.md) · [简体中文](docs/START_ZH.md) · [Benchmarks](docs/GLOBAL.md#measurements) · [Advanced models](REFERENCE.md) · [MIT](LICENSE)
 
-**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** QALT 2.6.0 speeds up code edits and brings chat, concurrent requests and cache reuse into one console.
+**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** QALT 2.7.0 shows where GPU time goes and how many tokens each client uses.
 
-[![QALT chat and live inference console](docs/assets/flow.png)](docs/Glimmer-2.6.md)
+[![QALT chat and live inference console](docs/assets/flow.png)](docs/Glimmer-2.7.md)
 
-[**Download v2.6.0**](https://github.com/kea9997/QALT/releases/download/v2.6.0/QALT-v2.6.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
+[**Download v2.7.0**](https://github.com/kea9997/QALT/releases/download/v2.7.0/QALT-v2.7.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
 
-## 2.6 · Faster code edits and token accounting
+## 2.7 · GPU timing and usage by client
 
-On supported NVFP4 GPUs, QALT proposes spans from the source code and verifies them with the target model. Two to four concurrent requests share independent draft operations. The [unified console](docs/Glimmer-2.6.md) shows active slots, daily and lifetime token totals, and the input tokens that skipped recomputation.
+The [console](docs/Glimmer-2.7.md) shows NVFP4 prefill, draft, verification and KV timings alongside accepted tokens by slot. Compare monthly local tokens with imported cloud totals. Prices are user estimates. Managed Windows installs support updates and rollback.
 
-| RTX 5090 Laptop · up to four slots | Basalt 0.11.0 | QALT 2.5 | QALT 2.6 |
-| --- | ---: | ---: | ---: |
-| Sparse code edits | 364.44 | 306.31 | **375.17 tok/s** |
-| All 18 requests | 151.85 | 157.46 | **162.83 tok/s** |
+| RTX 5090 Laptop · up to four slots | Basalt 0.11.0 | QALT 2.7 | Change |
+|---|---:|---:|---:|
+| Unequal output lengths | 188.72 | 217.57 | +15.28% |
+| 16K input followed by a short request | 52.63 | 55.14 | +4.77% |
+| All 18 requests | 150.28 | **160.67 tok/s** | **+6.92%** |
 
-Median queue throughput over three timed passes after warm-up, including queueing and prefill. Relative to 2.5, throughput rose **22.48%** on edits and **3.41%** overall. Equal and uneven batches were slightly slower. A [separate API run](docs/glimmer-2.6-api100.jsonl) produced 100/100 visible answers with natural stops and passed all 19 exact checks. [Benchmark conditions and limitations](docs/Glimmer-2.6.md)
+Median of six timed passes including queueing and prefill. Code edits were within measurement variation (+0.66%). Overall throughput was 0.35% below a separate 2.6 run. A [separate API check](docs/glimmer-2.7-api100.jsonl) yielded 19/19 exact answers and 100/100 visible, naturally completed replies. [Method and reproduction](docs/Glimmer-2.7.md)
 
 ## 2.5 · Faster follow-ups and concurrent chats
 
@@ -87,9 +88,9 @@ Aggregate rates include prefill and 256 generated tokens per request. Medians of
 
 ### Windows
 
-Extract the [**2.6.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.6.0/QALT-v2.6.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
+Extract the [**2.7.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.7.0/QALT-v2.7.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
 
-1. Double-click **`qalt-start.cmd`**. It checks GPU 0 and installs pinned dependencies in the local virtual environment.
+1. Double-click **`qalt-install.cmd`**. It checks GPU 0 and installs pinned dependencies in the local virtual environment.
 2. Review the [target model](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) and [assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) terms before confirming the 19.3 GB download. QALT verifies downloaded files. The default target is a community uncensored variant.
 3. Keep the terminal open. The [local dashboard](http://127.0.0.1:8089/) opens in your browser. The first request loads the weights.
 

@@ -2,22 +2,23 @@
 
 [English](README.md) · [日本語](docs/START_JA.md) · [简体中文](docs/START_ZH.md) · [상세 설정과 이전 측정 결과](REFERENCE_KO.md) · [MIT](LICENSE)
 
-**24GB GPU 한 장으로 Muse Glimmer 1.5 30B를 실행하세요.** QALT 2.6.0은 코드 편집을 가속하고 대화, 동시 요청, 캐시 재사용량을 한 화면에 보여줍니다.
+**24GB GPU 한 장으로 Muse Glimmer 1.5 30B를 실행하세요.** QALT 2.7.0은 GPU가 추론 단계별로 쓴 시간과 앱별 토큰 사용량을 보여줍니다.
 
-[![QALT 통합 콘솔](docs/assets/flow.png)](docs/Glimmer-2.6.md)
+[![QALT 통합 콘솔](docs/assets/flow.png)](docs/Glimmer-2.7.md)
 
-[**v2.6.0 다운로드**](https://github.com/kea9997/QALT/releases/download/v2.6.0/QALT-v2.6.0.zip) · [30초 시연 영상](docs/assets/demo.mp4) · [GPU 실측 공유](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [GitHub에서 스타 주기](https://github.com/kea9997/QALT)
+[**v2.7.0 다운로드**](https://github.com/kea9997/QALT/releases/download/v2.7.0/QALT-v2.7.0.zip) · [30초 시연 영상](docs/assets/demo.mp4) · [GPU 실측 공유](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [GitHub에서 스타 주기](https://github.com/kea9997/QALT)
 
-## 2.6 · 코드 편집 가속과 토큰 통계
+## 2.7 · GPU 실측과 앱별 사용량
 
-지원되는 NVFP4 GPU에서 원본 코드의 연속 구간을 후보로 제안하고 본 모델이 검증합니다. 2~4슬롯에서는 독립적인 드래프트 연산을 묶어 실행합니다. [통합 콘솔](docs/Glimmer-2.6.md)에서 슬롯별 진행 상황, 오늘·최근 7일·누적 토큰과 재계산을 생략한 입력을 확인하세요.
+[통합 콘솔](docs/Glimmer-2.7.md)에서 NVFP4 입력 처리, 초안, 검증, KV 갱신 시간과 슬롯별 수락 수를 확인하세요. 앱별 로컬 사용량을 월별로 집계하고 클라우드 사용량 파일과 비교할 수 있습니다. 사용자가 입력한 단가로 계산한 금액은 추정치입니다. Windows 관리형 설치는 업데이트와 이전 버전 복구를 지원합니다.
 
-| RTX 5090 Laptop · 최대 4슬롯 | Basalt 0.11.0 | QALT 2.5 | QALT 2.6 |
-| --- | ---: | ---: | ---: |
-| 코드 일부 수정 | 364.44 | 306.31 | **375.17 tok/s** |
-| 전체 18건 | 151.85 | 157.46 | **162.83 tok/s** |
+| RTX 5090 Laptop · 최대 4슬롯 | Basalt 0.11.0 | QALT 2.7 | 차이 |
+|---|---:|---:|---:|
+| 출력 길이가 다른 요청 | 188.72 | 217.57 | +15.28% |
+| 16K 입력과 짧은 요청 | 52.63 | 55.14 | +4.77% |
+| 전체 18건 | 150.28 | **160.67 tok/s** | **+6.92%** |
 
-예열 후 3회 측정한 전체 대기열 처리량의 중앙값입니다. 대기와 입력 처리를 포함합니다. 2.5보다 코드 편집은 **22.48%**, 전체는 **3.41%** 빨라졌고, 출력 한도가 같거나 다른 두 단기 배치에서는 약간 느려졌습니다. [별도 API 검사](docs/glimmer-2.6-api100.jsonl)는 가시 답변과 자연 종료 100/100, 정답 기준이 있는 문항 19/19를 통과했습니다. [측정 조건과 한계](docs/Glimmer-2.6.md)
+입력과 대기를 포함한 6회 중앙값입니다. 코드 편집은 +0.66%로 측정 편차 범위였고, 전체 처리량은 별도 측정한 2.6보다 0.35% 낮았습니다. [API 검사](docs/glimmer-2.7-api100.jsonl)에서 정답 대조 19/19, 답변 표시와 자연 종료 100/100을 확인했습니다. [측정 조건과 재현 방법](docs/Glimmer-2.7.md)
 
 ## 2.5 · 여러 대화와 도구 호출 처리
 
@@ -80,7 +81,7 @@ RTX 5090 Laptop 한 장에서 캐시 없이 4,015~31,007토큰의 운송 기록�
 ## Windows · RTX 5090 Laptop 24GB
 
 1. Windows용 64비트 Python 3.13과 py 런처, CUDA 13 호환 드라이버를 준비하세요. 여유 디스크 25GB가 필요합니다.
-2. [2.6.0 ZIP 파일](https://github.com/kea9997/QALT/releases/download/v2.6.0/QALT-v2.6.0.zip)을 쓰기 가능한 폴더에 풀고 **`qalt-start.cmd`**를 더블클릭하세요. 첫 실행 시 GPU 0을 확인하고 전용 가상환경에 필요한 패키지를 설치합니다.
+2. [2.7.0 ZIP 파일](https://github.com/kea9997/QALT/releases/download/v2.7.0/QALT-v2.7.0.zip)을 쓰기 가능한 폴더에 풀고 **`qalt-install.cmd`**를 더블클릭하세요. 첫 실행 시 GPU 0을 확인하고 전용 가상환경에 필요한 패키지를 설치합니다.
 3. [기본 모델](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored)과 [드래프터](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)의 이용 조건을 확인한 후 다운로드를 승인하세요. 기본 모델은 커뮤니티의 무검열 변형이며 파일 크기는 합계 약 19.3GB입니다.
 4. [대시보드](http://127.0.0.1:8089/)에서 대화를 시작하세요. 첫 요청에 가중치를 불러옵니다. 실행 중에는 터미널을 열어 두세요.
 

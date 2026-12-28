@@ -4,9 +4,9 @@ const repo = "https://github.com/kea9997/QALT";
 const docs = repo + "/blob/main/";
 const starts = {
   glimmer: {
-    shell:"POWERSHELL",commands:".\\qalt-start.cmd",
-    note:["Windows · Python 3.13 x64 with py · CUDA 13 driver · 24 GB VRAM. Leave 25 GB free. Double-click qalt-start.cmd in an extracted source kit, or run the commands above. Review model terms before downloading 19.3 GB.",
-          "Windows · 64비트 Python 3.13과 py · CUDA 13 드라이버 · VRAM 24GB. 디스크 25GB를 확보하세요. 압축을 푼 뒤 qalt-start.cmd를 더블클릭하거나 위 명령을 실행하세요. 모델 19.3GB 다운로드 전 약관을 확인하세요."],
+    shell:"POWERSHELL",commands:".\\qalt-install.cmd",
+    note:["Windows · Python 3.13 x64 with py · CUDA 13 driver · 24 GB VRAM. Leave 25 GB free. Double-click qalt-install.cmd in an extracted source kit, or run the commands above. Review model terms before downloading 19.3 GB.",
+          "Windows · 64비트 Python 3.13과 py · CUDA 13 드라이버 · VRAM 24GB. 디스크 25GB를 확보하세요. 압축을 푼 뒤 qalt-install.cmd를 더블클릭하거나 위 명령을 실행하세요. 모델 19.3GB 다운로드 전 약관을 확인하세요."],
     url:["docs/GLOBAL.md","README_KO.md"]
   },
   int4: {
@@ -47,7 +47,7 @@ if ([...prefix.options].some(o=>o.value===query.get("count"))) prefix.value=quer
 if ([...group.options].some(o=>o.value===query.get("group"))) group.value=query.get("group");
 if ([...suite.options].some(o=>o.value===query.get("suite"))) suite.value=query.get("suite");
 else if (Object.hasOwn(window.results,query.get("tokens"))) suite.value="legacy";
-let target=["parity","v260","v250","v240"].includes(suite.value)?(/Win/.test(navigator.platform)?"glimmer":"int4"):["v180","concise","glimmer"].includes(suite.value)?"glimmer":"nano";
+let target=["parity","v270","v250","v240"].includes(suite.value)?(/Win/.test(navigator.platform)?"glimmer":"int4"):["v180","concise","glimmer"].includes(suite.value)?"glimmer":"nano";
 const words = document.querySelectorAll("[data-ko]");
 words.forEach(el=>el.dataset.en=el.textContent);
 function tabs(id,attr,selected){
@@ -90,24 +90,24 @@ function chart(){
   get("share").textContent=ko?"이 그래프 링크 복사":"Copy chart link";
   const update=suite.value==="v180";
   get("prefixLabel").hidden=!update;
-  get("workloadLabel").hidden=!["v240","v250","v260"].includes(suite.value);
-  const currentSuite=suite.value==="v260";
+  get("workloadLabel").hidden=!["v240","v250","v270"].includes(suite.value);
+  const currentSuite=suite.value==="v270";
   workload.querySelector('[value="edit"]').hidden=!currentSuite;
   if(!currentSuite && workload.value==="edit") workload.value="total";
   workload.querySelector('[value="total"]').textContent=currentSuite?(ko?"전체 18건":"All 18 requests"):(ko?"전체 14건":"All 14 requests");
   if(currentSuite){
     get("metric").parentElement.hidden=true;
-    get("method").href=repo+"/blob/v2.6.0/docs/Glimmer-2.6.md";
+    get("method").href=repo+"/blob/v2.7.0/docs/Glimmer-2.7.md";
     const [base,current,gain]={
-      total:[151.85,162.83,7.23], uneven:[190.99,224.01,17.29],
-      equal:[239.18,255.54,6.84], "long-first":[53.36,55.56,4.11],
-      refill:[87.07,93.94,7.90], edit:[364.44,375.17,2.94]
+      total:[150.28,160.67,6.92], uneven:[188.72,217.57,15.28],
+      equal:[236.62,255.98,8.18], "long-first":[52.63,55.14,4.77],
+      refill:[86.23,93.00,7.85], edit:[360.90,363.27,0.66]
     }[workload.value];
-    bars(["Basalt 0.11.0","QALT 2.6"],[base,current],2);
+    bars(["Basalt 0.11.0","QALT 2.7"],[base,current],2);
     text("protocol","RTX 5090 Laptop · Glimmer 30B NVFP4 · Up to four slots","RTX 5090 Laptop · Glimmer 30B NVFP4 · 최대 4슬롯");
     text("difference","Queue throughput was "+gain.toFixed(2)+"% higher than Basalt.","전체 대기열 처리량이 Basalt보다 "+gain.toFixed(2)+"% 높았습니다.");
-    text("sample","Median of three timed passes after warm-up, including queueing and prefill.","예열 후 3회 중앙값입니다. 대기와 입력 처리를 포함합니다.");
-    text("fine","Across 18 requests, QALT had lower median first-token latency in 17 cases and finished sooner in 17. Basalt used local pipes. QALT ran in process.","18건 중 첫 토큰과 완료 시간의 중앙값이 각각 17건에서 더 짧았습니다. Basalt는 로컬 파이프, QALT는 프로세스 내부에서 측정했습니다.");
+    text("sample","Median of six timed passes, including queueing and prefill.","예열 후 6회 중앙값입니다. 대기와 입력 처리를 포함합니다.");
+    text("fine","QALT had lower median first-token latency in 17 of 18 requests and finished sooner in 14. Edits were within measurement variation. Basalt used local pipes. QALT ran in process.","18건 중 첫 토큰은 17건, 완료 시간은 14건에서 더 빨랐습니다. 코드 편집은 편차 범위였습니다. Basalt는 로컬 파이프, QALT는 프로세스 내부에서 측정했습니다.");
     return;
   }
   if(suite.value==="v250"){
@@ -304,7 +304,7 @@ function render(){
   words.forEach(el=>el.textContent=ko?el.dataset.ko:el.dataset.en);
   get("lang").textContent=ko?"English":"한국어";
   document.querySelector("[data-doc]").href=ko?docs+"README_KO.md":repo+"#readme";
-  document.querySelector(".version").href=repo+"/releases/tag/v2.6.0";
+  document.querySelector(".version").href=repo+"/releases/tag/v2.7.0";
   guide(); chart();
 }
 get("lang").onclick=()=>{
@@ -317,7 +317,7 @@ get("share").onclick=async()=>{
   const url=new URL(location.pathname,location.origin);
   url.searchParams.set("suite",suite.value);
   if(suite.value==="legacy") url.searchParams.set("tokens",get("length").value);
-  if(["v240","v250","v260"].includes(suite.value)) url.searchParams.set("workload",workload.value);
+  if(["v240","v250","v270"].includes(suite.value)) url.searchParams.set("workload",workload.value);
   else if(suite.value==="v180") url.searchParams.set("count",prefix.value);
   else if(["concise","glimmer"].includes(suite.value)) url.searchParams.set("group",group.value);
   else if(suite.value!=="tasks") url.searchParams.set("metric",metric?"decode":"prefill");

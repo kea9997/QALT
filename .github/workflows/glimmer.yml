@@ -32,6 +32,8 @@ jobs:
           python -m glimmer.pool --help
           python -m glimmer.speedcheck --help
           test -s qalt-start.cmd
+          test -s qalt-install.cmd
+          python -m glimmer.soak --help
           test -s qalt.example.json
           test -s docs/assets/demo.mp4
           python -c "from pathlib import Path; print(Path('src/speed.html').read_text().split('<script>')[1].split('</script>')[0])" | node --check
