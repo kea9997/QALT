@@ -48,7 +48,7 @@ class LaneRequest:
     session: str = ""
 
 
-def decode_group(active, limits, ordinals, steps):
+def decode_group(active, limits, ordinals, steps, *, throughput=False):
     """Give two short jobs a bounded head start on a newly filled queue.
 
     Every lane already has its first token. Keep physical order for the
@@ -58,7 +58,9 @@ def decode_group(active, limits, ordinals, steps):
     if len(active) == 4 and min(limits[i] for i in active) >= 32:
         shortest = min(limits[i] for i in active)
         longest = max(limits[i] for i in active)
-        burst = 4 if shortest * 2 <= longest else 3
+        # A full greedy queue can fill the 16-row tile after one head-start.
+        # Keep the longer latency preference on tools, sampling and source edits.
+        burst = 1 if throughput else (4 if shortest * 2 <= longest else 3)
         if max(steps[i] for i in active) < burst:
             ranked = sorted(active, key=lambda i: (limits[i], ordinals[i]))
             active = sorted(ranked[:2])
@@ -224,8 +226,7 @@ class PairDecoder:
             layer.cache = ring(layer.cap * 4096)
         d.ids = g.pinned(17, np.int32)
         d.ids.fill(201818)
-        d.packet = g.alloc(17 * 4)
-        d.host_packet = g.pinned(17, np.int32)
+        d.packet, d.host_packet = g.packet(index)
         d.control = g.alloc(8)
         d.initial = g.pinned(2, np.int32)
         b.edit_cache = b.host_prefix = b.block_kv = b.pair_decoder = None
@@ -357,6 +358,7 @@ class PairDecoder:
         a = self.slots[0]
         g = a.g
         self.views = []
+        g.mark(0)
         for i, offset, width in self.layout:
             e = self.slots[i]
             view = copy(e)
@@ -382,12 +384,14 @@ class PairDecoder:
                 "proposal_narrow", 1, 16, d.edges, e.ids, e.layout, d.control, width
             )
         self.pack_ids()
+        g.mark(1)
         a.forward(16, 16, None, peer=self)
+        g.mark(2)
         for index, offset, width in self.layout:
             e = self.slots[index]
             d = e.draft
             g.launch(
-                "accept_narrow",
+                "accept_pack",
                 1,
                 16,
                 e.ids,
@@ -397,6 +401,8 @@ class PairDecoder:
                 d.packet,
                 d.control,
                 width,
+                self.accept_path,
+                offset,
             )
             g.launch(
                 "compact_path",
@@ -410,7 +416,6 @@ class PairDecoder:
                 e.layers[0].cap,
                 e.ctx,
             )
-            g.launch("pack_accept_path", 1, width, e.path, self.accept_path, offset)
 
         # Project all accepted tap rows together. The per-slot count and
         # position stay on device, including on a 4 -> 3 -> 2 transition.
@@ -420,10 +425,9 @@ class PairDecoder:
             weights.kv(a.x, a.z, 16)
             lanes = DraftLanes.for_layer(self.views, layer)
             g.launch("commit_lanes", (8, 16, 1), 64, a.z, weights.kn, a.trig, lanes)
+        g.mark(3)
         for index, offset, width in self.layout:
             e = self.slots[index]
-            d = e.draft
-            g.download(d.packet, d.host_packet)
             if self.sample_mask & (1 << index):
                 g.download(e.sample_status, e.sample_status_host[:width])
 
@@ -622,6 +626,8 @@ class PairDecoder:
                 self.edit_steps[i],
                 self.cached[i],
                 start + first[i],
+                self.proposed[i],
+                self.accepted[i],
             )
             if emit:
                 emit(i, out[i])
@@ -694,13 +700,16 @@ class PairDecoder:
                     raise MemoryError("Insufficient memory for batch refill")
                 admit(i, request, False)
 
+        tool_lanes = [False] * nslots
+
         def admit(i, req, original):
             e = self.slots[i]
             ids, limit = req.ids, req.limit
             if hasattr(e, "select_session"):
                 e.select_session(req.session)
             publish[i] = bool(req.session) or (reuse_primary and i == 0 and original)
-            quick[i] = bool(req.tools) or limit <= 64
+            tool_lanes[i] = bool(req.tools)
+            quick[i] = tool_lanes[i] or limit <= 64
             self.edit_steps[i] = 0
             self.live_lanes[i] = (len(ids), 0, 0, None, None)
             edits[i] = (
@@ -864,7 +873,16 @@ class PairDecoder:
                 if active:
                     advance(active[0])
                 continue
-            active, widths = decode_group(active, limits, self.ordinals, self.steps)
+            active, widths = decode_group(
+                active,
+                limits,
+                self.ordinals,
+                self.steps,
+                throughput=len(active) == 4
+                and not any(edits)
+                and not any(tool_lanes)
+                and not any(sampling),
+            )
             self.compact = all(compact[i] for i in active)
             self.sample_mask = sum(1 << i for i in active if sampling[i] is not None)
             self.layout = []
@@ -895,6 +913,7 @@ class PairDecoder:
                 key += (widths,)
             g.replay(key, self.build)
             g.sync()
+            g.publish_phase("batch")
             for i, offset, width in self.layout:
                 e = self.slots[i]
                 if sampling[i] is not None:

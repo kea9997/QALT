@@ -140,6 +140,9 @@ __pycache__/
 !/docs/glimmer-2.6-*.jsonl
 !/docs/assets/flow.png
 !/docs/Glimmer-2.6.md
+!/docs/Glimmer-2.7.md
+!/docs/glimmer-2.7-*.jsonl
+/.qalt-releases/
 !/docs/glimmer-100.csv
 !/docs/glimmer-v170.csv
 !/docs/glimmer-v180.csv

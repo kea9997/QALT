@@ -220,14 +220,31 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.request("/flow", listener=1)[0], 403)
         self.rt.engine = Mock(
             pair_decoder=Mock(
-                live_lanes=[None, (120, 8, 1, 12, None), None, (50, 0, 0, None, None)]
+                live_lanes=[
+                    None,
+                    (120, 8, 1, 12, None, 20, 6),
+                    None,
+                    (50, 0, 0, None, None),
+                ]
             )
         )
         rows = self.board.telemetry.snapshot()["lanes"]
         self.assertEqual([r["slot"] for r in rows], [2, 4])
         self.assertEqual(
-            set(rows[0]), {"slot", "input", "output", "lookup", "cached", "decode"}
+            set(rows[0]),
+            {
+                "slot",
+                "input",
+                "output",
+                "lookup",
+                "cached",
+                "decode",
+                "proposed",
+                "accepted",
+            },
         )
+        self.assertEqual((rows[0]["proposed"], rows[0]["accepted"]), (20, 6))
+        self.assertIsNone(rows[1]["accepted"])
         self.rt.engine = None
         self.assertEqual(self.board.telemetry.snapshot()["lanes"], [])
 

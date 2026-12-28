@@ -19,7 +19,7 @@ from . import __version__
 from .download_nvfp4 import REPOS, ROOT
 from .pool import BAD_BACKEND, LOCAL, Gateway, Pool, Worker, token
 
-HOME = ROOT.parent
+HOME = Path(__file__).resolve().parents[1]
 VERSION = __version__
 
 
@@ -40,6 +40,14 @@ class GPU:
         if platform == "linux" and self.cap == "8.6" and "3090" in self.name:
             return "int4"
         return None
+
+
+def worker_options(backend, free_mib):
+    """Leave extra margin on busy cards. The allocator checks again after loading."""
+    if backend == "int4":
+        return ["--no-pair-decode", "--max-batch-size", "1"]
+    slots = 4 if free_mib >= 22528 else 2
+    return ["--pair-decode", "--max-batch-size", str(slots)]
 
 
 def inventory():
@@ -165,6 +173,12 @@ def serve(args, cards, backend, model, assistant, key):
                 "--smart-unload",
                 "--exit-on-stdin-close",
             ]
+            command.extend(worker_options(backend, gpu.free))
+            if os.environ.get("QALT_MANAGED") == "1":
+                data = Path(os.environ["QALT_INSTALL_ROOT"]) / ".qalt-releases"
+                command.extend(
+                    ["--dashboard-history", str(data / f"gpu-{gpu.index}-speed.json")]
+                )
             child = subprocess.Popen(
                 command,
                 cwd=HOME,
@@ -263,6 +277,10 @@ def main():
             )
         cards = select(devices, sys.platform, args.device)
         backend = cards[0].backend(sys.platform)
+        for card in cards:
+            print(
+                f"GPU {card.index} · {backend} · up to {worker_options(backend, card.free)[-1]} active requests"
+            )
         model, assistant = weights(backend, args.model, args.assistant)
         absent = missing(model) or missing(assistant)
         print(f"{backend.upper()} · {len(cards)} worker(s) · context {args.ctx:,}")

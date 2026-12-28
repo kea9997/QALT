@@ -1401,12 +1401,20 @@ class Engine:
         # Round up the live global prefix, including this chunk. The bucket
         # is part of the graph key so later replays never skip a live tile.
         panel_limit = (
-            min(self.ctx, ((offset + n + 32767) // 32768) * 32768)
+            min(
+                self.ctx,
+                8192
+                if offset + n <= 8192
+                else 16384
+                if offset + n <= 16384
+                else ((offset + n + 32767) // 32768) * 32768,
+            )
             if n > 512 and self.ctx <= 262144
             else None
         )
 
         def execute():
+            g.mark(0)
             g.upload(self.inputs[: 289 if layout is not None else n + 1], self.start)
             if use_sample:
                 g.upload(self.sample_cfg_host, self.sample_cfg)
@@ -1415,6 +1423,7 @@ class Engine:
             self.forward(
                 n, scores, tree, sample_mode=use_sample, panel_limit=panel_limit
             )
+            g.mark(3)
             if use_sample:
                 g.download(self.sample_status, self.sample_status_host)
             if scores:
@@ -1438,6 +1447,7 @@ class Engine:
         else:
             execute()
         g.sync()
+        g.publish_phase("input")
         if use_sample:
             status = self.sample_status_host[0]
             if status == 1:

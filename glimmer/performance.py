@@ -39,6 +39,14 @@ FIELDS = frozenset(
 )
 
 
+CLIENTS = ("codex", "gemini", "antigravity", "hermes", "dsh", "web", "api", "soak")
+
+
+def client_name(value):
+    label = str(value).strip().lower()
+    return label if label in CLIENTS else "api"
+
+
 class TokenUsage:
     """Keep daily counters independent of the model-load speed history."""
 
@@ -48,6 +56,7 @@ class TokenUsage:
         self.model = model
         self.path = history.with_name(history.name + ".usage.json") if history else None
         self.days = {}
+        self.clients = {}
         self.dirty = False
         if not self.path:
             return
@@ -69,7 +78,27 @@ class TokenUsage:
                     or row["cached"] > row["prompt"]
                 ):
                     raise ValueError
+            clients = data.get("clients", {})
+            if not isinstance(clients, dict):
+                raise TypeError
+            for day, rows in clients.items():
+                if day not in days or not isinstance(rows, dict):
+                    raise ValueError
+                for client, counts in rows.items():
+                    if (
+                        client not in CLIENTS
+                        or not isinstance(counts, dict)
+                        or set(counts) != set(self.fields)
+                        or any(type(v) is not int or v < 0 for v in counts.values())
+                        or counts["cached"] > counts["prompt"]
+                    ):
+                        raise ValueError
+                if any(
+                    sum(c[k] for c in rows.values()) > days[day][k] for k in self.fields
+                ):
+                    raise ValueError
             self.days = days
+            self.clients = clients
         except FileNotFoundError:
             pass
         except (KeyError, TypeError, ValueError, OSError, RecursionError):
@@ -78,11 +107,16 @@ class TokenUsage:
 
     def add(self, row):
         day = date.fromtimestamp(row["ts"]).isoformat()
-        bucket = self.days.setdefault(day, dict.fromkeys(self.fields, 0))
-        bucket["count"] += 1
-        bucket["prompt"] += row["prompt_tokens"]
-        bucket["cached"] += row["cached_tokens"]
-        bucket["output"] += row["completion_tokens"]
+        source = client_name(row.get("source", "api"))
+        for mapping, group in (
+            (self.days, day),
+            (self.clients.setdefault(day, {}), source),
+        ):
+            bucket = mapping.setdefault(group, dict.fromkeys(self.fields, 0))
+            bucket["count"] += 1
+            bucket["prompt"] += row["prompt_tokens"]
+            bucket["cached"] += row["cached_tokens"]
+            bucket["output"] += row["completion_tokens"]
         self.dirty = bool(self.path)
 
     def snapshot(self):
@@ -91,7 +125,29 @@ class TokenUsage:
         for offset in range(6, -1, -1):
             key = (today - timedelta(days=offset)).isoformat()
             week[key] = dict(self.days.get(key, dict.fromkeys(self.fields, 0)))
+        month = today.isoformat()[:7]
+        monthly = {
+            k: sum(v[k] for d, v in self.days.items() if d.startswith(month))
+            for k in self.fields
+        }
+        groups = {period: {} for period in ("today", "week", "month", "total")}
+        for day, clients in self.clients.items():
+            for period, include in (
+                ("today", day == today.isoformat()),
+                ("week", day in week),
+                ("month", day.startswith(month)),
+                ("total", True),
+            ):
+                if include:
+                    for name, row in clients.items():
+                        dest = groups[period].setdefault(
+                            name, dict.fromkeys(self.fields, 0)
+                        )
+                        for field in self.fields:
+                            dest[field] += row[field]
         return {
+            "clients": groups,
+            "month": monthly,
             "persistent": bool(self.path),
             "since": min(self.days, default=None),
             "days": week,
@@ -105,7 +161,14 @@ class TokenUsage:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temp = self.path.with_name(self.path.name + f".{os.getpid()}.tmp")
             temp.write_text(
-                json.dumps({"version": 1, "model": self.model, "days": self.days}),
+                json.dumps(
+                    {
+                        "version": 1,
+                        "model": self.model,
+                        "days": self.days,
+                        "clients": self.clients,
+                    }
+                ),
                 encoding="utf-8",
             )
             temp.replace(self.path)
@@ -169,6 +232,9 @@ class Performance:
         self.flush()
 
     def add(self, turn, prefill_s=None, decode_s=None):
+        if turn.get("source") == "soak":
+            # Periodic probes have their own log; exclude them from usage and speed.
+            return
         # Retain counters only, never raw API payloads or generated text.
         row = {key: turn[key] for key in FIELDS if key in turn}
         t = self.totals

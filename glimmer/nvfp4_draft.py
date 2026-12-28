@@ -376,8 +376,7 @@ class Draft:
             self.lookup_index = g.alloc((65537 + 2 * e.ctx) * 4)
             self.prompt_ids = g.pinned(33, np.int32)
             self.prompt_ids.fill(201818)
-        self.packet = g.alloc(17 * 4)
-        self.host_packet = g.pinned(17, np.int32)
+        self.packet, self.host_packet = g.packet(0)
         self.control = g.alloc(2 * 4)
         self.initial = g.pinned(2, np.int32)
         self.scores = g.pinned((15, 272), np.float32)
@@ -665,6 +664,7 @@ class Draft:
             e.inputs[17:289] = layout
 
         def execute():
+            g.mark(0)
             if tail is not None:
                 g.upload(self.prompt_ids, e.start)
                 self.forward(native, compact, fused_mlp=options.fused_mlp)
@@ -690,7 +690,9 @@ class Draft:
                 g.upload(e.sample_cfg_host, e.sample_cfg)
                 if use_rep:
                     g.upload(e.sample_recent_host, e.sample_recent)
+            g.mark(1)
             e.forward(width, width, e.layout, share=share, sample_mode=use_sample)
+            g.mark(2)
             g.launch(
                 "accept_tree" if width == 16 else "accept_narrow",
                 1,
@@ -718,7 +720,7 @@ class Draft:
                 e.ctx,
             )
             self.commit(16, path=e.path)
-            g.download(self.packet, self.host_packet)
+            g.mark(3)
             if use_sample:
                 g.download(e.sample_status, e.sample_status_host)
 
@@ -740,6 +742,7 @@ class Draft:
             execute,
         )
         g.sync()
+        g.publish_phase("source" if candidate is not None else "tree")
         if use_sample:
             st = e.sample_status_host[:width]
             if int(np.any(st == 1)):

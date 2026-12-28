@@ -3,11 +3,14 @@
 import concurrent.futures
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-ROOT = Path(__file__).resolve().parents[1] / "models"
+ROOT = (
+    Path(os.getenv("QALT_INSTALL_ROOT", Path(__file__).resolve().parents[1])) / "models"
+)
 REPOS = {
     "Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored": "68330ef0ef16e86511b56b780a9f02885960f5d3",
     "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant": "29586efd3008f8df8f0c6fd573ec283e3cd85e43",

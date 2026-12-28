@@ -86,6 +86,40 @@ class GPU:
         self.host_buffers = []
         self.graphs = {}
         self.allocated = 0
+        # A single graph download carries four timestamps and four lane packets.
+        # Only the lanes that participated in this pass consume their own rows.
+        self.phase_device = self.alloc(32 + 4 * 17 * 4, zero=True)
+        self.receipt = self.pinned(8 + 4 * 17, np.int32)
+        self.phase_host = self.receipt[:8].view(np.uint64)
+        self.latest_phase = {}
+
+    def packet(self, index):
+        if not 0 <= index < 4:
+            raise ValueError("Invalid receipt slot")
+        start = 8 + index * 17
+        return P(self.phase_device.value + 4 * start), self.receipt[start : start + 17]
+
+    def mark(self, index):
+        self.launch("phase_clock", 1, 1, self.phase_device, index)
+        if index == 3:
+            self.download(self.phase_device, self.receipt)
+
+    def publish_phase(self, kind):
+        # The existing output fence also covers this tiny pinned buffer.
+        a, b, c, d = map(int, self.phase_host)
+        if not a or d < a:
+            return
+        data = {} if kind == "input" else dict(self.latest_phase)
+        if kind == "input":
+            data["input_ms"] = (d - a) / 1e6
+        elif a <= b <= c <= d:
+            data.update(
+                mode=kind,
+                draft_ms=(b - a) / 1e6,
+                verify_ms=(c - b) / 1e6,
+                kv_ms=(d - c) / 1e6,
+            )
+        self.latest_phase = data
 
     def reserve_kv(self, ctx):
         from .paged_kv import PagedKV

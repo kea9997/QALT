@@ -1225,6 +1225,11 @@ class Handler(BaseHTTPRequestHandler):
                 400, api_error("invalid_request", "Invalid session label")
             )
         self.session_label = labels[0] if labels else ""
+        # A reporting label only. Never route requests or select KV by this value.
+        from .performance import client_name
+
+        label = client_name(self.headers.get("X-QALT-Client", "api"))
+        self.source = "openai" if label in ("web", "api") else label
         if isinstance(req, dict) and self.headers.get(
             "X-QALT-Include-Reasoning", ""
         ).strip().lower() in ("1", "true"):

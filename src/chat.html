@@ -493,6 +493,14 @@ body.glimmer #endpoint { overflow:hidden; text-overflow:ellipsis; white-space:no
 .glimmer #panel #usageOpen:hover{border-color:var(--hot)}
 #usageDialog{width:min(545px,95vw);max-height:91dvh;overflow:auto;padding:21px;border-radius:15px;background:var(--card);color:var(--ink);border:1px solid #563050;box-shadow:0 22px 72px #0009}
 #usageDialog::backdrop{background:#06030bc9;backdrop-filter:blur(4px)}
+#clientsUsage{display:grid;grid-template-columns:1.2fr repeat(3,1fr);gap:7px;text-align:right;margin:10px 0;color:var(--ink);font:12px var(--mono)}
+#clientsUsage span{overflow-wrap:anywhere}
+#clientsUsage span:nth-child(4n+1){text-align:left;color:var(--muted)}
+#clientsUsage span:nth-child(-n+4){color:var(--cyan)}
+#clientsUsage small{grid-column:1/-1;text-align:left}
+#cloudDetails code{display:block;overflow-wrap:anywhere;color:var(--mint);margin:8px 0}
+#cloudFile{max-width:100%;margin:8px 0}
+#usageDialog .usagePeriod button{min-width:0;font-size:12px;white-space:normal}
 #usageDialog h2{font-size:18px}
 #usageClose{margin-left:auto;font-size:20px;min-width:34px;padding:0}
 #usageDialog :is(p,small,label){font-size:12px;line-height:1.55;color:var(--muted)}
@@ -518,6 +526,14 @@ body.glimmer #endpoint { overflow:hidden; text-overflow:ellipsis; white-space:no
 #usageDialog #usageScope{margin-top:7px;color:var(--cyan)}
 #flowReading{display:grid;grid-template-columns:auto repeat(3,1fr);align-items:center;gap:7px;padding:8px 0;border-bottom:1px solid #412942;font-size:11px;color:var(--muted)}
 #flowReading div{text-align:right}
+#gpuStages{padding:7px 0;margin:3px 0 0;border:0;background:none;font-size:12px}
+#gpuStages summary{cursor:pointer;color:var(--muted)}
+#gpuStages b{float:right;font:12px var(--mono);color:var(--mint)}
+#gpuStages small{color:var(--muted);line-height:1.55}
+#phaseBars{display:grid;grid-template-columns:1fr 2fr 1fr;gap:7px;align-items:center;margin:10px 0}
+#phaseBars i{height:5px;border-radius:4px;background:var(--cyan)}
+#phaseBars span:nth-child(3n){text-align:right;font:12px var(--mono)}
+#draftVotes{margin:5px 0;color:var(--mint)}
 #flowSplit{display:flex;height:4px;background:#35223f;border-radius:3px;overflow:hidden}
 #flowSplit i:nth-child(1){background:var(--mint)}
 #flowSplit i:nth-child(2){background:#ac85e6}
@@ -527,6 +543,16 @@ body.glimmer #endpoint { overflow:hidden; text-overflow:ellipsis; white-space:no
 #flowReading #readOut{color:var(--cyan)}
 #flowReading[data-phase="prefill"] #readIn,#flowReading[data-phase="decode"] #readOut{color:var(--gold)}
 @media(max-width:450px){#flowReading b{display:block}#usageDialog{padding:14px}#usageOpen{gap:6px}#usageOpen b{font-size:14px}#usageOpen strong{font-size:12px}}
+#updates{font-size:19px;min-width:30px;min-height:30px;padding:0 6px;color:var(--cyan)}
+#releaseDialog{background:var(--card);color:var(--ink);width:min(445px,94vw);border:1px solid #663467;border-radius:15px;padding:20px}
+#releaseDialog::backdrop{background:#06030bc9;backdrop-filter:blur(4px)}
+#releaseDialog .row{gap:9px;flex-wrap:wrap}
+#releaseDialog p{margin:13px 0;font-size:13px;color:var(--muted);line-height:1.6}
+#releaseDialog h2{font-size:17px}
+#releaseClose{margin-left:auto}
+#releaseDialog button{padding:6px 9px}
+#releaseDialog #releaseMsg{color:var(--mint)}
+#releaseDialog #releaseState{font:15px var(--mono);color:var(--cyan)}
 #loginOptions { display:flex; align-items:center; gap:6px; min-height:30px; padding:3px 9px; font-size:12px }
 #loginOptions svg { width:15px; height:15px; color:var(--muted) }
 #loginOptions[aria-pressed="true"] svg { color:var(--mint) }
@@ -809,6 +835,7 @@ aside .wideSpeed,aside #speedNote { display:none }
           <option value="30" data-en="30m">30분</option><option value="60" data-en="60m">60분</option>
         </select></label>
       </div>
+      <button id="updates" hidden title="업데이트 및 이전 버전 복구" data-en-title="Updates and rollback" aria-label="업데이트" data-en-aria-label="Updates">↻</button>
       <button id="loginOptions" hidden aria-haspopup="dialog" title="Windows 시작 설정" data-en-title="Windows startup settings" aria-label="Windows 시작 설정" data-en-aria-label="Windows startup settings">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v10m-6-7a9 9 0 1 0 12 0" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
         <span data-en="Startup">시작 설정</span>
@@ -875,6 +902,7 @@ aside .wideSpeed,aside #speedNote { display:none }
   <div class="usagePeriod">
     <button data-period="today" aria-pressed="false" data-en="Today">오늘</button>
     <button data-period="week" aria-pressed="false" data-en="7 days">최근 7일</button>
+    <button data-period="month" aria-pressed="false" data-en="Month">이번 달</button>
     <button data-period="total" aria-pressed="true" data-en="All time">전체 누적</button>
   </div>
   <div class="usageNumbers">
@@ -882,6 +910,13 @@ aside .wideSpeed,aside #speedNote { display:none }
     <div><small data-en="Local tokens processed">로컬 처리 토큰</small><b id="usageLocal"></b><small id="usageRequests"></small></div>
   </div>
   <p id="usageParts"></p>
+  <div id="clientsUsage"></div>
+  <details id="cloudDetails"><summary data-en="Cloud usage · import daily totals">클라우드 실제 사용량 · 일별 집계 가져오기</summary>
+    <p data-en="Import provider reports as a JSON list of daily totals. Only counts are stored in this browser. Local processing does not establish paid API savings.">제공사의 일별 집계를 아래 JSON 배열로 가져옵니다. 숫자만 이 브라우저에 저장하며 로컬 처리량과 별도로 표시합니다.</p>
+    <code>[{"date":"2026-12-01","client":"codex","input":100,"output":50}]</code>
+    <input id="cloudFile" type="file" accept="application/json"><button id="cloudClear" data-en="Clear import">가져온 값 지우기</button>
+    <p role="status" id="cloudStatus"></p>
+  </details>
   <small data-en="Last 7 days · local total (blue) including reused input (green)">최근 7일 · 로컬 처리량(파랑) 중 캐시 재사용분(초록)</small>
   <div id="usageBars"></div>
   <details><summary><output id="usagePrice"></output><span data-en="API equivalent · USD">API 환산액 · USD</span></summary>
@@ -894,6 +929,17 @@ aside .wideSpeed,aside #speedNote { display:none }
   </details>
   <p data-en="Reuse counts input tokens that skipped recomputation. Local totals include input and output, not verified paid API savings.">절약은 입력을 다시 계산하지 않은 토큰 수입니다. 로컬 처리량은 입력과 출력을 더한 값이며 실제 유료 API 절감량은 알 수 없습니다.</p>
   <p id="usageScope"></p>
+</dialog>
+<dialog id="releaseDialog" aria-labelledby="releaseTitle">
+ <div class="row"><h2 id="releaseTitle" data-en="QALT updates">QALT 업데이트</h2><button id="releaseClose" data-en="Close">닫기</button></div>
+ <p id="releaseState"></p><p id="releaseInfo"></p>
+ <p data-en="Install or restore a version for the next managed start. Running sessions and model files stay in place.">설치와 복구는 다음 관리형 실행부터 적용됩니다. 실행 중인 세션과 모델 파일은 유지됩니다.</p>
+ <div class="row">
+  <button id="releaseCheck" data-en="Check GitHub">공식 버전 확인</button>
+  <button id="releaseInstall" hidden data-en="Install">설치</button>
+  <button id="releaseBack" hidden data-en="Roll back">이전 버전 복구</button>
+ </div>
+ <p id="releaseMsg" role="status"></p>
 </dialog>
 <dialog id="loginDialog" aria-labelledby="loginTitle">
   <h2 id="loginTitle" data-en="Windows startup">Windows 시작 설정</h2>
@@ -1101,6 +1147,10 @@ aside .wideSpeed,aside #speedNote { display:none }
     <div><span data-en="Output">출력</span><b id="readOut"></b></div>
   </div>
   <div id="flowSplit" role="img"><i></i><i></i><i></i></div>
+  <details id="gpuStages"><summary><span data-en="Measured GPU phases">GPU 단계별 실측</span> <b id="phaseNow">—</b></summary>
+    <div id="phaseBars"></div><p id="draftVotes"></p>
+    <small data-en="Latest measured SM120 pass in milliseconds. Input is the latest chunk. Verification includes the target forward pass. Unavailable phases are blank.">SM120의 최근 GPU 실행 구간(ms)입니다. 입력은 마지막 청크이고 검증은 본 모델 연산을 포함합니다. 미측정 구간은 비워 둡니다.</small>
+  </details>
   <div id="structure">
     <div id="columns"></div>
     <div id="diagram"></div>
@@ -1582,12 +1632,57 @@ function setupUsage(){
  let usage=null,period='total',autoOpen=location.hash==='#usage';
  const compact=value=>new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1}).format(value);
  const local=row=>row.prompt+row.output;
+ const cloudKey='qalt.cloudDaily.v1';
+ const providers={codex:'Codex',gemini:'Gemini',hermes:'Hermes',antigravity:'Antigravity',api:'API',dsh:'DSH',web:'Web',soak:'QALT Test'};
+ function validateCloud(rows){
+  if(!Array.isArray(rows)||rows.length>10000)throw Error();
+  const seen=new Set();
+  return rows.map(r=>{
+   const {date,client,input,output}=r,k=date+client;
+   if(typeof date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(date)||new Date(date).toISOString().slice(0,10)!==date||
+      typeof client!=='string'||!Object.hasOwn(providers,client)||!['codex','gemini','hermes','antigravity','dsh'].includes(client)||
+      ![input,output].every(v=>Number.isSafeInteger(v)&&v>=0&&v<1e13)||seen.has(k))throw Error();
+   seen.add(k);return {date,client,input,output};
+  });
+ }
+ let cloud=[];
+ try{cloud=validateCloud(JSON.parse(localStorage.getItem(cloudKey)))}catch{}
+ $('cloudFile').onchange=async ev=>{
+  try{
+   const file=ev.target.files[0];if(!file||file.size>1048576)throw Error();
+   const next=validateCloud(JSON.parse(await file.text()));
+   localStorage.setItem(cloudKey,JSON.stringify(next));cloud=next;
+   put('cloudStatus',tr('가져온 일별 집계 ','Imported rows ')+n(next.length));draw();
+  }catch{put('cloudStatus',tr('날짜, 중복, 출처, 숫자 또는 용량(1 MB)을 확인하세요.','Check dates, duplicates, sources, counts and size (1 MB).'))}
+  ev.target.value='';
+ };
+ $('cloudClear').onclick=()=>{localStorage.removeItem(cloudKey);cloud=[];put('cloudStatus','');draw()};
+ function clients(row){
+  const today=Object.keys(usage.days).at(-1),actual={};
+  for(const r of cloud){
+   if(r.date>today || (period==='today'&&r.date!==today)||(period==='week'&&!usage.days[r.date])||(period==='month'&&r.date.slice(0,7)!==today.slice(0,7)))continue;
+   actual[r.client]=(actual[r.client]||0)+r.input+r.output;
+  }
+  const el=$('clientsUsage'), records=usage.clients?.[period]||{};
+  el.replaceChildren();
+  const line=(...cols)=>el.append(...cols.map(v=>make('span',v)));
+  line(tr('출처','Client'),tr('로컬 토큰','Local'),tr('재사용','Reused'),tr('클라우드¹','Cloud¹'));
+  let unassigned=local(row),remaining=row.cached;
+  for(const [key,name] of Object.entries(providers)){
+   const r=records[key];if(!r && actual[key]==null)continue;
+   if(r){unassigned-=local(r);remaining-=r.cached}
+   line(name,r?n(local(r)):'—',r?n(r.cached):'—',n(actual[key]));
+  }
+  if(unassigned>0)line(tr('이전 기록','Earlier'),n(unassigned),n(remaining),'—');
+  el.append(make('small',tr('¹ 가져온 집계만 표시 · — 는 미수집','¹ Imported reports only · — means unavailable')));
+ }
  function draw(){
   if(!usage)return;
   const days=Object.entries(usage.days);
   const week={prompt:0,cached:0,output:0,count:0};
   for(const [,row] of days)for(const field of Object.keys(week))week[field]+=row[field];
-  const row=period==='today'?days.at(-1)[1]:period==='week'?week:usage.total;
+  const row=period==='today'?days.at(-1)[1]:period==='week'?week:period==='month'?usage.month||week:usage.total;
+  clients(row);
   const fresh=row.prompt-row.cached;
   put('usageCached',n(row.cached));
   put('usageLocal',n(local(row)));
@@ -1728,8 +1823,25 @@ function readFlow(data){
  [...split.children].forEach((el,i)=>el.style.flex=String(counts[i]));
  split.title=known?tr('재사용 ','Reused ')+n(cached)+tr(' · 신규 입력 ',' · Fresh input ')+n(input-cached)+tr(' · 출력 ',' · Output ')+n(output):tr('측정 대기','Awaiting counters');
  split.setAttribute('aria-label',split.title);
+ const t=data?.gpu_phase||{};
+ const parts=[[tr('입력','Prefill'),t.input_ms],[t.mode==='source'?tr('원문','Source'):tr('초안','Draft'),t.draft_ms],[tr('검증','Verify'),t.verify_ms],[tr('채택·KV','Accept/KV'),t.kv_ms]];
+ const max=Math.max(.00001,...parts.map(([,v])=>v||0));
+ const el=$('phaseBars');
+ const step=t.draft_ms+t.verify_ms+t.kv_ms;
+ put('phaseNow',Number.isFinite(step)?tr('최근 단계 ','Last step ')+fixed(step,2)+' ms':Number.isFinite(t.input_ms)?tr('입력 ','Input ')+fixed(t.input_ms,2)+' ms':'—');
+ if($('gpuStages').open){
+  el.replaceChildren();
+  for(const [label,v] of parts){
+   const bar=make('i');bar.style.width=100*(v||0)/max+'%';
+   el.append(make('span',label),bar,make('span',fixed(v,3)));
+  }
+ }
+ const accepted=lanes.length?sum('accepted'):last?.draft_accepted;
+ const proposed=lanes.length?sum('proposed'):last?.draft_n;
+ put('draftVotes',(lanes.length?tr('활성 슬롯 · ','Live slots · '):tr('최근 완료 · ','Last complete · '))+tr('수락 ','Accepted ')+n(accepted)+tr(' · 미채택 ',' · Unused ')+n(proposed==null||accepted==null?null:proposed-accepted));
  $('flowReading').dataset.phase=busy?(output?'decode':'prefill'):'idle';
 }
+ $('gpuStages').ontoggle=()=>readFlow(state);
  function slots(){
   const items=state?.lanes||[];
   const total=items.map(r=>r.decode).filter(Number.isFinite);
@@ -1820,6 +1932,33 @@ if(!state)return;
  return show;
 }
 
+function setupReleases(){
+ if(location.protocol!=='http:'||!['127.0.0.1','localhost'].includes(location.hostname))return;
+ const check=$('releaseCheck'),install=$('releaseInstall'),back=$('releaseBack'),dialog=$('releaseDialog');
+ let result={};
+ async function action(action,tag){
+  for(const b of [check,install,back])b.disabled=true;
+  put('releaseMsg',tr('확인 중…','Checking…'));
+  try{
+   const res=await fetch('/api/releases',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,tag})});
+   if(!res.ok)throw Error();
+   result=await res.json();
+   const label=v=>v==='original'?tr('기본 설치','original'):v;
+   put('releaseState','QALT '+result.version+(result.latest?'  ·  GitHub '+result.latest:''));
+   put('releaseInfo',result.managed?tr('다음 실행 ','Next start ')+label(result.active)+(result.previous?tr(' · 복구 ',' · Restore ')+label(result.previous):''):tr('조회 전용입니다. 설치·복구에는 qalt-install.cmd로 실행하세요.','Check only. Run qalt-install.cmd for managed upgrades.'));
+   install.hidden=!(result.managed&&action==='check'&&result.upgrade&&result.latest!==result.active);
+   back.hidden=!(result.managed&&result.previous);
+   put('releaseMsg',action==='status'?'':action==='check'?(result.upgrade?tr('새 정식판이 있습니다.','A newer release is available.'):tr('더 새로운 정식판이 없습니다.','No newer stable release.')):tr('다음 실행 버전을 변경했습니다.','Next launch version changed.'));
+  }catch{put('releaseMsg',tr('확인 또는 저장에 실패했습니다. 기존 버전을 유지합니다.','Could not check or stage release. Version unchanged.'))}
+  finally{for(const b of [check,install,back])b.disabled=false}
+ }
+ $('updates').hidden=false;
+ $('updates').onclick=()=>{dialog.showModal();action('status')};
+ $('releaseClose').onclick=()=>dialog.close();
+ check.onclick=()=>action('check');
+ install.onclick=()=>{if(confirm(tr('설치할 버전 ','Install ')+result.latest+'?'))action('install',result.latest)};
+ back.onclick=()=>{if(confirm(tr('복구할 버전 ','Restore ')+result.previous+'?'))action('rollback',result.previous)};
+}
 async function setupLoginOptions() {
   if (location.protocol!=='http:' || !['127.0.0.1','localhost'].includes(location.hostname)) return;
   const button=$('loginOptions'), dialog=$('loginDialog'), save=$('loginSave');
@@ -1865,6 +2004,7 @@ async function setupLoginOptions() {
 
 function setupGlimmer() {
   setupLoginOptions();
+  setupReleases();
   monitorUpdate=installMonitor();
   document.body.classList.add('glimmer');
   if (latest.cumulative) speedControls();

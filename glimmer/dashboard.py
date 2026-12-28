@@ -227,6 +227,9 @@ class GlimmerTelemetry(Telemetry):
             data["usage"] = self.performance.usage.snapshot()
             # Copy CPU counters only. No device queries, requests or generated text.
             pair = getattr(getattr(self.runtime, "engine", None), "pair_decoder", None)
+            gpu = getattr(getattr(self.runtime, "engine", None), "g", None)
+            phase = getattr(gpu, "latest_phase", None)
+            data["gpu_phase"] = dict(phase) if isinstance(phase, dict) else {}
             now = time.perf_counter()
             data["lanes"] = [
                 {
@@ -235,6 +238,8 @@ class GlimmerTelemetry(Telemetry):
                     "output": row[1],
                     "lookup": row[2],
                     "cached": row[3],
+                    "proposed": row[5] if len(row) > 6 else None,
+                    "accepted": row[6] if len(row) > 6 else None,
                     "decode": (row[1] - 1) / (now - row[4])
                     if row[1] > 1 and row[4] and now > row[4]
                     else None,
@@ -520,6 +525,7 @@ class Web:
             "/api/model/unload",
             "/api/config",
             "/api/windows-login",
+            "/api/releases",
             "/api/reset-kv",
         )
     )
@@ -567,6 +573,33 @@ class Web:
             origin = "https://" + host
         origins = self.headers.get_all("Origin", [])
         return origins == [origin] if self.command == "POST" or origins else True
+
+    def releases(self, payload):
+        if self.server.server_port != self.server.dashboard.port:
+            return self.reply(403, {"error": "Local dashboard only"})
+        from zipfile import BadZipFile
+
+        from .releases import manage
+
+        if set(payload) - {"action", "tag"} or not isinstance(
+            payload.get("action"), str
+        ):
+            return self.reply(400, {"error": "Invalid operation"})
+        try:
+            data = manage(payload["action"], payload.get("tag"))
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            RuntimeError,
+            SyntaxError,
+            BadZipFile,
+        ):
+            return self.reply(
+                409, {"error": "Release check failed or incompatible kit"}
+            )
+        return self.reply(200, data)
 
     def windows_login(self, payload=None):
         if self.server.server_port != self.server.dashboard.port:
@@ -657,6 +690,8 @@ class Web:
                 raise ValueError
         except (ValueError, TypeError, RecursionError):
             return self.reply(400, {"error": "Invalid dashboard request"})
+        if self.path == "/api/releases":
+            return self.releases(payload)
         if self.path == "/api/windows-login":
             return self.windows_login(payload)
         self.server.dashboard.submit(self, payload)

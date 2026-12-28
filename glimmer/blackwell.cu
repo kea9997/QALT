@@ -1176,6 +1176,21 @@ extern "C" __global__ void accept_narrow(const int* ids,const int* layout,const 
     accept_nodes(ids,layout,pred,path,packet,control,width);
 }
 
+extern "C" __global__ void accept_pack(const int* ids,const int* layout,const int* pred,
+                                      int* path,int* packet,int* control,int width,int* packed,int offset) {
+    accept_nodes(ids,layout,pred,path,packet,control,width);
+    __syncwarp(0xffffu);
+    int j=threadIdx.x;
+    if(j<width) packed[offset+j]=offset+path[min(j,max(0,path[16]-1))];
+    if(!offset && !j) packed[16]=16;
+}
+
+extern "C" __global__ void phase_clock(unsigned long long* times,int index) {
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    times[index]=t;
+}
+
 // Every thread owns one column. Strictly increasing source rows make
 // forward compaction safe even at the local ring boundary.
 extern "C" __global__ void compact_path(unsigned** caches, unsigned* taps, const int* pos,
