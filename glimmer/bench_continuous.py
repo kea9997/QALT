@@ -25,6 +25,76 @@ from .nvfp4_chat import TextTokenizer
 CASES = ("uneven", "equal", "long-first", "refill")
 
 
+def edits(tok):
+    """Sparse edits, fixed-length generation. No assistant prefix or cached rows."""
+    snippets = [
+        (
+            "python",
+            "def summarize(records):",
+            '    {key} = sum(item["{key}"] for item in records)',
+            "incoming",
+            "received",
+        ),
+        (
+            "typescript",
+            "function metrics(data: Metric[]) {",
+            "  const {key} = data.map(row => row.{key});",
+            "outgoing",
+            "sent",
+        ),
+        (
+            "rust",
+            "fn report(batch: &[Reading]) {",
+            "    let {key}: f64 = batch.iter().map(|r| r.{key}).sum();",
+            "cached",
+            "stored",
+        ),
+        (
+            "sql",
+            "SELECT",
+            "    SUM({key}) AS total_{key},",
+            "total_dropped",
+            "discarded",
+        ),
+    ]
+    keys = [
+        "incoming",
+        "outgoing",
+        "cached",
+        "dropped",
+        "queued",
+        "waiting",
+        "active",
+        "completed",
+        "pending",
+        "failed",
+        "slow",
+        "expired",
+        "missing",
+        "late",
+        "invalid",
+        "skipped",
+        "blocked",
+        "retries",
+        "hits",
+        "misses",
+        "reads",
+        "writes",
+        "jobs",
+        "sessions",
+    ]
+    prompts = []
+    for lang, header, line, old, new in snippets:
+        code = header + "\n" + "\n".join(line.format(key=k) for k in keys)
+        code += {
+            "sql": "\n    COUNT(*) AS rows_count FROM counters;",
+            "python": "\n    return locals()",
+        }.get(lang, "\n}")
+        prompt = f"Replace every occurrence of `{old}` with `{new}` in this {lang} code. Return the entire edited file verbatim in a single code fence. No other changes.\n```{lang}\n{code}\n```"
+        prompts.append(encode(tok, prompt, "low"))
+    return prompts, [256] * 4
+
+
 def workloads(tok):
     a, b, c, d = [
         encode(tok, prompt, "low")
@@ -212,6 +282,7 @@ def qalt(a, stats):
             def run(prompts, limits):
                 result = decoder.batch(prompts, limits)
                 stats["peak_slots"] = decoder.peak_slots
+                stats["edit_steps"] = sum(getattr(decoder, "edit_steps", ()))
                 stats["available_slots"] = len(decoder.slots)
                 pages = [getattr(slot, "paged_kv", None) for slot in decoder.slots]
                 stats["paged_kv"] = any(p is not None for p in pages)
@@ -428,7 +499,7 @@ def main():
         return
     p.add_argument("--engine", required=True, choices=["basalt", "qalt", "serial"])
     p.add_argument("--output", required=True, type=Path)
-    p.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
+    p.add_argument("--cases", nargs="+", choices=(*CASES, "edit"), default=CASES)
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--model", type=Path, default=DEFAULT)
     p.add_argument("--assistant", type=Path, default=ASSISTANT)
@@ -457,6 +528,8 @@ def main():
     tok = TextTokenizer(a.model)
     tok.template.globals["strftime_now"] = a.date.strftime
     cases = workloads(tok)
+    if "edit" in a.cases:
+        cases["edit"] = edits(tok)
     for name in a.cases:
         prompts, limits = cases[name]
         if any(len(ids) + cap + 15 > a.ctx for ids, cap in zip(prompts, limits)):

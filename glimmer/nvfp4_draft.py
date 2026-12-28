@@ -64,6 +64,58 @@ def prompt_index(ids):
     return index
 
 
+# A linear tree has the same depth/ancestor ABI as the ranked proposal tree.
+_LINEAR = np.zeros((17, 16), np.int32)
+_LINEAR[0] = np.arange(16)
+_LINEAR[1:] = np.tril(np.broadcast_to(_LINEAR[0], (16, 16)))
+_LINEAR = _LINEAR.ravel()
+_LINEAR.setflags(write=False)
+
+
+class EditSpan:
+    """Offer unchanged fenced source to the target, never append directly."""
+
+    @classmethod
+    def for_request(cls, ids, limit):
+        # Muse tokenizer: opening fence, bare fence with newline. Keep this
+        # bounded for very long agent histories and never inspect other slots.
+        if limit < 32 or len(ids) < 64:
+            return None
+        window = ids[-32768:]
+        if 1488 in window or 2223 in window:
+            return cls(window)
+        return None
+
+    def __init__(self, ids):
+        self.source = "".join(map(chr, ids))
+        self.resume = 0
+        self.expected = 0
+
+    def propose(self, out):
+        n = len(out)
+        if n < max(8, self.resume):
+            return None
+        tail = "".join(map(chr, out[-32:]))
+        # After a full hit, try the same occurrence before a suffix search.
+        src = self.source
+        end = self.expected
+        if end < 8 or not src.startswith(tail[-8:], end - 8):
+            for size in (32, 16, 8):
+                if len(tail) < size:
+                    continue
+                pos = src.rfind(tail[-size:], 0, -15)
+                if pos >= 0:
+                    end = pos + size
+                    break
+            else:
+                return None
+        if end + 15 > len(src):
+            return None
+        self.expected = end + 16
+        self.resume = n + 5
+        return [out[-1], *map(ord, src[end : end + 15])], _LINEAR, None
+
+
 class PromptLookup:
     """Request-local token matching for prompts beyond the assistant window."""
 

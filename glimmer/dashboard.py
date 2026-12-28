@@ -200,6 +200,7 @@ class GlimmerTelemetry(Telemetry):
     def __init__(self, runtime, model, weights, history=None):
         self.init_monitor(True, runtime.idle / 60)
         self.lock = threading.RLock()
+        self.runtime = runtime
         self.performance = Performance(model, history)
         self.turns = self.performance.turns
         self.device_index = getattr(runtime, "device", 0)
@@ -223,6 +224,24 @@ class GlimmerTelemetry(Telemetry):
         with self.lock:
             data = super().snapshot()
             data["cumulative"] = self.performance.summary()
+            data["usage"] = self.performance.usage.snapshot()
+            # Copy CPU counters only. No device queries, requests or generated text.
+            pair = getattr(getattr(self.runtime, "engine", None), "pair_decoder", None)
+            now = time.perf_counter()
+            data["lanes"] = [
+                {
+                    "slot": i + 1,
+                    "input": row[0],
+                    "output": row[1],
+                    "lookup": row[2],
+                    "cached": row[3],
+                    "decode": (row[1] - 1) / (now - row[4])
+                    if row[1] > 1 and row[4] and now > row[4]
+                    else None,
+                }
+                for i, row in enumerate(list(getattr(pair, "live_lanes", ())))
+                if row is not None
+            ]
             revision = str(self.turns[-1]["ts"]) if self.turns else "empty"
             data["revision"] = revision
             if query == "since=" + revision:
@@ -259,6 +278,14 @@ class Dashboard:
             raise
         self.port = self.servers[0].server_port
 
+    def show_usage_tray(self):
+        try:
+            from src.tray import UsageTray
+
+            UsageTray(self).run()
+        except (ImportError, ValueError, RuntimeError, OSError) as exc:
+            print(f"Usage tray unavailable ({type(exc).__name__}).", file=sys.stderr)
+
     def start(self):
         def check_identity():
             while not self.stop.is_set():
@@ -281,6 +308,8 @@ class Dashboard:
         ).start()
         for http in self.servers:
             threading.Thread(target=http.serve_forever, daemon=True).start()
+        if sys.platform == "win32" and os.environ.get("QALT_USAGE_TRAY") == "1":
+            threading.Thread(target=self.show_usage_tray, daemon=True).start()
         print(f"QALT dashboard http://127.0.0.1:{self.port}/", flush=True)
 
     def close(self):
@@ -365,10 +394,13 @@ class Dashboard:
             "spec_steps": steps,
             "spec_tok_per_step": (stats["generated"] - 1) / steps if steps else None,
             "acceptance_pct": 100 * accepted / proposed if proposed else None,
+            "batch_size": stats.get("batch_size", 1),
             "lookup_steps": stats["lookup_steps"],
             "fused_steps": stats["fused_steps"],
             "verify_widths": {
-                str(w): stats.get("verify_widths", {}).get(w, 0) for w in (16, 12, 8)
+                str(w): stats.get("verify_widths", {}).get(w, 0)
+                for w in (16, 12, 8, 4)
+                if w != 4 or stats.get("verify_widths", {}).get(w)
             },
         }
         with t.lock:
@@ -487,6 +519,7 @@ class Web:
             "/api/model/load",
             "/api/model/unload",
             "/api/config",
+            "/api/windows-login",
             "/api/reset-kv",
         )
     )
@@ -535,13 +568,28 @@ class Web:
         origins = self.headers.get_all("Origin", [])
         return origins == [origin] if self.command == "POST" or origins else True
 
+    def windows_login(self, payload=None):
+        if self.server.server_port != self.server.dashboard.port:
+            return self.reply(403, {"error": "Local dashboard only"})
+        from .windows_login import configure
+
+        try:
+            status = configure(payload)
+        except ValueError:
+            return self.reply(400, {"error": "Invalid startup options"})
+        except OSError:
+            return self.reply(409, {"error": "Check the Windows startup entry"})
+        return self.reply(200, status)
+
     def do_GET(self):
         if not self.allowed():
             return self.reply(403, {"error": "Dashboard access denied"})
         path, _, query = self.path.partition("?")
+        if path == "/api/windows-login":
+            return self.windows_login()
         if path == "/api/status":
             return self.reply(200, self.server.dashboard.telemetry.snapshot(query))
-        if path not in ("/", "/chat", "/benchmark"):
+        if path not in ("/", "/chat", "/benchmark", "/flow"):
             return self.reply(404, {"error": "Unknown route"})
         if path == "/benchmark":
             from .speedcheck import PROMPTS
@@ -551,6 +599,7 @@ class Web:
                 "__QALT_PROMPTS__", json.dumps(PROMPTS).replace("<", "\\u003c")
             )
         else:
+            # One console, one telemetry poller, including old /flow bookmarks.
             document = (SRC / "chat.html").read_text(encoding="utf-8")
         raw = document.replace("<script>", f'<script nonce="{self.nonce}">').encode()
         self.send_response(200)
@@ -608,4 +657,6 @@ class Web:
                 raise ValueError
         except (ValueError, TypeError, RecursionError):
             return self.reply(400, {"error": "Invalid dashboard request"})
+        if self.path == "/api/windows-login":
+            return self.windows_login(payload)
         self.server.dashboard.submit(self, payload)

@@ -181,3 +181,11 @@ All exchanges use pinned host buffers. The stream producing the input forks the 
 ## Attribution
 
 The INT4 multiply in [planes.cu](planes.cu) and the probability model in [selector.inc](selector.inc) adapt [Glimmer Turbo 7d71493](https://github.com/NevermindNilas/glimmer-turbo/tree/7d7149360e64ade0dd919fd7e1ec465db81f83af). Both files include the upstream MIT notice. The implementation reads the QALT scale and offset tensors directly and runs without a llama.cpp server or GGUF conversion. Model weights and their licenses are separate.
+
+### Token usage and live activity
+
+Open [Token usage](http://127.0.0.1:8089/#usage) on the dashboard to compare today, the last seven local calendar days, and all recorded requests. Local throughput includes the full input and generated output. Reused input is the subset of prompt tokens served from cache, counted once. Optional USD rates per million fresh input, cached input, and output tokens stay in this browser. The API equivalent is an estimate. Actual paid API usage and savings are unknown.
+
+With `--dashboard-history PATH`, the server keeps daily counts in `PATH.usage.json` without prompts or responses. Unloading the model resets speed measurements and retains these totals. Without a history path, the counters last until the server exits. On Windows, set `QALT_USAGE_TRAY=1` before launching the server to enable a read-only notification icon. Click it to open the usage view.
+
+The flow panel shows active counters or the last completed request. Its bar splits tokens into reused input, fresh input, and output. The layer diagram is a static architecture reference. The engine does not report per-layer timing.

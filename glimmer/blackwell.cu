@@ -697,8 +697,8 @@ extern "C" __global__ void rmsdraft(const void* x, const float* weight, u16* y, 
 
 __device__ __forceinline__ void draft_kv_row(const u16* raw, u16* q, u16* kv, const float* qw,
                                             const float* kw, const float2* trig, const int* start,
-                                            int cap, int commit) {
-    int r = blockIdx.y, h = blockIdx.x, d = threadIdx.x;
+                                            int cap, int commit, int base=0) {
+    int r = blockIdx.y-base, h = blockIdx.x, d = threadIdx.x;
     int pos = *start+r+(commit ? commit-1 : 0), heads = commit ? 8 : 40;
     bool isq = !commit && h < 32;
     const u16* src = raw + (r*(heads+8)+h)*128;
@@ -724,6 +724,27 @@ extern "C" __global__ void draftkv(const u16* raw, u16* q, u16* kv, const float*
                                     const float* kw, const float2* trig, const int* start,
                                     int cap, int commit) {
     draft_kv_row(raw,q,kv,qw,kw,trig,start,cap,commit);
+}
+
+// Independent rings share a launch, never positions or acceptance counts.
+struct DraftLanes {
+    u16* kv[4];
+    const int* start[4];
+    const int* count[4];
+    int cap[4], base[4], width[4];
+};
+extern "C" __global__ void draftkv_lanes(const u16* raw, u16* q, const float* qw,
+        const float* kw, const float2* trig, const __grid_constant__ DraftLanes lanes) {
+    int k=blockIdx.y/4, base=lanes.base[k];
+    draft_kv_row(raw+base*6144,q+base*4096,lanes.kv[k],qw,kw,trig,
+                 lanes.start[k],lanes.cap[k],0,base);
+}
+extern "C" __global__ void commit_lanes(const u16* raw, const float* kw,
+        const float2* trig, const __grid_constant__ DraftLanes lanes) {
+    int k=blockIdx.y/4, base=lanes.base[k];
+    if (int(blockIdx.y)-base >= *lanes.count[k]) return;
+    draft_kv_row(raw+base*2048,nullptr,lanes.kv[k],nullptr,kw,trig,
+                 lanes.start[k],lanes.cap[k],1,base);
 }
 
 // The projection uses a fixed 16-row MMA tile. Only the accepted prefix
@@ -1534,6 +1555,7 @@ __device__ __forceinline__ void stripes(const unsigned* q,const u8* kv,float* tm
                                     const int* tree=nullptr,const int* keep=nullptr,int row_base=0) {
     int lane=threadIdx.x%32, g=lane/4,t=lane%4;
     int h=blockIdx.x, r0=blockIdx.y*16, part=blockIdx.z*4+threadIdx.x/32;
+    if constexpr(Draft) r0-=row_base;
     int beg=*start+r0, end=min(*start+rows,beg+16);
     if constexpr(Grouped) {
         r0=(Share ? blockIdx.y*4+threadIdx.x/32 : blockIdx.y) - row_base;
@@ -1721,6 +1743,13 @@ __device__ __forceinline__ void stripes(const unsigned* q,const u8* kv,float* tm
 STRIPES(local16,true,false)
 STRIPES(global16,false,false)
 STRIPES(draft16,true,true)
+extern "C" __global__ void draft16_lanes(const unsigned* q, float* tmp,
+        const __grid_constant__ DraftLanes lanes) {
+    int k=blockIdx.y, base=lanes.base[k];
+    if (k*4!=base) return;
+    stripes<true,true>(q+base*2048,(const u8*)lanes.kv[k],tmp+base*32*16*132,
+        lanes.start[k],lanes.cap[k],lanes.width[k],16,nullptr,nullptr,k*16);
+}
 #define GROUPED(NAME,L) extern "C" __global__ void NAME(const unsigned* q,const u8* kv,float* tmp,const int* start,int cap,int rows,int splits,const int* tree){stripes<L,false,true>(q,kv,tmp,start,cap,rows,splits,tree);}
 GROUPED(grouped_local,true)
 GROUPED(grouped_global,false)

@@ -1676,6 +1676,11 @@ class Engine:
             and self.draft.excluded.isdisjoint(prompt)
             and out[0] not in self.draft.excluded
         )
+        edit = None
+        if fused and self.prompt_lookup and sampling is None and draft_mode != "off":
+            from .nvfp4_draft import EditSpan
+
+            edit = EditSpan.for_request(prompt, limit)
         copy_tree = (
             fused
             and self.prompt_lookup
@@ -1754,8 +1759,11 @@ class Engine:
                     lookup = PromptLookup(prompt)
                 if fused:
                     on_device = native_head and not copy_tree and lookup is None
-                    candidate = tail = None
-                    if copy_tree:
+                    tail = None
+                    candidate = edit.propose(out) if edit else None
+                    if candidate is not None:
+                        lookup_steps += 1
+                    elif copy_tree:
                         # Pass exactly 16 committed IDs before the anchor.
                         tail = out[-17:-1]
                         if len(tail) < 16:
@@ -1770,7 +1778,7 @@ class Engine:
                     )
                     width = (
                         verify_width(pos, limit - len(out), recent)
-                        if options.adaptive
+                        if options.adaptive and candidate is None
                         else 16
                     )
                     widths[width] += 1

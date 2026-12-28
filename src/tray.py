@@ -1,19 +1,23 @@
 """Windowless Windows notification-area controller for the local QALT server."""
 import ctypes as c
-from ctypes import wintypes as w
 import json
 import math
 import os
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import time
 import traceback
-from urllib.error import HTTPError
-from urllib.request import build_opener, ProxyHandler, Request
 import webbrowser
-import qalt_config
+from ctypes import wintypes as w
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+
+if __package__:
+    from . import qalt_config
+else:
+    import qalt_config
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -110,7 +114,7 @@ def toggle_startup(path):
                QALT_ROOT=str(ROOT), QALT_ICON=str(ICON))
     result = subprocess.run([WSCRIPT.parent / "WindowsPowerShell/v1.0/powershell.exe",
                              "-NoProfile", "-NonInteractive", "-Command", script],
-                            env=env, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=15)
+                            env=env, check=False, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=15)
     if result.returncode:
         raise RuntimeError(result.stderr.decode(errors="replace")[:400])
 
@@ -209,9 +213,12 @@ class Tray:
             checked(shell.Shell_NotifyIconW(NIM_ADD, c.byref(self.nid)))
         return True
 
+    def menu(self):
+        return popup(self.engine)
+
     def select(self):
         self.refresh()
-        menu = popup(self.engine)
+        menu = self.menu()
         try:
             pos = w.POINT()
             checked(user.GetCursorPos(c.byref(pos)))
@@ -259,8 +266,8 @@ class Tray:
                     self.check()
             else:
                 return user.DefWindowProcW(hwnd, msg, wp, lp)
-        except Exception as exc:
-            if self.test or self.child.poll() is not None:
+        except Exception as exc:  # noqa: BLE001 - exceptions cannot cross a Win32 callback
+            if self.test or self.child is None or self.child.poll() is not None:
                 self.failure = exc
                 user.PostQuitMessage(1)
             else:
@@ -311,6 +318,51 @@ class Tray:
             user.DestroyWindow(self.hwnd)
 
 
+class UsageTray(Tray):
+    """A read-only Glimmer indicator. Never launch or take ownership of a server."""
+
+    def __init__(self, board):
+        super().__init__(None, False)
+        self.board = board
+        self.address = f"http://127.0.0.1:{board.port}/"
+
+    def refresh(self):
+        if self.board.stop.is_set():
+            self.execute(EXIT)
+            return
+        telemetry = self.board.telemetry
+        with telemetry.lock:
+            summary = telemetry.performance.usage.snapshot()
+            state = telemetry.engine.get("state", "")
+        total = summary["total"]
+        today = list(summary["days"].values())[-1]
+        self.lines = (
+            f"QALT · {state}",
+            f"오늘 입력 절약 {today['cached']:,} 토큰",
+            f"누적 입력 절약 {total['cached']:,} 토큰",
+            f"로컬 처리 {total['prompt'] + total['output']:,} 토큰",
+        )
+        self.nid.tip = "\n".join(self.lines)[:127]
+        self.notify()
+
+    def menu(self):
+        menu = checked(user.CreatePopupMenu())
+        for line in self.lines:
+            checked(user.AppendMenuW(menu, 1, 0, line))
+        checked(user.AppendMenuW(menu, 0x800, 0, None))
+        checked(user.AppendMenuW(menu, 0, OPEN, "토큰 통계 열기"))
+        checked(user.AppendMenuW(menu, 0, LOGS, "QALT 콘솔 열기"))
+        checked(user.AppendMenuW(menu, 0, EXIT, "아이콘만 숨기기"))
+        return menu
+
+    def execute(self, command):
+        if command == EXIT:
+            user.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
+        elif command in (OPEN, LOGS) and time.monotonic() - self.last_open > user.GetDoubleClickTime()/1000:
+            self.last_open = time.monotonic()
+            webbrowser.open(self.address + ("#usage" if command == OPEN else ""))
+
+
 def main(test):
     handle = checked(kernel.CreateMutexW(None, False, MUTEX))
     try:
@@ -338,7 +390,7 @@ if __name__ == "__main__":
     testing = "--self-test" in sys.argv
     try:
         main(testing)
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - pythonw has no stderr for launch errors
         if not testing:
             user.MessageBoxW(None, str(error), "QALT", 0x10)
         elif sys.stderr:

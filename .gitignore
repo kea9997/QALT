@@ -41,6 +41,7 @@
 !/src/*.hpp
 !/src/chat.html
 !/src/speed.html
+!/src/flow.html
 !/src/CMakeLists.txt
 !/src/LICENSE-ggml.txt
 !/src/qwen_rank.txt
@@ -117,6 +118,7 @@ __pycache__/
 *.safetensors
 *.pt
 *.ico
+!/src/qalt.ico
 /eagle/*.json
 
 !/nano/start.sh
@@ -135,6 +137,9 @@ __pycache__/
 !/docs/results.js
 !/docs/nano-256k.json
 !/docs/glimmer-2.1.jsonl
+!/docs/glimmer-2.6-*.jsonl
+!/docs/assets/flow.png
+!/docs/Glimmer-2.6.md
 !/docs/glimmer-100.csv
 !/docs/glimmer-v170.csv
 !/docs/glimmer-v180.csv

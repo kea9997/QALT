@@ -4,6 +4,7 @@ import json
 import os
 import sys
 from collections import deque
+from datetime import date, timedelta
 from pathlib import Path
 
 LIMIT = 100
@@ -30,6 +31,7 @@ FIELDS = frozenset(
         "spec_steps",
         "spec_tok_per_step",
         "acceptance_pct",
+        "batch_size",
         "lookup_steps",
         "fused_steps",
         "verify_widths",
@@ -37,11 +39,88 @@ FIELDS = frozenset(
 )
 
 
+class TokenUsage:
+    """Keep daily counters independent of the model-load speed history."""
+
+    fields = ("count", "prompt", "cached", "output")
+
+    def __init__(self, model, history):
+        self.model = model
+        self.path = history.with_name(history.name + ".usage.json") if history else None
+        self.days = {}
+        self.dirty = False
+        if not self.path:
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            days = data["days"]
+            if (
+                data["version"] != 1
+                or data["model"] != model
+                or not isinstance(days, dict)
+            ):
+                raise ValueError
+            for key, row in days.items():
+                if (
+                    date.fromisoformat(key).isoformat() != key
+                    or not isinstance(row, dict)
+                    or set(row) != set(self.fields)
+                    or not all(type(n) is int and n >= 0 for n in row.values())
+                    or row["cached"] > row["prompt"]
+                ):
+                    raise ValueError
+            self.days = days
+        except FileNotFoundError:
+            pass
+        except (KeyError, TypeError, ValueError, OSError, RecursionError):
+            self.path = None
+            print("Token history unavailable. Using memory only.", file=sys.stderr)
+
+    def add(self, row):
+        day = date.fromtimestamp(row["ts"]).isoformat()
+        bucket = self.days.setdefault(day, dict.fromkeys(self.fields, 0))
+        bucket["count"] += 1
+        bucket["prompt"] += row["prompt_tokens"]
+        bucket["cached"] += row["cached_tokens"]
+        bucket["output"] += row["completion_tokens"]
+        self.dirty = bool(self.path)
+
+    def snapshot(self):
+        today = date.today()
+        week = {}
+        for offset in range(6, -1, -1):
+            key = (today - timedelta(days=offset)).isoformat()
+            week[key] = dict(self.days.get(key, dict.fromkeys(self.fields, 0)))
+        return {
+            "persistent": bool(self.path),
+            "since": min(self.days, default=None),
+            "days": week,
+            "total": {k: sum(r[k] for r in self.days.values()) for k in self.fields},
+        }
+
+    def flush(self):
+        if not self.path or not self.dirty:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temp = self.path.with_name(self.path.name + f".{os.getpid()}.tmp")
+            temp.write_text(
+                json.dumps({"version": 1, "model": self.model, "days": self.days}),
+                encoding="utf-8",
+            )
+            temp.replace(self.path)
+            self.dirty = False
+        except OSError:
+            self.path = None
+            print("Unable to save token history. Using memory only.", file=sys.stderr)
+
+
 class Performance:
     def __init__(self, model, path=None):
         self.model = model
         self.path = Path(path) if path else None
         self.dirty = False
+        self.usage = TokenUsage(model, self.path)
         self.turns = deque(maxlen=LIMIT)
         self.totals = {
             "count": 0,
@@ -112,6 +191,7 @@ class Performance:
                 t[stage + "_tokens"] += count
                 t[stage + "_s"] += elapsed
         self.turns.append(row)
+        self.usage.add(row)
         self.dirty = bool(self.path)
 
     def summary(self):
@@ -128,6 +208,7 @@ class Performance:
 
     def flush(self):
         # Called on the engine owner thread after the response has been sent.
+        self.usage.flush()
         if not self.dirty:
             return
         try:

@@ -271,7 +271,7 @@ def try_pair(server, jobs, api):
             "accepted": pair.accepted[i],
             "steps": pair.steps[i],
             "verify_widths": pair.widths[i],
-            "lookup_steps": 0,
+            "lookup_steps": pair.edit_steps[i] if hasattr(pair, "edit_steps") else 0,
             "fused_steps": pair.steps[i],
         }
         try:
@@ -424,6 +424,8 @@ def try_pair(server, jobs, api):
         for i in range(nslots):
             fail(i, exc)
     finally:
+        if hasattr(pair, "live_lanes"):
+            pair.live_lanes = []
         for job in jobs:
             if job is not None and not job[2].done():
                 job[2].set_exception(RuntimeError("Batch aborted"))

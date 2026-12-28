@@ -26,6 +26,48 @@ def row(ts, count, seconds):
 
 
 class PerformanceTests(unittest.TestCase):
+    def test_usage_survives_speed_reset(self):
+        from datetime import date, datetime, time, timedelta
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "test.json"
+            perf = Performance("test", path)
+            for offset in (8, 6, 1, 0, 0):
+                ts = datetime.combine(date.today() - timedelta(days=offset), time(12))
+                perf.add(row(ts.timestamp(), 20, 1))
+            perf.reset()
+            fresh = Performance("test", path)
+            summary = fresh.usage.snapshot()
+            self.assertTrue(summary["persistent"])
+            self.assertEqual(fresh.summary()["count"], 0)
+            self.assertEqual(
+                summary["total"],
+                {"count": 5, "prompt": 5100, "cached": 5000, "output": 105},
+            )
+            self.assertEqual(len(summary["days"]), 7)
+            self.assertEqual(sum(r["count"] for r in summary["days"].values()), 4)
+            self.assertEqual(summary["days"][date.today().isoformat()]["count"], 2)
+            self.assertNotIn("should never", fresh.usage.path.read_text())
+            self.assertNotIn("source", fresh.usage.path.read_text())
+            fresh.flush()
+            self.assertEqual(Performance("test", path).usage.snapshot(), summary)
+
+    def test_usage_preserves_unrecognized_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "test.json"
+            usage = path.with_name("test.json.usage.json")
+            for raw in (
+                "invalid",
+                '{"version":1,"model":"other","days":{}}',
+                '{"version":1,"model":"test","days":{"2026-12-12":{"content":"x"}}}',
+            ):
+                usage.write_text(raw)
+                perf = Performance("test", path)
+                perf.add(row(1, 10, 1))
+                perf.flush()
+                self.assertFalse(perf.usage.snapshot()["persistent"])
+                self.assertEqual(usage.read_text(), raw)
+
     def test_weighting(self):
         s = Performance("test")
         self.assertIsNone(s.summary()["decode_tok_s"])

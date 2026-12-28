@@ -14,13 +14,13 @@ from .nvfp4 import (
     DECODE_SPLITS,
     STOP,
     AnswerBudget,
-    D,
     P,
     PhraseLoopGuard,
     RepeatTokenGuard,
     at,
     max_repeat_token_limit,
 )
+from .nvfp4_draft import EditSpan
 from .sm120 import Z, check
 
 
@@ -99,6 +99,37 @@ class DecodeLanes(C.Structure):
         return lanes
 
 
+class DraftLanes(C.Structure):
+    """Four descriptors per tile. An eight-row lane occupies two groups."""
+
+    _fields_ = [
+        ("kv", P * 4),
+        ("start", P * 4),
+        ("count", P * 4),
+        ("cap", C.c_int * 4),
+        ("base", C.c_int * 4),
+        ("width", C.c_int * 4),
+    ]
+
+    @classmethod
+    def for_layer(cls, views, index):
+        lanes = cls()
+        base = 0
+        for view, width, _ in views:
+            layer = view.draft.layers[index]
+            for k in range(base // 4, (base + width) // 4):
+                lanes.kv[k] = layer.cache
+                lanes.start[k] = view.start
+                lanes.count[k] = at(view.path, 16 * 4)
+                lanes.cap[k] = layer.cap
+                lanes.base[k] = base
+                lanes.width[k] = width
+            base += width
+        if base != 16:
+            raise ValueError("Expected 16 draft rows")
+        return lanes
+
+
 class PairDecoder:
     def __init__(self, engine, max_slots=2):
         a = engine
@@ -117,7 +148,6 @@ class PairDecoder:
             raise ValueError("NVFP4 supports two to four running slots")
         self.max_slots = max_slots if a.paged_kv is not None else 2
         self.slots = (a,)
-        self.head_input = a.g.alloc(16 * D * 2)
         self.accept_path = a.g.alloc(17 * 4)
         self.peak_slots = 0
         self.active_slots = 0
@@ -293,23 +323,22 @@ class PairDecoder:
     def draft_attention(self, layer):
         """Each DFlash proposal sees just its own anchor, masks and history."""
         a = self.slots[0]
-        for (view, width, _), (_, offset, _) in zip(self.views, self.layout):
-            draft = view.draft.layers[layer]
-            a.g.launch(
-                "draftkv",
-                (40, width, 1),
-                64,
-                at(a.z, offset * 6144 * 2),
-                view.q,
-                draft.cache,
-                draft.qn,
-                draft.kn,
-                view.trig,
-                view.start,
-                draft.cap,
-                0,
-            )
-            view.attention(width, draft, True)
+        lanes = DraftLanes.for_layer(self.views, layer)
+        weights = a.draft.layers[layer]
+        launch = a.g.launch
+        launch(
+            "draftkv_lanes",
+            (40, 16, 1),
+            64,
+            a.z,
+            a.q,
+            weights.qn,
+            weights.kn,
+            a.trig,
+            lanes,
+        )
+        launch("draft16_lanes", (32, 4, 4), 128, a.q, a.attn, lanes)
+        launch("merge16", 32 * 16, 128, a.attn, P(), a.a, 16, P())
 
     def pack_ids(self):
         a = self.slots[0]
@@ -340,24 +369,9 @@ class PairDecoder:
                 g.upload(e.sample_cfg_host, e.sample_cfg)
                 g.upload(e.sample_recent_host, e.sample_recent)
             g.upload(d.ids, e.start)
-            if len(self.layout) == 2:
-                d.hidden_rows(fused_mlp=True)
-                check(
-                    g.d.cuMemcpyDtoDAsync_v2(
-                        at(self.head_input, offset * D * 2),
-                        e.x,
-                        Z(width * D * 2),
-                        g.stream,
-                    )
-                )
-        if len(self.layout) > 2:
-            # Only proposals change. The target still verifies each selected
-            # token with full attention and the original per-request sampler.
-            self.pack_ids()
-            a.draft.hidden_rows(fused_mlp=True, batch=self)
-            a.draft.project_head(a.x, True, self.compact)
-        else:
-            a.draft.project_head(self.head_input, True, self.compact)
+        self.pack_ids()
+        a.draft.hidden_rows(fused_mlp=True, batch=self)
+        a.draft.project_head(a.x, True, self.compact)
         for view, _, _ in self.views:
             view.q = a.q
         for i, offset, width in self.layout:
@@ -404,21 +418,8 @@ class PairDecoder:
         g.launch("rmsdraft", 16, 256, a.y, a.draft.hidden, a.x, 0)
         for layer, weights in enumerate(a.draft.layers):
             weights.kv(a.x, a.z, 16)
-            for index, offset, width in self.layout:
-                e = self.slots[index]
-                cache = e.draft.layers[layer]
-                g.launch(
-                    "commit_kv",
-                    (8, width, 1),
-                    64,
-                    at(a.z, offset * 2048 * 2),
-                    cache.cache,
-                    weights.kn,
-                    e.trig,
-                    e.start,
-                    cache.cap,
-                    at(e.path, 16 * 4),
-                )
+            lanes = DraftLanes.for_layer(self.views, layer)
+            g.launch("commit_lanes", (8, 16, 1), 64, a.z, weights.kn, a.trig, lanes)
         for index, offset, width in self.layout:
             e = self.slots[index]
             d = e.draft
@@ -556,6 +557,9 @@ class PairDecoder:
         compact = [False] * nslots
         publish = [False] * nslots
         quick = [False] * nslots
+        edits = [None] * nslots
+        self.edit_steps = [0] * nslots
+        self.live_lanes = [None] * nslots
 
         def back(i, pos):
             arena = getattr(self.slots[i], "paged_kv", None)
@@ -612,6 +616,13 @@ class PairDecoder:
                     break
             if width:
                 self.accepted[i] += len(out[i]) - before - 1
+            self.live_lanes[i] = (
+                len(prompts[i]),
+                len(out[i]),
+                self.edit_steps[i],
+                self.cached[i],
+                start + first[i],
+            )
             if emit:
                 emit(i, out[i])
             if end[i] is None and stop_when[i] is not None and stop_when[i](out[i]):
@@ -624,7 +635,11 @@ class PairDecoder:
                 if on_finish:
                     on_finish(i, out[i], first[i], end[i])
 
+            if end[i] is not None:
+                self.live_lanes[i] = None
+
         def reject(i, exc):
+            self.live_lanes[i] = None
             self.errors[i] = exc
             if publish[i]:
                 self.slots[i]._clear_active()
@@ -638,16 +653,19 @@ class PairDecoder:
                 lane.draft.begin_tree(remaining)
             return [token]
 
-        def advance(i):
+        def advance(i, candidate=None):
             # A full-width decode fits between two prompt chunks. No replay
             # may nest inside graph capture or an unconsumed paired packet.
             e = self.slots[i]
             pos = len(prompts[i]) + len(out[i]) - 1
             back(i, pos)
             try:
+                if candidate is not None:
+                    self.edit_steps[i] += 1
                 tokens = e.draft.verify_tree(
                     pos,
                     out[i][-1],
+                    candidate=candidate,
                     options=e.decode_options,
                     compact=compact[i],
                     sampling=sampling[i],
@@ -683,6 +701,15 @@ class PairDecoder:
                 e.select_session(req.session)
             publish[i] = bool(req.session) or (reuse_primary and i == 0 and original)
             quick[i] = bool(req.tools) or limit <= 64
+            self.edit_steps[i] = 0
+            self.live_lanes[i] = (len(ids), 0, 0, None, None)
+            edits[i] = (
+                EditSpan.for_request(ids, limit)
+                if getattr(e, "prompt_lookup", False)
+                and req.sampling is None
+                and not req.tools
+                else None
+            )
             prompts[i], limits[i], sampling[i], stop_when[i] = (
                 ids,
                 limit,
@@ -821,6 +848,18 @@ class PairDecoder:
             active = [i for i in range(nslots) if end[i] is None]
             self.active_slots = len(active)
             self.peak_slots = max(self.peak_slots, len(active))
+            # Give each matching lane one full-width target pass per round.
+            # Keep unmatched lanes in their usual packed group, without
+            # draining an entire file ahead of a concurrent short request.
+            if any(edits):
+                rest = []
+                for i in active:
+                    candidate = edits[i].propose(out[i]) if edits[i] else None
+                    if candidate is None:
+                        rest.append(i)
+                    else:
+                        advance(i, candidate)
+                active = rest
             if len(active) < 2:
                 if active:
                     advance(active[0])

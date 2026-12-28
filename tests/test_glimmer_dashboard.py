@@ -138,6 +138,99 @@ class DashboardTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_windows_login_shortcuts(self):
+        import tempfile
+        from pathlib import Path
+
+        from glimmer import windows_login
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.lnk"
+            with (
+                patch.object(
+                    windows_login, "profile", return_value=(path, (b"standby", b"load"))
+                ),
+                patch.object(windows_login, "disabled_by_windows", return_value=False),
+            ):
+                self.assertFalse(windows_login.configure()["enabled"])
+                for preload, expected in ((True, b"load"), (False, b"standby")):
+                    settings = {"enabled": True, "preload": preload}
+                    self.assertEqual(
+                        windows_login.configure(settings)["preload"], preload
+                    )
+                    self.assertEqual(path.read_bytes(), expected)
+                windows_login.configure({"enabled": False, "preload": False})
+                self.assertFalse(path.exists())
+                path.write_bytes(b"another program")
+                with self.assertRaises(OSError):
+                    windows_login.configure({"enabled": False, "preload": False})
+                self.assertEqual(path.read_bytes(), b"another program")
+
+    def test_windows_login_local_only(self):
+        path = "/api/windows-login"
+        options = {"enabled": True, "preload": True}
+        auth = {"Origin": self.origin}
+        remote = {**self.remote, "Origin": "https://test-node.example"}
+        with patch("glimmer.windows_login.configure", return_value=options) as backend:
+            self.assertEqual(self.request(path, options)[0], 403)
+            self.assertEqual(self.request(path, headers=remote, listener=1)[0], 403)
+            self.assertEqual(self.request(path, options, remote, listener=1)[0], 403)
+            backend.assert_not_called()
+            self.assertEqual(self.request(path)[0], 200)
+            backend.assert_called_once_with(None)
+            self.assertEqual(self.request(path, options, auth)[0], 200)
+            backend.assert_called_with(options)
+        for bad in (
+            {"enabled": False, "preload": True},
+            {"enabled": True, "preload": 1},
+            {"enabled": "true", "preload": True},
+            {**options, "command": "untrusted"},
+            {},
+        ):
+            self.assertEqual(self.request(path, bad, auth)[0], 400)
+
+    def test_flow_dashboard_and_lane_privacy(self):
+        code, html = self.request("/flow")
+        self.assertEqual(code, 200)
+        self.assertIn('<script nonce="', html)
+        self.assertEqual(html.count("fetch('/api/status"), 1)
+        self.assertIn('id="glimmerMonitor"', html)
+        self.assertIn('id="usageDialog"', html)
+        self.assertIn('id="flowReading"', html)
+        self.assertNotIn("setInterval(animate", html)
+        self.assertNotIn("sequence++", html)
+        for route in ("/", "/chat"):
+            status, console = self.request(route)
+            self.assertEqual(status, 200)
+            self.assertIn('id="modelFlow"', console)
+            self.assertIn('id="send"', console)
+            self.assertEqual(console.count("fetch('/api/status"), 1)
+        for panel in (
+            "chat",
+            "input",
+            "structure",
+            "strip",
+            "nodes",
+            "speedCard",
+            "miniVitals",
+        ):
+            self.assertIn(f'id="{panel}"', html)
+        self.assertNotIn("private-test-key", html)
+        self.assertEqual(self.request("/flow", headers={"Host": "example.org"})[0], 403)
+        self.assertEqual(self.request("/flow", listener=1)[0], 403)
+        self.rt.engine = Mock(
+            pair_decoder=Mock(
+                live_lanes=[None, (120, 8, 1, 12, None), None, (50, 0, 0, None, None)]
+            )
+        )
+        rows = self.board.telemetry.snapshot()["lanes"]
+        self.assertEqual([r["slot"] for r in rows], [2, 4])
+        self.assertEqual(
+            set(rows[0]), {"slot", "input", "output", "lookup", "cached", "decode"}
+        )
+        self.rt.engine = None
+        self.assertEqual(self.board.telemetry.snapshot()["lanes"], [])
+
     def test_benchmark(self):
         status, html = self.request("/benchmark")
         self.assertEqual(status, 200)
@@ -276,6 +369,8 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(turn["acceptance_pct"], 50)
         data = json.loads(status)
         self.assertEqual(data["cumulative"]["count"], 1)
+        self.assertEqual(data["usage"]["total"]["count"], 1)
+        self.assertEqual(data["usage"]["total"]["cached"], turn["cached_tokens"])
         self.assertEqual(data["cumulative"]["decode_tok_s"], 11)
         check = json.loads(self.request("/api/status?since=" + data["revision"])[1])
         self.assertNotIn("recent_turns", check)

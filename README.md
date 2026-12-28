@@ -2,13 +2,24 @@
 
 [한국어](README_KO.md) · [日本語](docs/START_JA.md) · [简体中文](docs/START_ZH.md) · [Benchmarks](docs/GLOBAL.md#measurements) · [Advanced models](REFERENCE.md) · [MIT](LICENSE)
 
-**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** On supported NVFP4 GPUs, QALT 2.5.0 adjusts the batch size from one to four requests as the queue and available VRAM change. Use an OpenAI-compatible client or the local dashboard.
+**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** QALT 2.6.0 speeds up code edits and brings chat, concurrent requests and cache reuse into one console.
 
-[![QALT 2.0 with two RTX 3090s. Short-suite throughput at concurrency 1 and 2.](docs/assets/global.png)](docs/GLOBAL.md)
+[![QALT chat and live inference console](docs/assets/flow.png)](docs/Glimmer-2.6.md)
 
-[**Download v2.5.0**](https://github.com/kea9997/QALT/releases/download/v2.5.0/QALT-v2.5.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
+[**Download v2.6.0**](https://github.com/kea9997/QALT/releases/download/v2.6.0/QALT-v2.6.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
 
-## New in 2.5 · Faster follow-ups and concurrent chats
+## 2.6 · Faster code edits and token accounting
+
+On supported NVFP4 GPUs, QALT proposes spans from the source code and verifies them with the target model. Two to four concurrent requests share independent draft operations. The [unified console](docs/Glimmer-2.6.md) shows active slots, daily and lifetime token totals, and the input tokens that skipped recomputation.
+
+| RTX 5090 Laptop · up to four slots | Basalt 0.11.0 | QALT 2.5 | QALT 2.6 |
+| --- | ---: | ---: | ---: |
+| Sparse code edits | 364.44 | 306.31 | **375.17 tok/s** |
+| All 18 requests | 151.85 | 157.46 | **162.83 tok/s** |
+
+Median queue throughput over three timed passes after warm-up, including queueing and prefill. Relative to 2.5, throughput rose **22.48%** on edits and **3.41%** overall. Equal and uneven batches were slightly slower. A [separate API run](docs/glimmer-2.6-api100.jsonl) produced 100/100 visible answers with natural stops and passed all 19 exact checks. [Benchmark conditions and limitations](docs/Glimmer-2.6.md)
+
+## 2.5 · Faster follow-ups and concurrent chats
 
 Send a stable `X-QALT-Session` header for each conversation to reuse its prompt cache across tool calls. QALT checks typed tool arguments before streaming them. On supported SM120 NVFP4 GPUs, up to four requests share the attention kernels while keeping separate KV state. [Client setup and limits](docs/Glimmer-2.5.md#client-setup)
 
@@ -76,7 +87,7 @@ Aggregate rates include prefill and 256 generated tokens per request. Medians of
 
 ### Windows
 
-Extract the [**2.5.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.5.0/QALT-v2.5.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
+Extract the [**2.6.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.6.0/QALT-v2.6.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
 
 1. Double-click **`qalt-start.cmd`**. It checks GPU 0 and installs pinned dependencies in the local virtual environment.
 2. Review the [target model](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) and [assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) terms before confirming the 19.3 GB download. QALT verifies downloaded files. The default target is a community uncensored variant.

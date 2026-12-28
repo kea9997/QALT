@@ -57,6 +57,28 @@ def fake_pair(nslots=2):
     return pair
 
 
+class EditTests(unittest.TestCase):
+    def test_fenced_source_only_and_no_cross_request_state(self):
+        from glimmer.nvfp4_draft import EditSpan
+
+        source = list(range(100))
+        self.assertIsNone(EditSpan.for_request(source, 200))
+        self.assertIsNone(EditSpan.for_request([1488] + source, 12))
+        a = EditSpan.for_request([1488] + source, 100)
+        b = EditSpan.for_request([2223] + source[::-1], 100)
+        self.assertIsNone(b.propose(source[:12]))
+        self.assertIsNone(a.propose(source[:7]))
+        batch, layout, _ = a.propose(source[:12])
+        self.assertEqual(batch, source[11:27])
+        self.assertEqual(layout[:16].tolist(), list(range(16)))
+        for i in range(16):
+            start = 16 + 16 * i
+            self.assertEqual(layout[start : start + i + 1].tolist(), list(range(i + 1)))
+        self.assertIsNone(a.propose(source[:12] + [1000]))
+        self.assertEqual(a.propose(source[:28])[0], source[27:43])
+        self.assertIsNone(a.propose(source[-10:]))
+
+
 class PairTests(unittest.TestCase):
     def test_short_head_start_is_bounded_and_preserves_physical_order(self):
         all_slots = [0, 1, 2, 3]

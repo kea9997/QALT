@@ -1151,6 +1151,86 @@ class Blackwell(unittest.TestCase):
         result = fp(g.get(dst, (16, 4096), np.uint16))
         self.assertLess(np.linalg.norm(result - ref) / np.linalg.norm(ref), 0.004)
 
+    def test_packed_draft_matches_separate_lanes(self):
+        from types import SimpleNamespace as NS
+
+        from glimmer.pair_decode import DraftLanes, at
+
+        g = self.g
+        rng = np.random.default_rng(926)
+        raw = g.put(bf(rng.normal(size=(16, 6144))))
+        trig = g.put(rng.normal(size=(4096, 64, 2)).astype(np.float32))
+        gain = g.put(np.ones(128, np.float32))
+        q, out, ref = [g.alloc(16 * 8192) for _ in range(3)]
+        tmp = g.alloc(16 * 32 * 132 * 4 * 16)
+        for widths in [(8, 8), (4, 8, 4), (4, 4, 4, 4)]:
+            views, rings = [], []
+            offset = 0
+            for i, width in enumerate(widths):
+                cap = 2048
+                start = g.put(np.array([[1, 2047, 3071, 312][i]], np.int32))
+                path = g.put(np.array([0] * 16 + [width - i], np.int32))
+                seed = bf(rng.normal(size=(cap, 2048)))
+                kv, separate = g.put(seed), g.put(seed)
+                view = NS(
+                    start=start, path=path, draft=NS(layers=[NS(cache=kv, cap=cap)])
+                )
+                views.append((view, width, False))
+                rings.append((kv, separate))
+                g.launch(
+                    "draftkv",
+                    (40, width, 1),
+                    64,
+                    at(raw, offset * 12288),
+                    q,
+                    separate,
+                    gain,
+                    gain,
+                    trig,
+                    start,
+                    cap,
+                    0,
+                )
+                g.launch(
+                    "draft16", (32, 1, 4), 128, q, separate, tmp, start, cap, width, 16
+                )
+                g.launch(
+                    "merge16",
+                    32 * width,
+                    128,
+                    tmp,
+                    P(),
+                    at(ref, offset * 8192),
+                    16,
+                    P(),
+                )
+                g.launch(
+                    "commit_kv",
+                    (8, width, 1),
+                    64,
+                    at(raw, offset * 4096),
+                    separate,
+                    gain,
+                    trig,
+                    start,
+                    cap,
+                    at(path, 64),
+                )
+                offset += width
+            lanes = DraftLanes.for_layer(views, 0)
+            g.launch("draftkv_lanes", (40, 16, 1), 64, raw, q, gain, gain, trig, lanes)
+            g.launch("draft16_lanes", (32, 4, 4), 128, q, tmp, lanes)
+            g.launch("merge16", 512, 128, tmp, P(), out, 16, P())
+            g.launch("commit_lanes", (8, 16, 1), 64, raw, gain, trig, lanes)
+            np.testing.assert_array_equal(
+                g.get(out, 65536, np.uint16), g.get(ref, 65536, np.uint16)
+            )
+            for kv, separate in rings:
+                np.testing.assert_array_equal(
+                    g.get(kv, (cap, 2048), np.uint16),
+                    g.get(separate, (cap, 2048), np.uint16),
+                )
+
     def test_parallel_greedy(self):
         g = self.g
         logits = np.random.default_rng(10).normal(size=(16, 202048)).astype(np.float32)
