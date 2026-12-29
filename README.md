@@ -2,13 +2,23 @@
 
 [한국어](README_KO.md) · [日本語](docs/START_JA.md) · [简体中文](docs/START_ZH.md) · [Benchmarks](docs/GLOBAL.md#measurements) · [Advanced models](REFERENCE.md) · [MIT](LICENSE)
 
-**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** QALT 2.8.0 adds a mobile-friendly Benchmark Center for checking answer quality and inference speed together.
+**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** QALT 2.9 reuses shared prompt prefixes, grows the RTX 3090 KV cache on demand and brings Quality 500 comparisons to TokSpeed.
 
 [![QALT chat and live inference console](docs/assets/flow.png)](docs/Glimmer-2.7.md)
 
-[**Download v2.8.0**](https://github.com/kea9997/QALT/releases/download/v2.8.0/QALT-v2.8.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
+[**Download v2.9.0**](https://github.com/kea9997/QALT/releases/download/v2.9.0/QALT-v2.9.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
 
-## 2.8 · Benchmark Center
+## 2.9 · Faster repeated prompts and TokSpeed
+
+- **Repeated context.** With an 8,192-token shared prefix, median time to first token on the three requests after warm-up fell from 2.55 to 1.09 seconds on an RTX 5090 Laptop and from 4.92 to 1.79 seconds on an RTX 3090. The first two requests can take longer.
+- **Memory.** The single-GPU SM86 INT4 worker allocated 3,120 MiB less at startup in the test configuration. Dynamic FP16 is the default. Experimental INT8 can change outputs and requires explicit opt-in. [Measurements and limits](docs/Glimmer-2.9.md)
+- **Compare on [TokSpeed](https://tokspeed.dev/#/engines).** Open Benchmark Center → TokSpeed to preview aggregates, compare matching runs, or export a card. Publishing is optional. Prompts and answers stay local. [Export guide](docs/QUALITY500.md#tokspeed-export-in-29)
+
+![TokSpeed comparison of two RTX 5090 Laptop Quick runs](docs/assets/tokspeed-en.png)
+
+One Quick run per build, both 49/50. Decode speed varies with load. QALT and TokSpeed share a developer.
+
+## Benchmark Center
 
 Open [Benchmark Center](docs/Glimmer-2.8.md) in the Glimmer console. Watch GPU power, temperature and memory during a run, inspect incorrect answers and share a PNG summary or an offline report. The console keeps benchmark traffic separate from chat statistics.
 
@@ -96,7 +106,7 @@ Aggregate rates include prefill and 256 generated tokens per request. Medians of
 
 ### Windows
 
-Extract the [**2.8.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.8.0/QALT-v2.8.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
+Extract the [**2.9.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.9.0/QALT-v2.9.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
 
 1. Double-click **`qalt-install.cmd`**. It checks GPU 0 and installs pinned dependencies in the local virtual environment.
 2. Review the [target model](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) and [assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) terms before confirming the 19.3 GB download. QALT verifies downloaded files. The default target is a community uncensored variant.

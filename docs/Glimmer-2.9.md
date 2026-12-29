@@ -1,4 +1,10 @@
-# Glimmer 2.9 development · KV memory
+# QALT 2.9.0 · KV memory and TokSpeed
+
+## Compare saved runs
+
+Select a completed Quality 500 run in Benchmark Center and choose TokSpeed. Review the aggregate or download it for offline transfer. The [engine board](https://tokspeed.dev/#/engines) compares matching runs in browser memory. Publishing a report requires explicit consent and makes a public link and GitHub badge available for up to 90 days. Delete the report using the same browser cookie. Keep the regular full JSON and HTML private. See [the export guide](QUALITY500.md#tokspeed-export-in-29) for the separate SM86 workflow.
+
+## Dynamic allocation
 
 The single-device SM86 adapter now reserves global KV in buckets. Its default `QALT_SM86_KV=auto` retains FP16 K and V. The first bucket holds at most 16,384 positions. A request reserves prompt, output budget and verification headroom before using a CUDA graph. A bucket grows on demand and shrinks after repeated small turns or under memory pressure. Live prefix lengths take precedence. Changing allocation invalidates the captured graphs and rebuilds the tree commit pointers. The adapter requests the replacement before releasing the old allocation, so growth needs temporary headroom.
 

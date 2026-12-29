@@ -139,6 +139,8 @@ __pycache__/
 !/docs/glimmer-2.1.jsonl
 !/docs/glimmer-2.6-*.jsonl
 !/docs/assets/flow.png
+!/docs/assets/tokspeed-en.png
+!/docs/assets/tokspeed-ko.png
 !/docs/assets/center-live.png
 !/docs/assets/center-mobile-charts.png
 !/docs/Glimmer-2.6.md

@@ -29,6 +29,7 @@ jobs:
           python -m unittest discover -s tests -p test_compare_basalt.py -v
           node --check docs/site.js
           python -c "from pathlib import Path; print(Path('glimmer/center.html').read_text().split('<script>')[1].split('</script>')[0])" | node --check
+          python -m glimmer.tokspeed --help
           python -m glimmer.launch --help
           python -m glimmer.pool --help
           python -m glimmer.speedcheck --help

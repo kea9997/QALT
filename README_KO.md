@@ -2,13 +2,23 @@
 
 [English](README.md) · [日本語](docs/START_JA.md) · [简体中文](docs/START_ZH.md) · [상세 설정과 이전 측정 결과](REFERENCE_KO.md) · [MIT](LICENSE)
 
-**24GB GPU 한 장으로 Muse Glimmer 1.5 30B를 실행하세요.** QALT 2.8.0의 Benchmark Center에서 답변 품질과 추론 속도를 함께 확인하세요.
+**24GB GPU 한 장으로 Muse Glimmer 1.5 30B를 실행하세요.** QALT 2.9는 반복 입력을 재사용하고 RTX 3090의 KV 메모리를 필요에 따라 늘립니다. TokSpeed에서 버전별 성능도 비교할 수 있습니다.
 
 [![QALT 통합 콘솔](docs/assets/flow.png)](docs/Glimmer-2.7.md)
 
-[**v2.8.0 다운로드**](https://github.com/kea9997/QALT/releases/download/v2.8.0/QALT-v2.8.0.zip) · [30초 시연 영상](docs/assets/demo.mp4) · [GPU 실측 공유](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [GitHub에서 스타 주기](https://github.com/kea9997/QALT)
+[**v2.9.0 다운로드**](https://github.com/kea9997/QALT/releases/download/v2.9.0/QALT-v2.9.0.zip) · [30초 시연 영상](docs/assets/demo.mp4) · [GPU 실측 공유](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [GitHub에서 스타 주기](https://github.com/kea9997/QALT)
 
-## 2.8 · 벤치마크 센터
+## 2.9 · 반복 입력 가속과 TokSpeed 연동
+
+- **첫 토큰 대기 시간** — 8,192토큰을 공유하는 요청 5건 중 뒤의 3건에서 중앙값이 RTX 5090 Laptop은 2.55초에서 1.09초로, RTX 3090은 4.92초에서 1.79초로 줄었습니다. 처음 두 요청은 더 오래 걸릴 수 있습니다.
+- **메모리 절약** — RTX 3090 단일 GPU INT4 테스트에서 초기 할당량이 3,120MiB 줄었습니다. 기본값은 동적 FP16입니다. 실험용 INT8은 출력이 달라질 수 있어 직접 켜야 합니다. [실측 조건과 한계](docs/Glimmer-2.9.md)
+- **[TokSpeed 엔진 비교](https://tokspeed.dev/#/engines)** — 벤치마크 센터에서 TokSpeed를 눌러 같은 조건의 기록을 비교하고 이미지로 저장하세요. 질문과 답변은 제외되며 공개 여부는 직접 선택합니다. [내보내기 안내](docs/QUALITY500.md#tokspeed-export-in-29)
+
+![RTX 5090 Laptop 버전별 Quick 결과](docs/assets/tokspeed-ko.png)
+
+개발판과 이전 버전을 각각 한 번씩 측정한 예시입니다. 두 버전 모두 49/50이며 디코드 속도는 부하에 따라 달라집니다. QALT와 TokSpeed의 개발자는 같습니다.
+
+## 벤치마크 센터
 
 Glimmer 콘솔에서 [Benchmark Center](docs/Glimmer-2.8.md)를 열면 휴대폰에서도 진행률과 GPU 전력·온도·메모리를 볼 수 있습니다. 오답을 열어 기대값과 실제 답변을 비교하고 PNG·HTML·JSON으로 저장하세요. 측정 기록과 일반 채팅 통계는 따로 관리합니다.
 
@@ -89,7 +99,7 @@ RTX 5090 Laptop 한 장에서 캐시 없이 4,015~31,007토큰의 운송 기록�
 ## Windows · RTX 5090 Laptop 24GB
 
 1. Windows용 64비트 Python 3.13과 py 런처, CUDA 13 호환 드라이버를 준비하세요. 여유 디스크 25GB가 필요합니다.
-2. [2.8.0 ZIP 파일](https://github.com/kea9997/QALT/releases/download/v2.8.0/QALT-v2.8.0.zip)을 쓰기 가능한 폴더에 풀고 **`qalt-install.cmd`**를 더블클릭하세요. 첫 실행 시 GPU 0을 확인하고 전용 가상환경에 필요한 패키지를 설치합니다.
+2. [2.9.0 ZIP 파일](https://github.com/kea9997/QALT/releases/download/v2.9.0/QALT-v2.9.0.zip)을 쓰기 가능한 폴더에 풀고 **`qalt-install.cmd`**를 더블클릭하세요. 첫 실행 시 GPU 0을 확인하고 전용 가상환경에 필요한 패키지를 설치합니다.
 3. [기본 모델](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored)과 [드래프터](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)의 이용 조건을 확인한 후 다운로드를 승인하세요. 기본 모델은 커뮤니티의 무검열 변형이며 파일 크기는 합계 약 19.3GB입니다.
 4. [대시보드](http://127.0.0.1:8089/)에서 대화를 시작하세요. 첫 요청에 가중치를 불러옵니다. 실행 중에는 터미널을 열어 두세요.
 

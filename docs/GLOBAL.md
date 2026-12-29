@@ -1,4 +1,6 @@
-# QALT 2.8.0
+# QALT 2.9.0
+
+[KV cache and prefix reuse](Glimmer-2.9.md) · [TokSpeed engine board](https://tokspeed.dev/#/engines) · [Aggregate export](QUALITY500.md#tokspeed-export-in-29)
 
 [Benchmark Center](Glimmer-2.8.md) combines [Quality 500](QUALITY500.md), GPU telemetry and run history. Starting a quality run requires Windows NVFP4 and stock DFlash-2. A run temporarily reserves that instance for inference.
 
@@ -6,7 +8,7 @@ For follow-up requests, keep a distinct `X-QALT-Session` value per conversation.
 
 [Installation](../README.md) · [한국어](../README_KO.md) · [Demo](assets/demo.mp4) · [Previous releases](https://github.com/kea9997/QALT/releases)
 
-Extract the [v2.8.0 source kit](https://github.com/kea9997/QALT/releases/download/v2.8.0/QALT-v2.8.0.zip) in a new writable directory. The published 1.x kit does not contain the new launcher. Leave existing services on their original ports until you are ready to switch.
+Extract the [v2.9.0 source kit](https://github.com/kea9997/QALT/releases/download/v2.9.0/QALT-v2.9.0.zip) in a new writable directory. The published 1.x kit does not contain the new launcher. Leave existing services on their original ports until you are ready to switch.
 
 ## Startup
 
