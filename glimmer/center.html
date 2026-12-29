@@ -124,6 +124,20 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;padding:13
 @media(max-width:890px){.modeGrid{grid-template-columns:1fr 1fr}.mode strong{font-size:15px}.mode svg{display:block}.mode small{margin-top:4px}#start{grid-column:1/-1;min-height:46px}.graphs{grid-template-columns:1fr}.hero{grid-template-columns:1fr}.score{grid-template-columns:108px 1fr;gap:20px}.metrics strong{font-size:19px}.hero .box{padding:14px 18px}.top strong{font-size:16px}#gpu{font-size:11px;gap:9px}.tabs{gap:20px}.select{width:100%;max-width:none}}
 @media(max-width:610px){.frame{padding-inline:14px}.top .frame{min-height:54px;gap:10px}.top .logo{font-size:17px}.top #gpu{display:none}.top .device{display:flex;font-size:11px}.top .device span:last-child{display:none}#back{min-height:38px}.top strong{font-size:15px}#launch{padding-top:17px;padding-bottom:10px}h1{font-size:19px}h2{font-size:16px}.modeGrid{gap:8px;margin:10px 0}.mode{min-height:72px;padding:11px 12px}.mode[aria-pressed=true]:after{top:11px;right:10px}.mode small{font-size:11px}.mode strong{font-size:14px;gap:6px}.mode svg{width:16px}.title{gap:10px;margin-bottom:12px}.tabs{gap:18px;margin-bottom:15px}.tabs button{font-size:14px;padding:10px 3px}.tools{gap:6px;width:100%}.tools button,.tools .btn,.tools select,.tools input{font-size:13px;padding:8px 10px;min-height:41px;flex:auto}.tools input{width:100px;font-size:16px}.box,.hero .box{padding:14px;border-radius:12px}.score{grid-template-columns:89px 1fr;gap:13px}.ring b{font-size:19px}.ring small{font-size:11px}.metrics strong{font-size:16px}.metrics{grid-template-columns:repeat(2,1fr);gap:7px 9px;margin-top:7px}.metrics small{font-size:11px}.eng{font-size:16px}.hero{gap:10px;margin-bottom:10px}.diff{font-size:12px;display:grid;grid-template-columns:1fr 1fr;gap:7px}.hbar{grid-template-columns:79px 1fr 65px;gap:7px}.val{font-size:11px}.graphs .title select{font-size:12px;padding-inline:7px}.liveStats{grid-template-columns:repeat(2,1fr);gap:9px}.runLine{gap:5px 10px}.runLine b{font-size:20px}.runLine small{font-size:12px}.history,summary{padding:13px;gap:7px}summary .row{gap:5px 12px;font-size:12px}.context button{min-height:40px}.foot{padding-bottom:35px}}
 @media(max-width:380px){.mode svg{display:none}.score{grid-template-columns:75px 1fr;gap:10px}.ring b{font-size:16px}.metrics strong{font-size:15px}.frame{padding-inline:10px}.top .logo{display:none}.hbar{grid-template-columns:71px 1fr 61px}.box,.hero .box{padding:12px}.mode strong{font-size:13px}.mode small{font-size:10.5px}}
+#graphs{scroll-margin-top:80px}
+#gpu{white-space:pre}
+#notice:empty{display:none}
+@media(max-width:610px){
+ .hbar b small{display:block;font:11px/1.3 var(--mono)}
+ .hbar b{line-height:1.4}
+ .chart text{font-size:16px}
+ .top .device span:last-child{display:block;font-size:0}
+ .top .device span:last-child:after{content:attr(data-temp);font-size:11px}
+ #context{font-size:11.5px}
+ #graphs .title{margin-bottom:10px}
+ #graphs .legend{margin-bottom:11px}
+}
+@media(max-width:360px){.top .device span:last-child:after{display:none}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 <div class="top"><div class="frame">
@@ -179,7 +193,7 @@ function buttons(){
  $('start').onclick=confirmRun;
  const reason=state.reason||(mode==='competitive'&&!state.basalt?'basalt':null);
  $('start').disabled=!state.version||!!reason||active(state.job);
- $('context').textContent=(reason?errors()[reason]:mode==='competitive'?'Basalt '+state.basalt+' → QALT '+state.version+' · '+T('동일 입력','Identical prompts'):'QALT '+(state.version||'…'))+'   ·   '+T('기본 DFlash-2 · 캐시 재사용 끔 · 시간은 G16 추정치','Stock DFlash-2 · cold prefix · estimated G16 timings')
+ $('context').textContent=(reason?errors()[reason]:mode==='competitive'?'Basalt '+state.basalt+' → QALT '+state.version+' · '+T('동일 입력','Identical prompts'):'QALT '+(state.version||'…'))+'   ·   '+T('DFlash-2 · 캐시 꺼짐 · G16 예상 시간','Stock DFlash-2 · cold prefix · estimated G16 timings')
 }
 function confirmRun(){
  $('askTitle').textContent=names[mode]+' · '+T('측정을 시작할까요?','Start benchmark?');
@@ -195,7 +209,7 @@ function confirmRun(){
  $('ask').showModal()
 }
 function tabs(){
- $('tabs').innerHTML=Object.entries({overview:T('측정 결과','Results'),inspect:T('문항 분석','Inspect'),history:T('기록','History')+' '+history.length}).map(([k,t])=>`<button data-tab="${k}" aria-pressed="${tab===k}">${t}</button>`).join('');
+ $('tabs').innerHTML=Object.entries({overview:active(state.job)?T('이전 결과','Past results'):T('측정 결과','Results'),inspect:T('문항 분석','Inspect'),history:T('기록','History')+' '+history.length}).map(([k,t])=>`<button data-tab="${k}" aria-pressed="${tab===k}">${t}</button>`).join('');
  $('tabs').querySelectorAll('button').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;render();$('tabs').scrollIntoView({block:'start'});dialog.scrollTop-=74});
 }
 function vals(s){
@@ -219,7 +233,7 @@ function lineChart(labels, series,unit='',fixed=0){
  let body='';
  for(let i=0;i<=4;i++){
   const v=peak*i/4;
-  body+=`<path d="M${left} ${y(v)} H${right}" stroke="#3a2946" stroke-dasharray="3 4"/><text x="51" y="${y(v)+4}" text-anchor="end">${num(v,peak>50?0:2)}${unit}</text>`
+  body+=`<path d="M${left} ${y(v)} H${right}" stroke="#3a2946" stroke-dasharray="3 4"/><text x="51" y="${y(v)+4}" text-anchor="end">${num(v,peak>15?0:2)}${unit}</text>`
  }
  labels.forEach((l,i)=>{if(labels.length<=7||i%2===0||i===labels.length-1)body+=`<text x="${x(i)}" y="181" text-anchor="middle">${esc(l)}</text>`});
  for(const s of series){
@@ -310,7 +324,7 @@ function card(d){
 function overview(d,keys){
  const a=d.paired?.overall;
  const diff=a?`<div class="diff"><span>QALT · ${T('시간 절감','Time saved')} <b class="${a.qalt_time_saved_pct>=0?'good':'bad'}">${num(a.qalt_time_saved_pct,2)}%</b></span><span>${T('더 빠른 응답','Faster responses')} <b>${a.qalt_lower_latency}/${d.items.length}</b></span><span class="qalt">${T('QALT만 정답','QALT only')} <b>${a.qalt_only}</b></span><span class="basalt">${T('Basalt만 정답','Basalt only')} <b>${a.basalt_only}</b></span></div>`:'';
- $('content').innerHTML=`<div class="hero ${keys.length===1?'one':''}">${keys.map(e=>score(e,d.scores[e].overall,d.versions[e])).join('')}</div>${diff}<div id="graphs" class="graphs"></div>${d.samples?.length?`<div class="title"><h2>GPU · ${T('측정 구간','Benchmark session')}</h2></div>${sensors(d.samples)}`:''}`;
+ $('content').innerHTML=`<div class="hero ${keys.length===1?'one':''}">${keys.map(e=>score(e,d.scores[e].overall,d.versions[e])).join('')}</div>${diff}<div id="graphs" class="graphs"></div>${d.samples?.length?`<div class="title"><h2>GPU · ${T('측정 구간','Benchmark session')+' · '+esc(d.samples[0]?.name?.replace('NVIDIA GeForce ','')||'')}</h2></div>${sensors(d.samples)}`:''}`;
  charts(d,keys)
 }
 function inspect(d,keys){
@@ -370,7 +384,7 @@ async function choose(id){
 }
 function live(j){
  const running=active(j);$('live').hidden=!running;$('launch').hidden=running;launcher.toggleAttribute('data-live',running);
- $('notice').textContent=j?.error?errors()[j.error]||errors().benchmark:j?.phase==='cancelled'?phases().cancelled:'';
+ $('notice').textContent=j?.error?errors()[j.error]||errors().benchmark:j?.phase==='cancelled'&& !first && lastID!==state.last?phases().cancelled:'';
  if(!running)return;
  const text=j.cancelling?T('현재 문항 후 취소','Stopping after current task'):phases()[j.phase];
  if(!$('progress')){
@@ -391,9 +405,10 @@ async function poll(){
   const previous=state;state=await api('status');
   const gpu=state.gpu||{};
   $('device').textContent=gpu.name?.replace('NVIDIA GeForce ','')||'GPU';
+  $('device').dataset.temp=Number.isFinite(gpu.temp_c)?num(gpu.temp_c)+' °C':'';
   $('gpu').textContent=[num(gpu.temp_c)+' °C',num(gpu.power_w)+' W',num((gpu.vram_used_mib??NaN)/1024)+' GiB'].join('   ·   ');
   live(state.job);
-  if(first||previous.reason!==state.reason||previous.basalt!==state.basalt||active(previous.job)!==active(state.job))buttons();
+  if(first||previous.reason!==state.reason||previous.basalt!==state.basalt||active(previous.job)!==active(state.job)){buttons();tabs()}
   if(first||state.last!==lastID){
    history=(await api('history')).runs;
    const id=history.find(r=>r.phase==='complete')?.id||'';
