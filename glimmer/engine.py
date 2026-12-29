@@ -129,12 +129,14 @@ class _Int8Prefill:
 
 
 class Layer:
-    def __init__(self, f, dev, i, ctx, chunk):
+    def __init__(self, f, dev, i, ctx, chunk, elastic=False):
         self.parallel = None
         self.tp = None
         self.i = i
         self.window = 2048 if i % 4 != 3 else 0
-        self.cap = local_capacity(ctx, chunk) if self.window else ctx
+        self.cap = (
+            local_capacity(ctx, chunk) if self.window else (0 if elastic else ctx)
+        )
         self.k = torch.empty(self.cap, 2, 128, device=dev, dtype=torch.half)
         self.v = torch.empty_like(self.k)
         p = f"{PREFIX}layers.{i}."
@@ -180,24 +182,28 @@ class Layer:
         else:
             z = tp.project(x) if tp else self.qkvg(x)
         q = z.new_empty((len(x), 32, 128))
+        scratch = getattr(self, "kv_scratch", None)
+        k, v = (self.k, self.v) if scratch is None else scratch.unbind()
         if info is not None:
             invoke(
                 lib.treekv,
                 z,
                 q,
-                self.k,
-                self.v,
+                k,
+                v,
                 pos,
                 trig,
                 info,
                 int(bool(self.window)),
                 self.cap,
             )
+            if scratch is not None:
+                self.kv_transfer(self, pos, len(x), end)
             if self.window or capacity:
                 a = tree.packed(
                     q,
-                    self.k,
-                    self.v,
+                    k,
+                    v,
                     pos,
                     info,
                     self.window,
@@ -205,21 +211,22 @@ class Layer:
                     self.cap,
                 )
             else:
-                a = tree.attend(q, self.k, self.v, cq, ck, pos, info, self.window)
+                a = tree.attend(q, k, v, cq, ck, pos, info, self.window)
         else:
             invoke(
                 lib.kv,
                 z,
                 q,
-                self.k,
-                self.v,
+                k,
+                v,
                 pos,
                 trig,
                 len(x),
                 int(bool(self.window)),
                 self.cap,
             )
-            k, v = self.k, self.v
+            if scratch is not None:
+                self.kv_transfer(self, pos, len(x), end)
             if self.window:
                 if local is not None:
                     k, v, ck, start = local
@@ -262,7 +269,8 @@ class Stage:
     def release_prefill_scratch(self):
         self._prefill = None
 
-    def __init__(self, f, dev, start, stop, ctx, taps, chunk):
+    def __init__(self, f, dev, start, stop, ctx, taps, chunk, kv_mode="static"):
+        self.kv_mode = kv_mode
         self.dev = dev
         self.vocab = None
         self.first = start == 0
@@ -279,7 +287,10 @@ class Stage:
             self.trig = rotary(ctx, dev)
             if self.first:
                 self.embed = Embedding(f, dev)
-            self.layers = [Layer(f, dev, i, ctx, chunk) for i in range(start, stop)]
+            self.layers = [
+                Layer(f, dev, i, ctx, chunk, kv_mode != "static")
+                for i in range(start, stop)
+            ]
             if self.last:
                 self.head = f.linear(dev, "lm_head")
                 if (self.head.n, self.head.k) != (202048, 6656):
@@ -294,6 +305,10 @@ class Stage:
                 device=dev,
                 dtype=torch.int32,
             )
+            if kv_mode != "static":
+                from .sm86_kv import install
+
+                install(self)
             torch.cuda.synchronize(dev)
 
     def prepare_sampling(self, sampling, recent):
@@ -545,7 +560,12 @@ class Glimmer:
         gate_groups=2,
         tp52=None,
         tp_groups=8,
+        kv_mode="static",
     ):
+        if kv_mode not in ("static", "auto", "int8") or (
+            kv_mode != "static" and len(devices) != 1
+        ):
+            raise ValueError("Elastic KV requires a single device")
         path = Path(path)
         config = json.loads((path / "config.json").read_text())["text_config"]
         if (
@@ -599,13 +619,23 @@ class Glimmer:
             )
         if type(tp_groups) is not int or not 1 <= tp_groups <= 20:
             raise ValueError("TP52 requires 1 to 20 peer groups")
+        self.elastic_kv = kv_mode != "static"
         self.ctx, self.devices, self.chunk, self.graphs = ctx, devices, chunk, graphs
         if bits not in (0, 12, 16) or draft_bits not in (0, 12, 16):
             raise ValueError("Invalid activation precision")
         f = Shards(path, bits)
         bounds = [0, 52] if len(devices) == 1 else [0, split, 52]
         self.stages = [
-            Stage(f, d, bounds[i], bounds[i + 1], ctx, assistant is not None, chunk)
+            Stage(
+                f,
+                d,
+                bounds[i],
+                bounds[i + 1],
+                ctx,
+                assistant is not None,
+                chunk,
+                kv_mode,
+            )
             for i, d in enumerate(devices)
         ]
         self.pipeline = pipeline
@@ -723,6 +753,8 @@ class Glimmer:
             )
         ):
             raise ValueError("Invalid tree or position")
+        if getattr(self.stages[0], "global_cap", self.ctx) < offset + len(ids):
+            raise ValueError("KV capacity was not reserved")
         x = torch.tensor(ids, device=self.devices[0], dtype=torch.long)
         taps = []
         for stage in self.stages:

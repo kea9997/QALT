@@ -129,6 +129,7 @@ class EngineTests(unittest.TestCase):
             pipeline=False,
             parallel=False,
             prefill_cache=False,
+            kv_mode=sm.sm86_kv.mode(),
         )
         self.assertEqual(e.local_cap, 4096)
         self.assertEqual(tuple(e.decode_options), (True, True, True, True, 0))

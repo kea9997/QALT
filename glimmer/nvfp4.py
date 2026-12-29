@@ -24,7 +24,7 @@ from .guards import (
     check_finite_logits,
     max_repeat_token_limit,
 )
-from .host_prefix import prefix_backed, reusable, session_digest
+from .host_prefix import frontier, prefix_backed, reusable, session_digest
 from .number_grammar import NumberGrammar, load_vocabulary
 from .reasoning import DEFAULT_EFFORT, DEFAULT_LIMIT, EFFORTS
 from .selective_prefill import select_prompt_tokens
@@ -1590,6 +1590,20 @@ class Engine:
             )
             if host_action:
                 host_ms = round((time.perf_counter() - before) * 1000, 2)
+        # A repeated fork can fall outside the ordinary edit windows. Learn
+        # its natural chunk boundary without changing projection shapes.
+        fork = 0
+        if (
+            edits is not None
+            and reuse
+            and not cached
+            and not has_images
+            and not selective_applied
+            and self.previous
+            and self.previous_draft is self.draft
+            and len(prompt) > 6144
+        ):
+            fork = frontier(self.previous, cache_prompt, self.chunk)
         if on_prefix is not None:
             on_prefix(cached)
         floor = self.draft_floor if cached else 0
@@ -1603,6 +1617,8 @@ class Engine:
         if edits is not None:
             if reuse:
                 checkpoints = edits.plan(cached, len(prompt), self.chunk)
+                if fork and fork not in checkpoints:
+                    checkpoints = (*checkpoints[:2], fork)
             else:
                 edits.windows.clear()
         written = len(prompt)

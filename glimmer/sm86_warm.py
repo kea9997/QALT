@@ -84,6 +84,7 @@ def _copy_weights(inner, move):
     stage.head = linear(source.head)
     stage.fast_attn = getattr(source, "fast_attn", True)
     stage.local_cap = source.local_cap
+    stage.kv_mode = getattr(source, "kv_mode", "static")
     stage.layers = []
     for block in source.layers:
         layer = fields(block, ("pre", "post", "middle", "end", "next"))
@@ -226,6 +227,8 @@ class Sm86WarmSnapshot:
         stage.sample_bufs = stage.vocab = None
         for layer, (shape, dtype) in zip(stage.layers, self._kv_specs, strict=True):
             layer.parallel = layer.tp = None
+            if not layer.window and stage.kv_mode != "static":
+                shape = (0, 2, 128)
             layer.k = torch.empty(shape, dtype=dtype, device=device)
             layer.v = torch.empty_like(layer.k)
         stage.kv_ptrs = torch.tensor(
@@ -238,6 +241,11 @@ class Sm86WarmSnapshot:
             device=device,
             dtype=torch.int32,
         )
+        if stage.kv_mode != "static":
+            from .sm86_kv import install
+
+            install(stage)
+            inner.elastic_kv = True
         draft = inner.draft
         if draft is not None:
             draft.d, draft.stage = device, stage
@@ -299,7 +307,9 @@ def _layout(engine):
     return (
         _path(getattr(engine, "model_path", None)),
         tuple(
-            (bool(layer.window), layer.cap, spec(layer.k), spec(layer.v))
+            (True, layer.cap, spec(layer.k), spec(layer.v))
+            if layer.window
+            else (False, engine.ctx, spec(layer.k[:0]), spec(layer.v[:0]))
             for layer in engine.inner.stages[0].layers
         ),
         None if draft is None else (spec(draft.cache), spec(draft.bias)),

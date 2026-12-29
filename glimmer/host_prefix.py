@@ -40,6 +40,21 @@ def prefix_backed(engine):
     )
 
 
+def frontier(previous, prompt, chunk):
+    # Learn an aligned branch point only after actual repetition. The next
+    # replay must still rebuild a complete DFlash tail from target activations.
+    cap = min(len(previous), len(prompt) - 2049)
+    if cap < 4096:
+        return 0
+    match = 0
+    for a, b in zip(previous, prompt):
+        if a != b or match == cap:
+            break
+        match += 1
+    match -= match % chunk
+    return match if match >= 4096 else 0
+
+
 def reusable(previous, prompt, written, cap, draft_floor):
     count = 0
     for a, b in zip(previous, prompt):

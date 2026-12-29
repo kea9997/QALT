@@ -4,6 +4,7 @@ import gc
 import time
 from pathlib import Path
 
+from . import sm86_kv
 from .draft_policy import DraftPolicy
 from .guards import (
     PhraseLoopGuard,
@@ -11,7 +12,7 @@ from .guards import (
     check_finite_logits,
     max_repeat_token_limit,
 )
-from .host_prefix import reusable
+from .host_prefix import frontier, reusable
 from .number_grammar import NumberGrammar, load_vocabulary
 from .nvfp4 import _FINAL, _SELF, STOP, VOCAB, AnswerBudget, DecodeOptions, Sampler
 from .selective_prefill import select_prompt_tokens
@@ -29,6 +30,9 @@ except (ImportError, OSError) as exc:
 
 
 class Sm86Engine:
+    branch = None
+    capture_at = 0
+
     def __init__(
         self,
         model,
@@ -64,6 +68,8 @@ class Sm86Engine:
             calibration=0,
         )
         self.host_prefix = self.edit_cache = self.block_kv = None
+        self.branch = None
+        self.capture_at = 0
         self._clear_active()
         if warm_snapshot is not None and warm_snapshot.matches(
             model, assistant, ctx, self.chunk, device
@@ -80,6 +86,7 @@ class Sm86Engine:
             pipeline=False,
             parallel=False,
             prefill_cache=prefill_cache,
+            kv_mode=sm86_kv.mode(),
         )
 
     @property
@@ -117,6 +124,7 @@ class Sm86Engine:
         self.written = self.draft_floor = 0
 
     def clear_prefix(self):
+        self.branch = None
         if self.host_prefix is not None:
             self.host_prefix.clear()
         self._clear_active()
@@ -167,6 +175,8 @@ class Sm86Engine:
                     image_embeds=chunk_embeds,
                     need_taps=need_taps,
                 )
+            if end == self.capture_at:
+                self.branch = sm86_kv.checkpoint(self.inner.stages[0], end)
             if need_taps:
                 saved.append([t[max(0, begin - offset) :] for t in taps])
         if draft is None:
@@ -256,8 +266,36 @@ class Sm86Engine:
             cached = (
                 self.prefix_length(prompt, recompute_short=not concise) if reuse else 0
             )
+            dynamic = getattr(self.inner, "elastic_kv", False) is True
+            stage = self.inner.stages[0] if dynamic else None
+            self.capture_at = 0
+            branch = self.branch
+            self.branch = None
+            if dynamic:
+                # Verification may touch 16 rows even if the last token stops early.
+                sm86_kv.reserve(stage, len(prompt) + limit + 16, len(self.previous))
+                if (
+                    reuse
+                    and not selected
+                    and self.previous
+                    and self.previous_draft is self._draft_key
+                ):
+                    if (
+                        branch
+                        and branch.matches(self.previous, prompt)
+                        and cached < branch.end
+                    ):
+                        branch.restore(stage)
+                        cached = branch.end
+                        self.written = self.draft_floor = cached
+                        self.branch = branch
+                    elif cached and branch and branch.end <= cached:
+                        self.branch = branch
+                    if not cached:
+                        self.capture_at = frontier(self.previous, prompt, self.chunk)
+            shared = self.branch is not None and self.branch.end == cached
             host_action, host_bytes, host_ms = None, 0, 0
-            if self.host_prefix is not None:
+            if self.host_prefix is not None and not shared:
                 if cached < len(self.previous):
                     before = time.perf_counter()
                     host_bytes = self.host_prefix.save(self)
@@ -269,6 +307,8 @@ class Sm86Engine:
                     if restored is not None:
                         cached, host_bytes, host_ms = restored
                         host_action = "restore"
+                        self.branch = None
+                        self.capture_at = 0
         finally:
             written, floor = self.written, self.draft_floor
             self._clear_active()
@@ -475,6 +515,11 @@ class Sm86Engine:
             "proposed": proposed,
             "accepted": accepted,
             "cached": cached,
+            "shared_prefix": cached if shared else 0,
+            "global_kv_tokens": stage.global_cap if dynamic else self.ctx,
+            "global_kv_format": "int8"
+            if dynamic and stage.kv_mode == "int8"
+            else "fp16",
             "ttft": round(first - start, 4),
             "prefill_s": first - start,
             "decode_s": end - first,

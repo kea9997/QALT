@@ -107,6 +107,10 @@ def commit(stages, taps, path, start):
         with torch.cuda.device(stage.dev):
             index = torch.tensor(path, device=stage.dev, dtype=torch.int32)
             indexes[index.device] = index
+            if getattr(stage, "kv_mode", None) == "int8":
+                # Gather before overwriting the selected tree. Include all scales.
+                slab = stage.global_pool[:, start : start + 16]
+                slab[:, : len(path)].copy_(slab.index_select(1, index))
             invoke(
                 lib.tree_move,
                 stage.kv_ptrs,
