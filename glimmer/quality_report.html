@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>QALT · Quality Benchmark 500</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--ink:#f1f4fc;--sub:#a6b1c7;--line:#2a3546;--bg:#101722;--q:#72e0c1;--b:#99b6ff;--bad:#ffb29a}
+body{background:#0a101a;color:var(--ink);font:15px/1.6 "Segoe UI","Malgun Gothic",sans-serif;margin:0;font-variant-numeric:tabular-nums;word-break:keep-all}
+main{max-width:1160px;margin:auto;padding:38px 30px 70px}
+header,.tools,.title,.legend{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header{padding-bottom:19px;border-bottom:1px solid var(--line);letter-spacing:1px}
+header b{font-size:18px;letter-spacing:3px;color:var(--q)}
+h1{font-size:clamp(26px,4vw,46px);line-height:1.2;margin:28px 0 10px;letter-spacing:-1.4px}
+h2{font-size:21px;margin:0}small,.sub,footer{color:var(--sub);font-size:13px}
+p{margin:0 0 20px}
+#cards,.answers{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,355px),1fr));gap:16px}
+.panel,article{border-radius:15px;background:var(--bg);border:1px solid var(--line);padding:23px}
+article{border-top:3px solid currentColor}
+.qalt,.ok{color:var(--q)}
+.basalt{color:var(--b)}
+.bad{color:var(--bad)}
+strong{font-size:42px;line-height:1.35;letter-spacing:-1px}
+.rate{display:flex;align-items:baseline;gap:13px;margin:10px 0}
+.rate b{font-size:20px;color:var(--ink)}
+.stats{color:var(--ink);display:grid;grid-template-columns:repeat(3,1fr);gap:9px;padding-top:13px;border-top:1px solid var(--line)}
+.stats b{display:block;font-size:19px}
+section{margin-top:18px}
+button,select,input{background:#131d2d;color:var(--ink);font:inherit;font-size:14px;padding:8px 13px;border:1px solid #34435c;border-radius:8px;max-width:100%}
+button,select,summary{cursor:pointer}button:hover,button[aria-pressed=true]{color:var(--q);border-color:var(--q)}
+.title{margin-bottom:18px}.legend{justify-content:flex-start;font-size:13px}
+.bar{display:grid;grid-template-columns:120px 1fr 80px;align-items:center;gap:18px;margin:13px 0}
+.track{background:#233047;height:8px;border-radius:4px;overflow:hidden;margin:7px 0}
+.fill{height:100%;background:currentColor;border-radius:4px}.right{text-align:right;font-size:13px}
+.bar .right>div{line-height:18px}.track{margin:10px 0}.track:first-child{margin-top:5px}.track:last-child{margin-bottom:5px}
+#split{padding:14px 0 0;color:var(--sub);font-size:14px}
+#explore{margin-top:33px}.tools{justify-content:flex-start;margin:15px 0}
+#count{margin-left:auto}.table{overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--bg)}
+table{border-collapse:collapse;width:100%;font-size:14px;text-align:right;white-space:nowrap}
+th,td{padding:12px 18px;border-bottom:1px solid var(--line)}
+th{background:#182130;color:var(--sub);font-weight:500}td:first-child,th:first-child{text-align:left}
+tr.item{cursor:pointer}tr.item:hover,tr.open{background:#1a2636}
+td button{padding:0;border:0;background:none;color:inherit}
+.detail td{text-align:left;white-space:normal;background:#0d1522}
+pre{font:13px/1.5 Consolas,"Malgun Gothic",monospace;color:#dae2ee;white-space:pre-wrap;overflow-wrap:anywhere;background:#080f19;padding:12px;border-radius:8px;margin:5px 0 14px}
+footer{margin-top:22px;overflow-wrap:anywhere}article>.sub{margin-top:10px}#subtitle{overflow-wrap:anywhere}
+#pages{display:flex;gap:15px;margin-top:14px;justify-content:center;align-items:center}
+button:disabled{opacity:.35;cursor:auto}
+@media(max-width:640px){.bar>div:first-child{font-size:13px}main{padding:20px 13px 40px}.panel,article{padding:16px}.bar{grid-template-columns:90px 1fr 79px;gap:8px}.stats b{font-size:16px}th,td{padding:10px}input{width:138px}.stats small{font-size:12px}.rate strong{font-size:36px}.detail td{max-width:92vw}}
+</style>
+<main>
+<header><b>QALT</b><small id="meta"></small></header>
+<h1>Quality Benchmark 500</h1>
+<p class="sub" id="subtitle"></p>
+<div id="cards"></div>
+<section id="subsets" class="table" hidden><table><thead><tr id="fastHead"><th>포함된 평가</th></tr></thead><tbody id="fastBody"></tbody></table></section>
+<section class="panel">
+<div class="title"><h2>분야별 비교</h2><select id="view" aria-label="지표"><option value="pass">정답률</option><option value="elapsed_s">총 추론 시간</option><option value="ttft_median_ms">첫 토큰 중앙값</option><option value="end_p95_s">응답 시간 P95</option></select></div>
+<div class="legend" id="legend"></div>
+<small id="scale"></small><div id="bars"></div>
+<div id="split"></div>
+</section>
+<section id="explore">
+<h2>문항별 결과</h2>
+<div class="tools">
+<select id="group" aria-label="분야"><option value="">전체 분야</option></select>
+<select id="filter" aria-label="결과"><option value="">전체 결과</option><option value="miss">오답 포함</option><option value="diff">판정이 다른 문항</option></select>
+<input type="search" placeholder="문항 ID 검색" aria-label="문항 ID 검색" id="search">
+<span id="count" class="sub"></span>
+</div>
+<div class="table"><table><thead id="head"></thead><tbody id="body"></tbody></table></div>
+<div id="pages"><button id="prev">이전</button><small id="page"></small><button id="next">다음</button></div>
+</section>
+<footer>
+<p>문항을 눌러 정답과 실제 출력을 확인하세요. 장문은 마지막 질문만 표시합니다. 코딩은 허용된 정수식을 입력 20개로 검사합니다. 함수 호출은 이름과 인자를 비교하며 실제 도구는 실행하지 않습니다.</p>
+<p>동일한 토큰 입력으로 예열 후 1회 측정했습니다. 모델 로드와 토큰화는 제외했습니다. Quick과 Standard는 전체 평가 앞부분을 집계한 값입니다. 디코드 속도에는 첫 토큰을 제외한 생성 토큰을 사용합니다. Basalt는 네이티브 파이프, QALT는 프로세스 내부에서 실행합니다. 출력 길이가 다르면 총 소요 시간도 달라질 수 있습니다. 반복 템플릿 기반의 자체 평가이며, 대화 이력은 매 요청에 포함합니다.</p>
+</footer>
+</main>
+<script type="application/json" id="data">__BENCHMARK_DATA__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const data=JSON.parse($("data").textContent),cfg=data.config;
+const engines=["qalt","basalt"].filter(e=>data.scores[e]);
+const names={qalt:"QALT",basalt:"Basalt"};
+const labels={math:"수학·논리",code:"코딩",long:"장문 검색",tool:"도구 호출",json:"JSON",dialog:"대화 기억"};
+const groups=Object.keys(data.scores[engines[0]]).filter(g=>labels[g]||g.startsWith("long "));
+const number=n=>n.toLocaleString("ko-KR",{maximumFractionDigits:2});
+const pct=s=>(100*s.passed/s.n).toFixed(1)+"%";
+function put(el,tag,text="",cls=""){const x=document.createElement(tag);x.className=cls;x.textContent=text;el.append(x);return x}
+$("meta").textContent=cfg.date+"   /   "+cfg.mode.toUpperCase()+"   /   SEED "+cfg.seed;
+$("subtitle").textContent=cfg.model+" · "+cfg.assistant+" · 단일 요청 · 캐시 재사용 끔";
+for(const e of engines){
+  const s=data.scores[e].overall, box=put($("cards"),"article","",e);
+  put(box,"b",names[e]+" "+data.versions[e]);
+  const rate=put(box,"div","","rate");
+  put(rate,"strong",pct(s));put(rate,"b",s.passed+" / "+s.n);
+  const stats=put(box,"div","","stats");
+  for(const [label,value] of [["총 추론 시간",number(s.elapsed_s)+"초"],["첫 토큰 중앙값",number(s.ttft_median_ms)+"ms"],["자연 종료",s.native_stop+" / "+s.n]]){
+    const div=put(stats,"div");put(div,"small",label);put(div,"b",value)
+  }
+  put(box,"div","출력 "+number(s.generated)+"토큰 · 디코드 "+(s.decode_tok_s===null?"—":number(s.decode_tok_s))+" tok/s","sub");
+  put($("legend"),"span","● "+names[e],e)
+}
+for(const e of engines)put($("fastHead"),"th",names[e],e);
+for(const [k,name] of [["quick subset","Quick 50"],["standard subset","Standard 100"]]){
+  if(!data.scores[engines[0]][k])continue;
+  $("subsets").hidden=false;
+  const tr=put($("fastBody"),"tr");put(tr,"td",name);
+  for(const e of engines){
+    const s=data.scores[e][k];
+    put(tr,"td",s.passed+"/"+s.n+" · "+number(s.elapsed_s)+"초");
+  }
+}
+for(const g of groups)put($("group"),"option",labels[g]||g.slice(5)).value=g;
+if(data.paired){
+  const p=data.paired.overall;
+  $("split").textContent="둘 다 정답 "+p.both+"   ·   QALT만 정답 "+p.qalt_only+"   ·   Basalt만 정답 "+p.basalt_only+"   ·   둘 다 오답 "+p.neither;
+}else $("filter").lastElementChild.remove();
+function bars(){
+  $("bars").replaceChildren();
+  const field=$("view").value;
+  $("scale").textContent=field==="pass"?"막대 기준 100%":engines.length===1?"모든 분야에서 같은 축 사용":"각 행에서 더 긴 시간을 기준으로 표시 · 짧을수록 빠름";
+  const maxAll=field==="pass"?0:Math.max(...groups.map(g=>data.scores[engines[0]][g][field]),0.001);
+  for(const g of groups){
+    const row=put($("bars"),"div","","bar");
+    const n=data.scores[engines[0]][g].n;
+    put(row,"div",(labels[g]||g.slice(5))+" ("+n+")",labels[g]?"":"sub");
+    const bars=put(row,"div"),right=put(row,"div","","right");
+    const vals=engines.map(e=>data.scores[e][g]);
+    const max=field==="pass"?n:engines.length===1?maxAll:Math.max(...vals.map(v=>v[field]),0.001);
+    vals.forEach((v,i)=>{
+      const val=field==="pass"?v.passed:v[field];
+      const fill=put(put(bars,"div","","track"),"div","","fill "+engines[i]);
+      fill.style.width=(100*val/max)+"%";
+      put(right,"div",field==="pass"?pct(v):number(val)+(field==="ttft_median_ms"?"ms":"s"),engines[i])
+    })
+  }
+}
+$("view").onchange=bars;bars();
+let page=0;
+const head=put($("head"),"tr");
+for(const title of ["문항","입력 토큰",...engines.map(e=>names[e]+" · 결과 / 초")])put(head,"th",title);
+function draw(){
+  const g=$("group").value,f=$("filter").value,q=$("search").value.toLowerCase().trim();
+  const rows=data.items.filter(r=>{
+    const state=engines.map(e=>r[e].verdict==="pass");
+    return (!g||r.key.startsWith(g+"-")||g==="long "+r.target/1024+"K")&&r.key.includes(q)&&(!f||(f==="miss"?!state.every(Boolean):state[0]!==state[1]))
+  });
+  $("body").replaceChildren();$("count").textContent=rows.length+"문항";
+  const pages=Math.max(1,Math.ceil(rows.length/20));
+  page=Math.min(pages-1,page);
+  $("page").textContent=(page+1)+" / "+pages;
+  $("prev").disabled=!page;$("next").disabled=page>=pages-1;
+  for(const row of rows.slice(20*page,20*page+20)){
+    const tr=put($("body"),"tr","","item");
+    const button=put(put(tr,"td"),"button","＋ "+row.key);
+    button.setAttribute("aria-expanded","false");
+    put(tr,"td",number(row.prompt));
+    for(const e of engines){
+      const ok=row[e].verdict==="pass";
+      put(tr,"td",(ok?"정답":"오답")+"  /  "+number(row[e].end_s),ok?"ok":"bad")
+    }
+    let more=null;
+    tr.onclick=()=>{
+      if(more){more.remove();more=null;button.textContent="＋ "+row.key;button.setAttribute("aria-expanded","false");tr.classList.remove("open");return}
+      more=document.createElement("tr");more.className="detail";tr.after(more);tr.classList.add("open");
+      button.textContent="− "+row.key;button.setAttribute("aria-expanded","true");
+      const cell=put(more,"td");cell.colSpan=engines.length+2;
+      put(cell,"small","질문");put(cell,"pre",row.question);
+      put(cell,"small",row.key.startsWith("code-")?"검사 예시 [x, y, 정답]":"기대값");put(cell,"pre",JSON.stringify(row.expected));
+      const answers=put(cell,"div","","answers");
+      for(const e of engines){
+        const r=row[e],a=put(answers,"div");
+        put(a,"b",names[e]+" · "+r.verdict,e);
+        put(a,"pre",r.calls.length?JSON.stringify(r.calls,null,2):r.answer||"출력 없음");
+        if(r.counterexample)put(a,"div",r.counterexample,"bad");
+        put(a,"small",number(r.first_s*1000)+"ms · "+r.generated+" 토큰")
+      }
+    }
+  }
+}
+for(const id of ["filter","group","search"])$(id).oninput=()=>{page=0;draw()};
+$("prev").onclick=()=>{page--;draw()};$("next").onclick=()=>{page++;draw()};draw();
+</script>
+</html>
