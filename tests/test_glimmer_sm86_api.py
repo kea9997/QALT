@@ -1166,6 +1166,15 @@ class HttpTests(unittest.TestCase):
             [r["prompt_tokens"] for r in self.rt.requests], list(range(32, 0, -1))
         )
 
+    def test_sampler_overflow_returns_400_and_probes_do_not_bias_metrics(self):
+        for key in ("temperature", "top_p", "repetition_penalty"):
+            bad = self.request(body={**self.body, key: 10**400}, status=400)
+            self.assertEqual(bad["error"]["code"], "invalid_request")
+        self.request(body=self.body, headers={"X-QALT-Client": "soak"})
+        self.assertFalse(self.rt.requests)
+        self.request(body=self.body)
+        self.assertEqual(len(self.rt.requests), 1)
+
     def test_live_metrics_during_serial_generation(self):
         self.rt.engine = self.engine
         reading, generating = threading.Event(), threading.Event()

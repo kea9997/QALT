@@ -6,6 +6,12 @@ With **QALT v1.12.0**, a single RTX 3090 (Linux, SM86 INT4) achieved **full spee
 
 On Linux, use the [single-GPU API](#single-gpu-api) for Muse Glimmer 1.5 30B INT4 QAT + DFlash-2 on one 24 GB RTX 3090, or the [CLI](#command-line-inference) for greedy generation on one or two GPUs. Both Meta’s stock INT4 and `electroglyph/Muse-Glimmer-1.5-30B-INT4-uncensored` are supported. For Windows, see the [NVFP4 guide](../docs/G16.md).
 
+## Live measurements and cache lifetime
+
+During a batch, `/metrics` reports the sum of the active lanes' decode rates, each measured from its first token. A finished lane is recorded immediately. Average first-token time includes waiting for other lanes after admission. Prefill throughput counts only time spent processing the prompt. Probes labelled `soak` are excluded from request history and speed averages.
+
+Sleep and unload reset per-load performance history while preserving lifetime token usage. Sleep can retain weights and KV in RAM. Reset KV clears session prefixes even in standby and leaves warm weights available. A full unload releases both.
+
 ## Build and run
 
 Run from the QALT root on Linux with CUDA 13.2, the CCCL CUB headers, PyTorch 2.14.0+cu132, safetensors, Pillow for vision and a Transformers tokenizer compatible with Glimmer's chat template. Set `MODEL` to the original INT4 QAT safetensors, Pillow for vision and tokenizer directory and `ASSISTANT` to the matching INT4 DFlash-2 directory. Replace the example paths before building.

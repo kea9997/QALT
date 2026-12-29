@@ -336,6 +336,9 @@ class WarmSlabAndRuntimeTests(unittest.TestCase):
                 # Manual cold unload frees warm snapshot.
                 rt.unload(cold=True, reason="manual")
                 self.assertIsNone(rt.warm_snapshot)
+                self.assertIsNone(rt._host_prefix.saved)
+                self.assertEqual(rt._host_prefix.used_bytes, 0)
+                self.assertFalse(board.telemetry.snapshot()["engine"]["warm_sleep"])
                 # Always-loaded (--idle 0) does not auto-sleep on elapsed time.
                 rt.load()
                 rt.last = -10000

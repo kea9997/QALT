@@ -26,6 +26,12 @@ def row(ts, count, seconds):
 
 
 class PerformanceTests(unittest.TestCase):
+    def test_interleaved_ttft_includes_time_servicing_peers(self):
+        perf = Performance("test")
+        perf.add(row(1, 100, 3), prefill_s=2, decode_s=1)
+        self.assertEqual(perf.summary()["avg_ttft_s"], 3)
+        self.assertEqual(perf.summary()["prefill_tok_s"], 50)
+
     def test_usage_survives_speed_reset(self):
         from datetime import date, datetime, time, timedelta
 

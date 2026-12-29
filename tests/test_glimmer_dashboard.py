@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from glimmer.dashboard import Dashboard, Web
 from glimmer.local_api import DEFAULT, MODEL, Handler, LocalServer, Runtime, normalize
 from glimmer.nvfp4 import STOP, DecodeOptions, Engine
+from glimmer.pair_api import LaneMonitor
 
 
 class LoadCycleTests(unittest.TestCase):
@@ -27,6 +28,19 @@ class LoadCycleTests(unittest.TestCase):
             self.assertTrue(new.decode_options.adaptive)
             self.assertIsNone(new.edit_cache)
 
+    def test_reset_kv_during_standby_preserves_weights_only(self):
+        with patch("glimmer.local_api.TextTokenizer"):
+            rt = Runtime(262144, 0)
+        board = Dashboard(rt, MODEL, DEFAULT, Handler, 0, None)
+        self.addCleanup(board.servers[0].server_close)
+        weights = rt.warm_snapshot = Mock()
+        rt._host_prefix.saved = Mock(size=64)
+        board.execute(Mock(path="/api/reset-kv"), {})
+        self.assertIsNone(rt._host_prefix.saved)
+        self.assertEqual(rt._host_prefix.used_bytes, 0)
+        self.assertIs(rt.warm_snapshot, weights)
+        weights.release.assert_not_called()
+
     def test_effort(self):
         base = {"messages": [{"role": "user", "content": "15+4"}]}
         for effort in ("low", "medium", "high", "xhigh"):
@@ -39,6 +53,46 @@ class LoadCycleTests(unittest.TestCase):
         self.assertEqual(normalize(base)[-1], "xhigh")
         with self.assertRaises(ValueError):
             normalize({**base, "reasoning_effort": "unsupported"})
+
+    def test_batch_completion_is_immediate_and_never_revives_old_turns(self):
+        with patch("glimmer.local_api.TextTokenizer"):
+            rt = Runtime(262144, 0)
+        rt.engine = Mock(previous=(), pair_decoder=None)
+        board = Dashboard(rt, MODEL, DEFAULT, Handler, 0, None)
+        self.addCleanup(board.servers[0].server_close)
+        a, b = LaneMonitor(board), LaneMonitor(board)
+        a.begin("api", 10, "high", "default")
+        b.begin("hermes", 20, "low", "reasoning_effort")
+        a.progress(1)
+        b.progress(2)
+        self.assertEqual(board.telemetry.snapshot()["active"]["source"], "api")
+        stats = {
+            "prompt": 20,
+            "generated": 2,
+            "cached": 0,
+            "ttft": 1,
+            "pp": 20,
+            "tg": 5,
+            "proposed": 1,
+            "accepted": 1,
+            "steps": 1,
+            "lookup_steps": 0,
+            "fused_steps": 1,
+        }
+        b.finish(stats, "stop", 0)
+        snap = board.telemetry.snapshot()
+        self.assertEqual(snap["recent_turns"][-1]["source"], "hermes")
+        self.assertEqual(snap["active"]["source"], "api")
+        c = LaneMonitor(board)
+        c.begin("api", 22, "low", "default")
+        a.close()
+        c.progress(3)
+        self.assertEqual(board.telemetry.snapshot()["active"]["prompt_tokens"], 22)
+        rt.unload()
+        c.close()
+        snap = board.telemetry.snapshot()
+        self.assertFalse(snap["recent_turns"])
+        self.assertEqual(snap["usage"]["clients"]["total"]["hermes"]["count"], 1)
 
     def test_unload_resets_every_measurement(self):
         with patch("glimmer.local_api.TextTokenizer"):
@@ -63,6 +117,9 @@ class LoadCycleTests(unittest.TestCase):
             }
             for mode in ("manual", "idle", "error"):
                 rt.engine = Mock(previous=())
+                rt.begin()
+                rt.progress(1)
+                rt.record(10, stats, "stop")
                 board.begin("web", 10, "high", "reasoning_effort")
                 turn = board.finish(stats, "stop", 0)
                 self.assertEqual(turn["verify_widths"], {"16": 0, "12": 1, "8": 0})
@@ -79,6 +136,9 @@ class LoadCycleTests(unittest.TestCase):
                 s = board.telemetry.snapshot()
                 self.assertIsNone(rt.engine)
                 self.assertFalse(s["recent_turns"])
+                self.assertFalse(rt.requests)
+                self.assertIsNone(rt.first_token)
+                self.assertEqual(rt.tok_s, 0)
                 self.assertFalse(s["active"])
                 self.assertEqual(s["engine"]["state"], "standby")
                 self.assertEqual(s["cumulative"]["count"], 0)

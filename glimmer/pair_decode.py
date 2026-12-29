@@ -20,6 +20,7 @@ from .nvfp4 import (
     at,
     max_repeat_token_limit,
 )
+from .nvfp4_chat import prepare_chat
 from .nvfp4_draft import EditSpan
 from .sm120 import Z, check
 
@@ -708,6 +709,9 @@ class PairDecoder:
             if hasattr(e, "select_session"):
                 e.select_session(req.session)
             publish[i] = bool(req.session) or (reuse_primary and i == 0 and original)
+            if publish[i] and hasattr(e, "previous"):
+                # Apply the chat prefix policy only to this lane, after binding it.
+                prepare_chat(e, ids)
             tool_lanes[i] = bool(req.tools)
             quick[i] = tool_lanes[i] or limit <= 64
             self.edit_steps[i] = 0

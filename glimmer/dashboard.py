@@ -10,7 +10,7 @@ from collections import deque
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from .performance import Performance
+from .performance import Performance, live_lanes
 from .reasoning import DEFAULT_EFFORT, EFFORTS
 
 # Reuse the existing QALT console, Windows sensors and telemetry schema.
@@ -226,27 +226,11 @@ class GlimmerTelemetry(Telemetry):
             data["cumulative"] = self.performance.summary()
             data["usage"] = self.performance.usage.snapshot()
             # Copy CPU counters only. No device queries, requests or generated text.
-            pair = getattr(getattr(self.runtime, "engine", None), "pair_decoder", None)
-            gpu = getattr(getattr(self.runtime, "engine", None), "g", None)
+            engine = self.runtime.engine
+            gpu = getattr(engine, "g", None)
             phase = getattr(gpu, "latest_phase", None)
             data["gpu_phase"] = dict(phase) if isinstance(phase, dict) else {}
-            now = time.perf_counter()
-            data["lanes"] = [
-                {
-                    "slot": i + 1,
-                    "input": row[0],
-                    "output": row[1],
-                    "lookup": row[2],
-                    "cached": row[3],
-                    "proposed": row[5] if len(row) > 6 else None,
-                    "accepted": row[6] if len(row) > 6 else None,
-                    "decode": (row[1] - 1) / (now - row[4])
-                    if row[1] > 1 and row[4] and now > row[4]
-                    else None,
-                }
-                for i, row in enumerate(list(getattr(pair, "live_lanes", ())))
-                if row is not None
-            ]
+            data["lanes"] = live_lanes(engine)
             revision = str(self.turns[-1]["ts"]) if self.turns else "empty"
             data["revision"] = revision
             if query == "since=" + revision:
@@ -373,15 +357,17 @@ class Dashboard:
         if count == 1 or now > self.first:
             self.telemetry.token(count - 1, self.first, now, False)
 
-    def finish(self, stats, reason, calls):
+    def finish(self, stats, reason, calls, *, active=None):
         t = self.telemetry
+        if active is None:
+            active = t.active
         proposed, accepted = stats["proposed"], stats["accepted"]
         steps = stats["steps"]
         turn = {
             "ts": time.time(),
-            "source": t.active["source"],
-            "reasoning_effort": t.active["reasoning_effort"],
-            "effort_source": t.active["effort_source"],
+            "source": active["source"],
+            "reasoning_effort": active["reasoning_effort"],
+            "effort_source": active["effort_source"],
             "finish_reason": reason,
             "tool_calls": calls,
             "prompt_tokens": stats["prompt"],
@@ -493,8 +479,7 @@ class Dashboard:
             self.transition("unloading")
             rt.unload()
         elif path == "/api/reset-kv":
-            if rt.engine is not None:
-                rt.engine.clear_prefix()
+            rt.reset_kv()
         elif path == "/api/config":
             minutes = body.get("idle_unload_min")
             if (

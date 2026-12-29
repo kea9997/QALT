@@ -37,6 +37,7 @@ from .nvfp4 import (
     resolve_assistant,
 )
 from .nvfp4_chat import TextTokenizer, prepare_chat, prepare_request, ui
+from .performance import live_lanes
 from .reasoning import DEFAULT_LIMIT, MAX_LIMIT, resolve_effort
 from .selective_prefill import SelectivePrefillConfig
 from .smart_unload import (
@@ -579,19 +580,19 @@ def resolve_sampling(request, has_tools):
     if temp is not None:
         if isinstance(temp, bool) or not isinstance(temp, (int, float)):
             raise ValueError("Invalid temperature")
-        if not 0.0 <= float(temp) <= 2.0:
+        if not 0.0 <= temp <= 2.0:
             raise ValueError("Temperature out of range")
     if top_p is not None:
         if isinstance(top_p, bool) or not isinstance(top_p, (int, float)):
             raise ValueError("Invalid top_p")
-        if not 0.0 < float(top_p) <= 1.0:
+        if not 0.0 < top_p <= 1.0:
             raise ValueError("top_p out of range")
     if top_k is not None and (type(top_k) is not int or not 1 <= top_k <= VOCAB):
         raise ValueError("Invalid top_k")
     if rep is not None:
         if isinstance(rep, bool) or not isinstance(rep, (int, float)):
             raise ValueError("Invalid repetition_penalty")
-        if not 1.0 <= float(rep) <= 2.0:
+        if not 1.0 <= rep <= 2.0:
             raise ValueError("repetition_penalty out of range")
     if seed is not None and type(seed) is not int:
         raise ValueError("Invalid seed")
@@ -908,32 +909,40 @@ class Runtime:
                 "finish": finish,
             }
         )
-        self.active_since = None
 
     def metrics(self, queued):
         rows = list(self.requests)
-        state = "idle" if self.engine is not None else "unloaded"
+        engine = self.engine
+        lanes = live_lanes(engine)
+        state = "idle" if engine is not None else "unloaded"
+        rate = 0.0
         if self.active_since is not None:
-            state = "reading" if self.first_token is None else "generating"
+            if lanes:
+                state = "generating" if any(r["output"] for r in lanes) else "reading"
+                rate = round(sum(r["decode"] or 0.0 for r in lanes), 2)
+            elif self.first_token is not None:
+                state, rate = "generating", self.tok_s
+            else:
+                state = "reading"
 
         def mean(field):
             return round(sum(row[field] for row in rows) / max(len(rows), 1), 2)
 
         kv = {}
-        arena = getattr(self.engine, "paged_kv", None)
+        arena = getattr(engine, "paged_kv", None)
         if (
             arena is not None
             and self.backend == "nvfp4"
             and isinstance(arena.mapped_bytes, int)
         ):
-            pair = getattr(self.engine, "pair_decoder", None)
-            lanes = pair.slots if pair else (self.engine,)
+            pair = getattr(engine, "pair_decoder", None)
+            slots = pair.slots if pair else (engine,)
             kv["kv"] = {
                 "paged": True,
-                "active_slots": pair.active_slots if pair else 0,
+                "active_slots": len(lanes),
                 "peak_slots": pair.peak_slots if pair else 0,
-                "mapped_bytes": [lane.paged_kv.mapped_bytes for lane in lanes],
-                "ring_bytes": [lane.rings.mapped_bytes for lane in lanes[1:]],
+                "mapped_bytes": [lane.paged_kv.mapped_bytes for lane in slots],
+                "ring_bytes": [lane.rings.mapped_bytes for lane in slots[1:]],
                 "primary_full_bytes": arena.bytes_for(self.ctx),
             }
         return {
@@ -946,7 +955,7 @@ class Runtime:
             "live": {
                 "state": state,
                 "queued": queued,
-                "tok_s": self.tok_s if state == "generating" else 0.0,
+                "tok_s": rate,
                 "tok_s_mean": mean("decode_tok_s"),
                 "prefill_tok_s_mean": mean("prefill_tok_s"),
             },
@@ -1015,58 +1024,64 @@ class Runtime:
             self.warm_snapshot = None
             print(f"warm snapshot dropped ({reason})", flush=True)
 
-    def sleep(self, reason="idle"):
+    def reset_kv(self):
         if self.engine is not None:
-            if self._host_prefix is not None:
-                self._host_prefix.archive_for_sleep(self.engine)
-            if self.warm_sleep_enabled and self.warm_snapshot is None:
-                snapshot_type = WarmSnapshot
-                if self.backend == "int4":
-                    from .sm86_warm import Sm86WarmSnapshot
-
-                    snapshot_type = Sm86WarmSnapshot
-                self.warm_snapshot = snapshot_type.capture(self.engine)
-            has_warm = self.warm_snapshot is not None
-            if hasattr(self.engine, "host_prefix"):
-                self.engine.host_prefix = None
             self.engine.clear_prefix()
-            self.engine.g.close()
+        # A sleeping engine has detached its RAM cache from the GPU object.
+        if self._host_prefix is not None:
+            self._host_prefix.saved = None
+
+    def _release_engine(self, reason, *, preserve_prefix):
+        engine = self.engine
+        if engine is not None:
+            if preserve_prefix:
+                if self._host_prefix is not None:
+                    self._host_prefix.archive_for_sleep(engine)
+                    engine.host_prefix = None
+                engine.clear_prefix()
+            else:
+                self.reset_kv()
+            engine.g.close()
             self.engine = None
-            self.loaded_free_mib = None
-            self.sleep_since = time.monotonic()
-            self.last_unload_reason = reason
-            if self.smart_monitor is not None:
-                self.smart_monitor.set_loaded_free_mib(None)
-            if self.on_unload:
-                self.on_unload()
-            label = "model warm-slept" if has_warm else "model unloaded"
-            print(f"{label} ({reason})", flush=True)
+        else:
+            self.reset_kv()
+        self.loaded_free_mib = None
+        self.last_unload_reason = reason
+        self.requests.clear()
+        self.first_token = self.active_since = None
+        self.tok_s = 0.0
+        if self.smart_monitor is not None:
+            self.smart_monitor.set_loaded_free_mib(None)
+        if self.on_unload:
+            self.on_unload()
+        label = (
+            "model warm-slept" if self.warm_snapshot is not None else "model unloaded"
+        )
+        print(f"{label} ({reason})", flush=True)
+
+    def sleep(self, reason="idle"):
+        if self.engine is None:
+            return
+        if self.warm_sleep_enabled and self.warm_snapshot is None:
+            snapshot_type = WarmSnapshot
+            if self.backend == "int4":
+                from .sm86_warm import Sm86WarmSnapshot
+
+                snapshot_type = Sm86WarmSnapshot
+            self.warm_snapshot = snapshot_type.capture(self.engine)
+        self.sleep_since = time.monotonic()
+        self._release_engine(reason, preserve_prefix=True)
 
     def unload(self, cold=True, reason="unload"):
+        sleeping = self.warm_snapshot is not None or (
+            self._host_prefix is not None and self._host_prefix.saved is not None
+        )
+        if self.engine is None and not (cold and sleeping):
+            return
         if cold:
             self.drop_warm_snapshot(reason=reason)
-        if self.engine is not None:
-            if not cold and self._host_prefix is not None:
-                self._host_prefix.archive_for_sleep(self.engine)
-                if hasattr(self.engine, "host_prefix"):
-                    self.engine.host_prefix = None
-            self.engine.clear_prefix()
-            self.engine.g.close()
-            self.engine = None
-            self.loaded_free_mib = None
-            self.last_unload_reason = reason
-            if self.smart_monitor is not None:
-                self.smart_monitor.set_loaded_free_mib(None)
-            if self.on_unload:
-                self.on_unload()
-            print(
-                "model unloaded"
-                if reason == "unload"
-                else f"model unloaded ({reason})",
-                flush=True,
-            )
-        if cold and reason == "shutdown" and self._host_prefix is not None:
-            self._host_prefix.saved = None
+            self.sleep_since = 0.0
+        self._release_engine(reason, preserve_prefix=not cold)
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -1075,6 +1090,18 @@ class LocalServer(ThreadingHTTPServer):
     pair_decode = False
     max_batch_size = 4
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pending = queue.Queue(maxsize=32)
+        self.queue_lock = threading.Lock()
+        self.closing = False
+
+    def shutdown(self):
+        # Stop accepting work immediately. Only the GPU owner drains the queue.
+        with self.queue_lock:
+            self.closing = True
+        super().shutdown()
+
     def dispatch(self, job):
         jobs = [job]
         if self.pair_decode and self.runtime.backend == "nvfp4":
@@ -1082,7 +1109,11 @@ class LocalServer(ThreadingHTTPServer):
 
             if eligible(job[1]):
                 try:
-                    jobs.append(self.pending.get(timeout=0.008))
+                    second = self.pending.get(timeout=0.008)
+                    if self.closing:
+                        second[2].cancel()
+                    else:
+                        jobs.append(second)
                 except queue.Empty:
                     pass
                 try:
@@ -1104,23 +1135,24 @@ class LocalServer(ThreadingHTTPServer):
     def serve_forever(self, poll_interval=0.5):
         # HTTP readers can answer telemetry during inference. Only this caller
         # may touch the CUDA context, including dashboard and idle operations.
-        self.pending = queue.Queue(maxsize=32)
-        self.queue_lock = threading.Lock()
-        self.closing = False
         self.listener = threading.Thread(
             target=super().serve_forever, args=(poll_interval,), daemon=True
         )
         self.listener.start()
         try:
-            while self.listener.is_alive():
+            while self.listener.is_alive() and not self.closing:
                 try:
                     handler, req, done = self.pending.get(timeout=poll_interval)
                 except queue.Empty:
                     pass
                 else:
+                    if self.closing:
+                        done.cancel()
+                        break
                     self.dispatch((handler, req, done))
                     del handler, req, done
-                self.service_actions()
+                if not self.closing:
+                    self.service_actions()
         finally:
             with self.queue_lock:
                 self.closing = True
@@ -1347,6 +1379,7 @@ class Handler(BaseHTTPRequestHandler):
             self._chat(rt, req)
         finally:
             if isinstance(rt, Runtime):
+                # The request owner, not record(), ends the busy interval.
                 rt.active_since = None
 
     def _chat(self, rt, req):
@@ -1454,6 +1487,7 @@ class Handler(BaseHTTPRequestHandler):
             engine, options = next(flow)
             if isinstance(engine, Engine):
                 engine.select_session(getattr(self, "session_label", ""))
+            prepare_chat(engine, ids)
             flow.send(engine.generate(ids, limit, **options))
         except StopIteration:
             pass
@@ -1490,7 +1524,6 @@ class Handler(BaseHTTPRequestHandler):
         if self.monitor and rt.engine is None:
             self.monitor.transition("loading")
         engine = rt.load()
-        prepare_chat(engine, ids)
         effort, effort_src = resolve_effort(req)
         if self.monitor:
             self.monitor.begin(self.source, len(ids), effort, effort_src)
@@ -1685,7 +1718,7 @@ class Handler(BaseHTTPRequestHandler):
                 "Output limit reached. Increase the token budget or split the request.",
             )
         reason = "tool_calls" if calls else ("stop" if done else "length")
-        if isinstance(rt, Runtime):
+        if isinstance(rt, Runtime) and self.source != "soak":
             rt.record(len(ids), stats, reason)
         if self.monitor:
             metrics = self.monitor.finish(stats, reason, len(calls))

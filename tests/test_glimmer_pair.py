@@ -1,8 +1,9 @@
 """CPU coverage for paired scheduling, per-request state and fallback."""
 
 import queue
+import threading
 import unittest
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
@@ -10,10 +11,9 @@ import numpy as np
 
 from glimmer.bench_concurrent import compare
 from glimmer.guards import NonFiniteLogits
-from glimmer.local_api import LocalServer, gpu_rows
+from glimmer.local_api import LocalServer, Runtime, gpu_rows, normalize
 from glimmer.nvfp4 import STOP
 from glimmer.pair_api import (
-    DeferredMonitor,
     eligible,
     prefer_serial,
     sticky_order,
@@ -205,6 +205,31 @@ class PairTests(unittest.TestCase):
         self.assertEqual(out, [[], [], [], [44] * 3])
         self.assertEqual(d.previous, (12, 44, 44))
         pair.slots[0].generate.assert_not_called()
+
+    def test_short_followup_only_prepares_its_bound_lane(self):
+        pair = fake_pair(4)
+        primary, *_, peer = pair.slots
+        primary.previous = peer.previous = tuple(range(200))
+        peer.draft_floor = 0
+
+        def bind(label):
+            self.assertEqual(label, "client")
+            self.assertEqual(len(peer.previous), 200)
+
+        def prefill(*args, **kwargs):
+            self.assertEqual(len(peer.previous), 35)
+            return [44], {"prefill_s": 0.1}
+
+        peer.select_session = bind
+        peer.generate.side_effect = prefill
+        pair.generate(
+            [list(range(100)), None],
+            [2, 0],
+            sessions=("client", ""),
+            initial_slots=(3,),
+            refill=lambda i: None,
+        )
+        self.assertEqual(len(primary.previous), 200)
 
     def test_direct_decoder_maps_unbacked_rings_before_prefill(self):
         pair = fake_pair()
@@ -398,15 +423,31 @@ class PairTests(unittest.TestCase):
                 pair.generate([[1], [2]], [2, 2], sampling=sampling)
         pair.slots[0].generate.assert_not_called()
 
-    def test_second_monitor_does_not_replace_live_primary(self):
-        board = Mock()
-        second = DeferredMonitor(board)
-        second.begin("api", 10)
-        second.finish({"generated": 2}, "tool_calls", 1)
-        board.begin.assert_not_called()
-        second.flush()
-        board.begin.assert_called_once_with("api", 10)
-        board.finish.assert_called_once_with({"generated": 2}, "tool_calls", 1)
+    def test_out_of_range_sampler_does_not_abort_batch(self):
+        for key in ("temperature", "top_p", "repetition_penalty"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                normalize(request(**{key: 10**400}))
+
+    @patch("glimmer.local_api.hardware_metrics", return_value={})
+    def test_live_metrics_during_peer_completion_and_refill(self, _hardware):
+        with patch("glimmer.local_api.TextTokenizer"):
+            rt = Runtime(262144, 0)
+        pair = fake_pair()
+        rt.engine = NS(pair_decoder=pair)
+        rt.begin()
+        rt.progress(1)
+        pair.live_lanes = [(10, 11, 0, 0, 9), (20, 41, 0, 0, 8)]
+        with patch("time.perf_counter", return_value=10):
+            self.assertEqual(rt.metrics(0)["live"]["tok_s"], 30)
+            rt.record(20, {"tg": 20, "cached": 0}, "stop")
+            pair.live_lanes[1] = (30, 0, 0, None, None)
+            live = rt.metrics(0)["live"]
+            self.assertEqual(live["state"], "generating")
+            self.assertEqual(live["tok_s"], 10)
+            pair.live_lanes[0] = None
+            live = rt.metrics(0)["live"]
+            self.assertEqual(live["state"], "reading")
+            self.assertEqual(live["tok_s"], 0)
 
     def test_memory_bound(self):
         layer = NS(cap=6656)
@@ -764,8 +805,72 @@ class PairTests(unittest.TestCase):
             pair.generate([[1], [2]], [1, 8180])
         pair.slots[0].generate.assert_not_called()
 
+    def test_shutdown_seals_queue_while_owner_finishes(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def busy(_):
+            entered.set()
+            release.wait(4)
+
+        with LocalServer(("127.0.0.1", 0), Mock()) as server:
+            server.runtime = NS(idle=0)
+            owner = threading.Thread(target=server.serve_forever, args=(0.01,))
+            owner.start()
+            try:
+                first, second = Future(), Future()
+                server.pending.put((NS(chat=busy), request(), first))
+                self.assertTrue(entered.wait(2))
+                waiting = Mock()
+                server.pending.put((waiting, request(), second))
+                server.shutdown()
+                self.assertTrue(server.closing)
+                with self.assertRaises(CancelledError):
+                    server.submit_chat(waiting, request())
+            finally:
+                release.set()
+                server.shutdown()
+                owner.join(2)
+            self.assertFalse(owner.is_alive())
+            self.assertIsNone(first.result(timeout=0))
+            self.assertTrue(second.cancelled())
+            waiting.chat.assert_not_called()
+
+    def test_refill_closing_during_preparation_leaves_head_queued(self):
+        pair = fake_pair()
+        engine = NS(draft=NS(head=True), prefix_length=lambda _: 0, pair_decoder=pair)
+        srv = NS(
+            runtime=NS(
+                engine=engine, legacy_decode=False, begin=Mock(), active_since=1
+            ),
+            dashboard=None,
+            pending=queue.Queue(),
+            closing=False,
+        )
+
+        def prep(api, rt, req, slot):
+            if req["i"] == 2:
+                srv.closing = True
+            return [req["i"]], 5 if req["i"] == 0 else 2, False, [], {}
+
+        def flow(*args):
+            yield engine, {"on_tokens": Mock()}
+
+        jobs = [(NS(completion_flow=flow), request(i=i), Future()) for i in range(3)]
+        srv.pending.put(jobs[2])
+        with patch("glimmer.pair_api.prepare", side_effect=prep):
+            self.assertTrue(try_pair(srv, jobs[:2], NS(TemplateError=ValueError)))
+        self.assertIs(srv.pending.get_nowait(), jobs[2])
+        self.assertFalse(jobs[2][2].done())
+        for _, _, done in jobs[:2]:
+            self.assertIsNone(done.result(timeout=0))
+
     def test_fallback_keeps_fifo_and_errors_separate(self):
-        srv = NS(pair_decode=True, runtime=NS(backend="nvfp4"), pending=queue.Queue())
+        srv = NS(
+            pair_decode=True,
+            runtime=NS(backend="nvfp4"),
+            pending=queue.Queue(),
+            closing=False,
+        )
         order = []
 
         def fail(_):
@@ -819,7 +924,12 @@ class PairTests(unittest.TestCase):
             self.assertEqual(bad.reply.call_count, int(mode == "tool"))
 
     def test_shared_failure_releases_both_readers(self):
-        srv = NS(pair_decode=True, runtime=NS(backend="nvfp4"), pending=queue.Queue())
+        srv = NS(
+            pair_decode=True,
+            runtime=NS(backend="nvfp4"),
+            pending=queue.Queue(),
+            closing=False,
+        )
         a, b = [(Mock(), request(), Future()) for _ in range(2)]
         srv.pending.put(b)
         with patch("glimmer.pair_api.try_pair", side_effect=RuntimeError("graph")):

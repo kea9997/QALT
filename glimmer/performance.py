@@ -3,9 +3,37 @@
 import json
 import os
 import sys
+import time
 from collections import deque
 from datetime import date, timedelta
 from pathlib import Path
+
+
+def live_lanes(engine):
+    """Take one CPU-only snapshot and use each lane's own first-token clock."""
+    pair = getattr(engine, "pair_decoder", None)
+    rows = getattr(pair, "live_lanes", None)
+    if not isinstance(rows, (tuple, list)):
+        return []
+    rows = tuple(rows)
+    now = time.perf_counter()
+    return [
+        {
+            "slot": i + 1,
+            "input": row[0],
+            "output": row[1],
+            "lookup": row[2],
+            "cached": row[3],
+            "proposed": row[5] if len(row) > 6 else None,
+            "accepted": row[6] if len(row) > 6 else None,
+            "decode": (row[1] - 1) / (now - row[4])
+            if row[1] > 1 and row[4] and now > row[4]
+            else None,
+        }
+        for i, row in enumerate(rows)
+        if row is not None
+    ]
+
 
 LIMIT = 100
 FIELDS = frozenset(
@@ -244,7 +272,7 @@ class Performance:
         t["prompt"] += row["prompt_tokens"]
         t["cached"] += row["cached_tokens"]
         t["output"] += row["completion_tokens"]
-        t["ttft_s"] += prefill_s if prefill_s is not None else row["ttft_s"]
+        t["ttft_s"] += row["ttft_s"]
         # The first output token belongs to prefill. Legacy records only have rates.
         for stage, count, elapsed in (
             ("prefill", row["new_tokens"], prefill_s),

@@ -65,29 +65,60 @@ def prepare(api, rt, req, slot):
     return ids, limit, short, messages, functions
 
 
-class DeferredMonitor:
-    """Only the primary stream owns the dashboard live row. Record each on finish."""
+class LaneMonitor:
+    """Record each completion immediately. Only one live turn owns the console."""
 
     def __init__(self, board):
         self.board = board
-        self.result = None
+        self.active = self.first = None
 
-    def begin(self, *args):
-        self.args = args
+    def begin(self, source, count, effort, effort_source):
+        self.start = time.perf_counter()
+        self.active = {
+            "source": source,
+            "prompt_tokens": count,
+            "cached_tokens": 0,
+            "new_tokens": count,
+            "generated_tokens": 0,
+            "phase": "prefilling",
+            "ttft_s": None,
+            "live_decode_tok_s": 0,
+            "reasoning_effort": effort,
+            "effort_source": effort_source,
+        }
+        self._claim()
+
+    def _claim(self):
+        t = self.board.telemetry
+        with t.lock:
+            if t.active is None:
+                t.active = self.active
+                t.turn_start = self.start
+                t.engine.update(loaded=True, state="prefilling")
+            return t.active is self.active
 
     def progress(self, count):
-        pass
+        now = time.perf_counter()
+        if self.first is None:
+            self.first = now
+        if self._claim() and (count == 1 or now > self.first):
+            self.board.telemetry.token(count - 1, self.first, now, False)
 
     def prefix(self, cached):
-        pass
+        if self._claim():
+            self.board.prefix(cached)
 
-    def finish(self, *args):
-        self.result = args
+    def finish(self, stats, reason, calls):
+        try:
+            return self.board.finish(stats, reason, calls, active=self.active)
+        finally:
+            self.close()
 
-    def flush(self):
-        if self.result is not None:
-            self.board.begin(*self.args)
-            self.board.finish(*self.result)
+    def close(self):
+        t = self.board.telemetry
+        with t.lock:
+            if t.active is self.active:
+                t.active = None
 
 
 def session_label(job):
@@ -193,7 +224,7 @@ def try_pair(server, jobs, api):
     callbacks = [None] * nslots
     options = [None] * nslots
     budget_blocked = set()
-    deferred = []
+    monitors = [None] * nslots
     blocked = None
     draining = False
     admitted = sum(j is not None for j in jobs)
@@ -228,6 +259,8 @@ def try_pair(server, jobs, api):
                     handler.reply(500, err)
         except OSError:
             pass
+        if monitors[i]:
+            monitors[i].close()
         done.set_result(None)
 
     def emit(i, tokens):
@@ -244,6 +277,8 @@ def try_pair(server, jobs, api):
         if done.done():
             return
         if i in disconnected:
+            if monitors[i]:
+                monitors[i].close()
             done.set_result(None)
             return
         if pair.errors[i] is not None:
@@ -297,10 +332,9 @@ def try_pair(server, jobs, api):
         ids, limit, short, messages, functions = ready[i]
         disconnected.discard(i)
         handler.streaming = False
-        handler.monitor = server.dashboard
-        if i and server.dashboard:
-            handler.monitor = DeferredMonitor(server.dashboard)
-            deferred.append(handler.monitor)
+        handler.monitor = monitors[i] = (
+            LaneMonitor(server.dashboard) if server.dashboard else None
+        )
         flow = handler.completion_flow(rt, ids, functions, limit, req, short, messages)
         flows[i] = flow
         try:
@@ -383,14 +417,20 @@ def try_pair(server, jobs, api):
         ):
             budget_blocked.add(i)
             return
+        # Preparation and VRAM reservation can overlap a shutdown request.
+        # The owner is the sole consumer, so this check commits admission.
+        if getattr(server, "closing", False):
+            return
         if pending.get_nowait() is not candidate:
             raise RuntimeError("Unexpected queue consumer")
         blocked = None
         budget_blocked.clear()
         admitted += 1
+        jobs[i], ready[i] = candidate, row
         if flows[i]:
             flows[i].close()
-        jobs[i], ready[i] = candidate, row
+        if monitors[i]:
+            monitors[i].close()
         return open_lane(i)
 
     try:
@@ -429,13 +469,13 @@ def try_pair(server, jobs, api):
         for job in jobs:
             if job is not None and not job[2].done():
                 job[2].set_exception(RuntimeError("Batch aborted"))
-        for flow in flows:
-            if flow is not None:
-                flow.close()
-        rt.active_since = None
-        rt.last = time.monotonic()
-        for monitor in deferred:
-            monitor.flush()
-        if server.dashboard:
-            server.dashboard.sync()
+        try:
+            for flow in flows:
+                if flow is not None:
+                    flow.close()
+        finally:
+            rt.active_since = None
+            rt.last = time.monotonic()
+            if server.dashboard:
+                server.dashboard.sync()
     return True
