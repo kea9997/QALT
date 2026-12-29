@@ -13,6 +13,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .agent_tools import load_unique_json
+
 LOCAL = "127.0.0.1"
 MAX_BODY = 16 * 1024 * 1024
 NETWORK = (OSError, http.client.HTTPException)
@@ -268,7 +270,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         pool = self.server.pool
         try:
-            req = json.loads(body)
+            req = load_unique_json(body)
             if not isinstance(req, dict) or req.get("model", pool.model) != pool.model:
                 raise ValueError
         except (ValueError, RecursionError):

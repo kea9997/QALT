@@ -106,6 +106,16 @@ python -m glimmer --model "$MODEL" --assistant "$ASSISTANT" --check \
 
 Omit the assistant for ordinary greedy generation. Use stdin for a private prompt. Output statistics include internal reasoning tokens and exclude model loading. The first generation includes CUDA graph setup. The context budget defaults to 131,072 tokens including the prompt and output. The default generation limit is 2,048. Use `--limit` to change it. The chat template defaults here to low reasoning. A missing final answer is reported as an error.
 
+## Windows NVFP4 prompt memory and API compatibility
+
+Prompt chunks still default to a maximum of 4,608 tokens. When the memory estimate is too high, automatic sizing tries 4,096, 3,072, 2,048 and 1,024 before the 512-token path. An explicit chunk size is not silently changed. This is a preflight estimate, not a guarantee against a later allocation failure.
+
+The ordered attention and feed-forward passes reuse one workspace. With the default chunk, 262,144-token context and sparse attention disabled, this saves 181.5 MiB of scratch and 52 MiB of unused sparse bounds. Non-final prefix chunks still write every layer's KV and all five draft taps. Only the final layer's unused work after the KV write is skipped.
+
+In the chat API a normally terminated empty message to a declared zero-argument tool can represent an empty object. The shortcut rejects unknown tools, incomplete generations and schemas with parameters. Repeated ATEM closing tags in a private draft can trigger the existing text-only recovery path. JSON object keys must be unique, including in serialized tool arguments from earlier messages.
+
+These optimizations were evaluated against [Basalt 0.12.0](https://github.com/jesdga95/basalt/releases/tag/v0.12.0). The QALT implementation uses its own CUDA paths. It does not require a Basalt installation.
+
 ## Implementation
 
 The placement and pipeline details below describe the default dual-GPU CLI configuration.

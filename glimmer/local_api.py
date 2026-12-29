@@ -20,7 +20,7 @@ from pathlib import Path
 from jinja2 import TemplateError
 
 from . import __version__
-from .agent_tools import parse_arguments
+from .agent_tools import load_unique_json, parse_arguments
 from .apply_ko_dflash2 import INT4_ASSISTANT, resolve_int4_assistant
 from .block_kv import BlockKvConfig, BlockKvStore
 from .guards import NonFiniteLogits, StopSequenceFilter
@@ -207,18 +207,47 @@ def resolve_tool_name(name, functions):
     return None
 
 
+def _empty_invocation(schema):
+    # Empty ATEM messages carry no evidence about parameters. Reject even
+    # optional fields and unfamiliar constraints rather than guessing values.
+    return (
+        isinstance(schema, dict)
+        and not schema.keys()
+        - {
+            "type",
+            "properties",
+            "required",
+            "additionalProperties",
+            "description",
+            "title",
+            "$schema",
+        }
+        and schema.get("type", "object") == "object"
+        and schema.get("properties", {}) == {}
+        and schema.get("required", []) == []
+        and isinstance(schema.get("additionalProperties", False), bool)
+    )
+
+
 def unpack_call(name, body, functions):
     """Accept one complete ATEM call addressed to a declared function."""
-    match = CALL.fullmatch(body)
-    if not match or html.unescape(match[1]) != name:
-        raise InvalidToolCall("Invalid or undeclared tool call")
     resolved = resolve_tool_name(name, functions)
     if resolved is None:
         raise InvalidToolCall("Invalid or undeclared tool call")
+    schema = functions[resolved].get("parameters", {})
+    if body.strip():
+        match = CALL.fullmatch(body)
+        if not match or html.unescape(match[1]) != name:
+            raise InvalidToolCall("Invalid tool call")
+        rest = match[2]
+        if schema is None:
+            schema = {}
+    elif _empty_invocation(schema):
+        rest = ""
+    else:
+        raise InvalidToolCall("Missing tool arguments")
     name = resolved
-    schema = functions[name].get("parameters") or {}
     raw = {}
-    rest = match[2]
     while rest:
         field = PARAM.match(rest)
         if not field or '<atem:parameter name="' in field[2]:
@@ -241,7 +270,7 @@ def unpack_call(name, body, functions):
     }
 
 
-def response_parts(text, functions, complete):
+def response_parts(text, functions, complete, *, native_stop=True):
     """Ignore private and intermediate frames. Never expose a partial tool call."""
     calls = []
     visible = ""
@@ -256,6 +285,8 @@ def response_parts(text, functions, complete):
             visible = body.strip().rstrip("\ufffd")
             break
         elif complete and name not in ("self", "commentary"):
+            if not body.strip() and not native_stop:
+                raise InvalidToolCall("Tool message interrupted")
             calls.append(unpack_call(name, body, functions))
     return visible, calls
 
@@ -336,6 +367,25 @@ def build_timings(stats):
     return out
 
 
+_REPEATED_CLOSERS = re.compile(r"(?:</atem:(?:function_calls|invoke|parameter)>\s*){4}")
+
+
+def _private_tag_loop(text):
+    """Recognize a closed draft followed by spurious ATEM closing tags."""
+    frames = text.split("<|eom|>")
+    for frame in frames[:-1]:
+        match = FRAME.match(frame.removeprefix("<|start|>assistant"))
+        if not match or match[1] not in ("self", "commentary"):
+            return False
+    match = FRAME.match(frames[-1].removeprefix("<|start|>assistant"))
+    if not match or match[1] != "self":
+        return False
+    body = match[2]
+    start = body.rfind("<atem:function_calls>")
+    end = body.find("</atem:function_calls>", start) if start >= 0 else -1
+    return end > start >= 0 and bool(_REPEATED_CLOSERS.match(body, end))
+
+
 class ToolLoop:
     """Stop a single unfinished tool argument or private loop with a long periodic suffix."""
 
@@ -345,8 +395,18 @@ class ToolLoop:
         self.functions = functions
         self.prefix = prefix
         self.check_at = 512
+        self.tag_check_at = 128
         self.recipient = None
         self._digits = {}
+
+    def _check_draft_tags(self, out):
+        # Decode only a short suffix unless it looks like repeated markup.
+        if "</atem:" in self.tok.decode(out[-96:]) and _private_tag_loop(
+            self.prefix + self.tok.decode(out)
+        ):
+            self.recipient = "self"
+            return True
+        return False
 
     def _is_digit(self, token_id):
         hit = self._digits.get(token_id)
@@ -368,8 +428,17 @@ class ToolLoop:
         )
 
     def __call__(self, out):
-        if len(out) < self.check_at or len(out) + 256 > self.limit or out[-1] in STOP:
+        if not out or len(out) + 256 > self.limit or out[-1] in STOP:
             return False
+        tag_probe = len(out) >= self.tag_check_at
+        if tag_probe:
+            self.tag_check_at = len(out) + 96
+            tag_probe = len(set(out[-48:])) <= 20
+        periodic = len(out) >= self.check_at
+        if not periodic and not tag_probe:
+            return False
+        if not periodic:
+            return self._check_draft_tags(out)
         self.check_at = len(out) + 128
         tail = out[-512:]
         period = self._find_period(tail)
@@ -381,8 +450,12 @@ class ToolLoop:
             period = self._find_period(norm_tail)
             normalized = period is not None
         if period is None:
-            return False
-        frames = (self.prefix + self.tok.decode(out)).split("<|eom|>")
+            return tag_probe and self._check_draft_tags(out)
+        decoded = self.prefix + self.tok.decode(out)
+        if _private_tag_loop(decoded):
+            self.recipient = "self"
+            return True
+        frames = decoded.split("<|eom|>")
         for prior in frames[:-1]:
             prev = FRAME.match(prior.removeprefix("<|start|>assistant"))
             if not prev or prev[1] not in ("self", "commentary"):
@@ -592,7 +665,7 @@ def normalize(request, *, model_id=MODEL, int4=False):
         for call in m.get("tool_calls") or ():
             fn = call["function"]
             if isinstance(fn["arguments"], str):
-                fn["arguments"] = json.loads(fn["arguments"])
+                fn["arguments"] = load_unique_json(fn["arguments"])
             if not isinstance(fn["arguments"], dict):
                 raise TypeError("Tool arguments must be objects")
     tools = request.get("tools") or []
@@ -1264,7 +1337,7 @@ class Handler(BaseHTTPRequestHandler):
             or len(self.headers.get_all("Content-Length")) != 1
         ):
             raise ValueError("Expected JSON")
-        return json.loads(self.rfile.read(size))
+        return load_unique_json(self.rfile.read(size))
 
     def chat(self, req):
         rt = self.server.runtime
@@ -1556,7 +1629,9 @@ class Handler(BaseHTTPRequestHandler):
             print(f"tool loop discarded={offset - len(seed)}", flush=True)
         done = out[-1] in STOP or stop_matched
         decoded = prefix + rt.tok.decode(out)
-        text, calls = response_parts(decoded, functions, done)
+        text, calls = response_parts(
+            decoded, functions, done, native_stop=out[-1] in STOP
+        )
         reasoning = response_reasoning(decoded, complete=True) if emit_reasoning else ""
         if calls and is_cross_turn_tool_loop(messages, calls):
             print(f"cross-turn tool loop blocked discarded={total}", flush=True)

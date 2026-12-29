@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from PIL import Image
 
-from glimmer import dashboard, sm86_warm, smart_unload
+from glimmer import __version__, dashboard, sm86_warm, smart_unload
 from glimmer import local_api as api
 from glimmer import sm86_engine as sm
 from glimmer.nvfp4 import _FINAL, _SELF, STOP, AnswerBudget, Sampler
@@ -1009,14 +1009,14 @@ class HttpTests(unittest.TestCase):
                 "backend": "int4",
                 "device": 1,
                 "max_context": 262144,
-                "version": "2.7.0",
+                "version": __version__,
             },
         )
         self.rt.engine = self.engine
         self.assertTrue(self.request("/health", auth=False)["loaded"])
         self.request("/v1/models", auth=False, status=401)
         model = self.request("/v1/models")["data"][0]
-        self.assertEqual(model["engine_version"], "2.7.0")
+        self.assertEqual(model["engine_version"], __version__)
         self.assertEqual((model["id"], model["kv_cache_dtype"]), ("local-int4", "fp16"))
         self.request(body={**self.body, "model": api.MODEL}, status=400)
         self.rt.backend, self.rt.model_id = "nvfp4", api.MODEL
@@ -1111,7 +1111,7 @@ class HttpTests(unittest.TestCase):
             data = self.request("/metrics", auth=False)
             self.assertEqual(
                 data["engine"],
-                {"model": "local-int4", "version": "2.7.0", "backend": "int4"},
+                {"model": "local-int4", "version": __version__, "backend": "int4"},
             )
             self.assertEqual(
                 data["hardware"],

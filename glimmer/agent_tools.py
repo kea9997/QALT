@@ -16,6 +16,11 @@ def _unique_object(pairs):
     return result
 
 
+def load_unique_json(data):
+    """Reject ambiguous names in request envelopes and nested tool objects."""
+    return json.loads(data, object_pairs_hook=_unique_object)
+
+
 def _types(schema):
     if not isinstance(schema, dict):
         return ()
@@ -103,7 +108,7 @@ def parse_arguments(raw, schema):
     for key, text in raw.items():
         types = _types(_field(schema, key))
         if types and "string" not in types:
-            args[key] = json.loads(text, object_pairs_hook=_unique_object)
+            args[key] = load_unique_json(text)
         else:
             args[key] = text
     _validate(args, schema)

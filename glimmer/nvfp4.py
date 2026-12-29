@@ -242,12 +242,45 @@ def local_capacity(ctx, chunk):
     return min(ctx, 2048 + max(2048, chunk))
 
 
-def memory(ctx, chunk):
+def _split_bytes(ctx, rows):
+    split_rows = rows if ctx > 262144 else min(rows, 512)
+    return max(split_rows * 4, 16 * DECODE_SPLITS) * 32 * 132 * 4
+
+
+def scratch_layout(ctx, chunk):
+    """Shared workspace for consecutive attention and feed-forward phases."""
+    q = chunk * 8704 * 2
+    a = q + chunk * 8192
+    attn = a + chunk * 8192
+    end = attn + _split_bytes(ctx, chunk)
+    return max(end, chunk * FF * 4), q, a, attn
+
+
+def memory(ctx, chunk, *, sparse=True):
     return (
         39 * local_capacity(ctx, chunk) * 1024
         + 13 * ctx * 288
-        + 13 * ((ctx + 63) // 64) * 1024
+        + (13 * ((ctx + 63) // 64) * 1024 if sparse else 0)
     )
+
+
+def prefill_bytes(ctx, chunk, sparse):
+    rows = (chunk + 127) // 128 * 128
+    # Retain the conservative headroom of the original preflight; subtract
+    # only the allocations eliminated by sharing the two scratch lifetimes.
+    size, _, _, attn = scratch_layout(ctx, rows)
+    old = rows * FF * 4 + attn + _split_bytes(ctx, rows)
+    return (
+        memory(ctx, chunk, sparse=sparse) + 1.70 * 2**30 + rows * 410000 - (old - size)
+    )
+
+
+def fit_prefill(ctx, chunk, budget, sparse):
+    """Preserve long prefill under pressure without changing a manual choice."""
+    for rows in (chunk, 4096, 3072, 2048, 1024):
+        if 512 < rows <= chunk and prefill_bytes(ctx, rows, sparse) <= budget:
+            return rows
+    return min(chunk, 512)
 
 
 class Shards:
@@ -580,7 +613,11 @@ class Layer:
             if not self.local and engine.paged_kv is not None
             else g.alloc(self.cap * (1024 if self.local else 288))
         )
-        self.bounds = None if self.local else g.alloc(((self.cap + 63) // 64) * 1024)
+        self.bounds = (
+            g.alloc(((self.cap + 63) // 64) * 1024)
+            if not self.local and engine.sparse_global
+            else None
+        )
         p = PREFIX + f"layers.{i}."
         a, m = p + "self_attn.", p + "mlp."
         lp = f"layers.{i}"
@@ -729,13 +766,24 @@ class Engine:
         g = self.g = GPU()
         base = (14.60 + (1.85 if assistant else 0)) * 2**30 + ctx * 512 + 2**29
         free = g.free_memory()
+        if sparse_global is None:
+            raw_sp = os.environ.get("QALT_SPARSE_GLOBAL", "0").strip().lower()
+            sparse_global = raw_sp not in ("0", "false", "off", "no")
+        self.sparse_global = bool(sparse_global and grouped)
         g.lt = None
+        if auto and chunk > 512:
+            candidate = fit_prefill(ctx, chunk, free - base, self.sparse_global)
+            if candidate != chunk:
+                warnings.warn(
+                    f"VRAM preflight reduced prefill from {chunk} to {candidate} tokens",
+                    RuntimeWarning,
+                )
+                chunk = candidate
         if chunk > 512:
             from .lt_fp4 import Lt
 
-            extra = 1.70 * 2**30 + chunk * 410000
             try:
-                if base + memory(ctx, chunk) + extra > free:
+                if base + prefill_bytes(ctx, chunk, self.sparse_global) > free:
                     raise MemoryError("Insufficient dedicated VRAM for long prefill")
                 g.lt = Lt(g)
             except (OSError, MemoryError) as exc:
@@ -744,7 +792,7 @@ class Engine:
                     raise
                 chunk = 512
                 warnings.warn(f"{exc}. Using the 512-token path.", RuntimeWarning)
-        if base + memory(ctx, chunk) > free:
+        if base + memory(ctx, chunk, sparse=self.sparse_global) > free:
             g.close()
             raise MemoryError(
                 "Insufficient dedicated VRAM. Check for another loaded model, reduce --ctx or omit --assistant."
@@ -777,10 +825,6 @@ class Engine:
         # cuBLASLt prefill. Without Lt, keep the BF16 projection layout.
         self.native_attention = bool(grouped and native_attention and g.lt)
         self.v160_attention = v160_attention
-        if sparse_global is None:
-            raw_sp = os.environ.get("QALT_SPARSE_GLOBAL", "0").strip().lower()
-            sparse_global = raw_sp not in ("0", "false", "off", "no")
-        self.sparse_global = bool(sparse_global and grouped)
         self.sparse_k_mid = int(sparse_k_mid)
         self.sparse_rad_alpha = float(sparse_rad_alpha)
         self.bounds_end = 0
@@ -801,12 +845,12 @@ class Engine:
             g.alloc(chunk * D * 2),
             g.alloc(chunk * D * 2),
         )
-        self.z, self.q, self.a = (
-            g.alloc(chunk * 8704 * 2),
-            g.alloc(chunk * 8192),
-            g.alloc(chunk * 8192),
-        )
-        self.gu, self.h = g.alloc(chunk * FF * 4), g.alloc(16 * FF * 2)
+        # All lanes use the same ordered stream. Attention finishes before
+        # the gate/up projection, including during captured draft passes.
+        size, q, a, attn = scratch_layout(ctx, chunk)
+        self.gu = self.z = g.alloc(size)
+        self.q, self.a, self.attn = (at(self.z, offset) for offset in (q, a, attn))
+        self.h = g.alloc(16 * FF * 2)
         # The draft FC consumes five concatenated features, but only for
         # the trailing window. Its quantization can reuse the MLP scratch.
         elements = chunk * FF
@@ -827,8 +871,6 @@ class Engine:
         self.sample_status = g.alloc(16 * 4)
         self.keep = g.alloc(2 * 256 * 4)
         self.screen_tmp = g.alloc(2 * 16 * 16 * 16 * 8)
-        split_rows = chunk if ctx > 262144 else min(chunk, 512)
-        self.attn = g.alloc(max(split_rows * 4, 16 * DECODE_SPLITS) * 32 * 132 * 4)
         self.trig = g.alloc(ctx * 512)
         use_warm = (
             can_warm
@@ -1143,6 +1185,11 @@ class Engine:
         for i, l in enumerate(self.layers):
             gain = l.qkv(self.x, self.z, n) or P()
             if peer is None:
+                # A non-final prompt chunk has no logits. Only its K/V and
+                # earlier draft taps survive. Keep all writes, skip the tail.
+                if not scores and i == len(self.layers) - 1 and i not in TAPS:
+                    self.write_kv(l, n, tree, gain)
+                    return
                 self.write_attention(l, n, tree, gain, share, panel_limit)
             else:
                 peer.attention(i)
@@ -1161,9 +1208,8 @@ class Engine:
             call("sandwich", n, 256, self.y, self.r, l.end, pre, self.x, tap, P())
         self.output(n, scores, sample_mode, tree, peer)
 
-    def write_attention(self, l, n, tree, gain, share, panel_limit=None):
-        call = self.g.launch
-        call(
+    def write_kv(self, l, n, tree, gain):
+        self.g.launch(
             "writekv",
             9 * n,
             128,
@@ -1177,6 +1223,10 @@ class Engine:
             tree,
             gain,
         )
+
+    def write_attention(self, l, n, tree, gain, share, panel_limit=None):
+        call = self.g.launch
+        self.write_kv(l, n, tree, gain)
         if n > 16:
             self.attention(n, l, False, gain, panel_limit)
         elif self.grouped:
