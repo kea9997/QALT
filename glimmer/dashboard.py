@@ -625,9 +625,13 @@ class Web:
             return self.reply(200, center.status())
         if path == "/api/bench/history":
             return self.reply(200, {"runs": center.records()})
-        if path in ("/api/bench/result", "/api/bench/html"):
+        if path in ("/api/bench/result", "/api/bench/html", "/api/bench/tokspeed"):
             try:
                 data = center.detail(query)
+                if path == "/api/bench/tokspeed":
+                    from .tokspeed import export
+
+                    return self.reply(200, export(data))
                 if path == "/api/bench/html":
                     from .quality_report import render_html
 

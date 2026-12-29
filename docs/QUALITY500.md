@@ -73,3 +73,18 @@ Both engines use greedy decoding, low reasoning effort, a 262,144-token context 
 The report compares identical ordered prompt token digests, case definitions including expected values, output caps and configuration. It rejects missing, duplicate, reordered and incompatible rows. Each engine runs once. The main time metric sums request durations including prompt processing and generation. It excludes model loading, tokenization, warm-up, cache resets and scoring. Basalt includes native pipe transport and QALT runs in process. TTFT uses the first observed output token, including reasoning. In-process notifications may contain a group of tokens. Different output lengths, kernel choices, thermals and run order can affect latency.
 
 Open `report.html` offline to filter disagreements and inspect the public outputs. `summary.json` stores aggregate metrics and per-case miss categories. `report.md` provides a compact text view. Raw JSONL files contain public answers, parsed call arguments and token digests. No private reasoning text is saved. Validate the harness with `python -m unittest tests.test_glimmer_quality500`.
+
+## TokSpeed export in 2.9
+
+In Benchmark Center select a completed result and choose **TokSpeed**. Review the fields, then save the aggregate JSON or open a private preview on TokSpeed. The direct link uses a URL fragment and requires the matching TokSpeed site update. Browser history and extensions may see this link. Each publication needs an explicit choice on TokSpeed. The regular JSON and HTML contain per-question details and should stay local.
+
+For offline conversion, run either command from the repository root. Use a new output filename.
+
+```sh
+python -m glimmer.tokspeed path/to/details.json report.tokspeed.json
+python -m glimmer.tokspeed path/to/bench-sm86-kv.jsonl sm86.tokspeed.json
+```
+
+The exporter reads a sibling samples.json for the GPU when available. It leaves unmatched or missing hardware unknown. Confirm the original device in TokSpeed before ranking. Use the TokSpeed engine page to import multiple reports. No model load, inference or outbound HTTP is required to create the file.
+
+The tokspeed-engine/1 allowlist contains a fixed model and assistant profile, Quality 500 version, mode, GPU label and source, configured date, seed, context, slot and decoding settings, engine versions and aggregate results. It excludes prompts, answers, calls, paths, local run IDs, raw telemetry and machine names. Quick, Standard, Full and Competitive are separate groups. The SM86 importer accepts single-round complete INT4 runs with static or automatic KV, ignores prefix replays and excludes experimental INT8. It uses engine decode timing and prefill as a first-token proxy, so it has its own profile.

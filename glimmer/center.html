@@ -126,6 +126,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;padding:13
 @media(max-width:380px){.mode svg{display:none}.score{grid-template-columns:75px 1fr;gap:10px}.ring b{font-size:16px}.metrics strong{font-size:15px}.frame{padding-inline:10px}.top .logo{display:none}.hbar{grid-template-columns:71px 1fr 61px}.box,.hero .box{padding:12px}.mode strong{font-size:13px}.mode small{font-size:10.5px}}
 #graphs{scroll-margin-top:80px}
 #gpu{white-space:pre}
+#tsPanel{border:1px solid #834266;border-radius:15px;background:linear-gradient(125deg,#30172f,#171327);padding:18px;margin-bottom:16px}
+#tsPanel h3{margin:0 0 6px;font-size:17px}
+#tsPanel p{margin:7px 0 12px;line-height:1.55}
+#tsPanel pre{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 monospace}
+#tsPanel summary{cursor:pointer;color:#efacd3}
+#tsOpen{border-color:#a7457b;color:#ff9aca}
+#tsPanel .btn{background:#f977b9;color:#220c1a;border:none}
+@media(max-width:610px){#result .tools{width:100%;display:grid;grid-template-columns:repeat(3,1fr)}#result .tools button{padding:7px 3px;min-height:44px}#tsOpen{grid-column:1/-1}#tsPanel .row>*{width:100%;min-height:44px}#tsPanel{padding:13px}}
 #notice:empty{display:none}
 @media(max-width:610px){
  .hbar b small{display:block;font:11px/1.3 var(--mono)}
@@ -272,6 +280,27 @@ function charts(d,keys){
  }
  $('graphs').querySelectorAll('[data-ctx]').forEach(b=>b.onclick=()=>{contextKey=b.dataset.ctx;context()});context()
 }
+async function tokSpeed(id){
+ const panel=$('tsPanel'),btn=$('tsOpen');
+ btn.setAttribute('aria-expanded',String(panel.hidden));
+ if(!panel.hidden){panel.hidden=true;return}
+ btn.disabled=true;
+ try{
+  const a=await api('tokspeed?'+id);
+  if(id!==selected||!panel.isConnected)return;
+  const json=JSON.stringify(a);
+  panel.innerHTML=`<h3>TokSpeed · ${T('엔진 비교','Compare engines')}</h3>
+   <div class="sub">${esc(a.gpu||T('GPU 미확인','Unknown GPU'))} · ${esc(a.mode)} · ${esc(a.date)} · seed ${a.seed} · ${a.ctx} ctx</div>
+   <p>${T('TokSpeed에서 열면 모델·GPU·실행 조건과 집계 수치만 브라우저로 전달합니다. 질문과 답변은 제외되며, 공개는 사이트에서 따로 선택합니다.','Open an aggregate preview on TokSpeed. Only hardware, model, settings and metrics are included. Questions and answers stay here. Publishing is optional.')}</p><details><summary>${T('전달할 항목 확인','Review fields')}</summary><pre></pre></details>
+   <p class="row"><a class="btn" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${T('비공개로 미리보기','Preview privately')} ↗</a>
+   <button>↓ TokSpeed JSON</button></p>`;
+  panel.querySelector('pre').textContent=JSON.stringify(a,null,2);
+  panel.querySelector('a').href='https://tokspeed.dev/#/engines?import='+encodeURIComponent(json);
+  panel.querySelector('button').onclick=()=>download(new Blob([json],{type:'application/json'}),'tokspeed.json');
+  panel.hidden=false;
+ }catch{btn.setAttribute('aria-expanded','false');toast(T('지원되는 Quality 500 완료 기록만 내보낼 수 있습니다.','Export requires a supported, complete Quality 500 run.'))}
+ finally{btn.disabled=false}
+}
 function sensors(samples){
  if(!samples?.length)return '';
  return `<div class="liveStats">${[['temp_c',T('GPU 온도','Temperature'),'°C','#ffb703'],['power_w',T('소비전력','Power'),'W','#ff5ca8'],['vram_used_mib','VRAM','GiB','#31d5fa'],['util_pct',T('GPU 사용률','GPU load'),'%','#22f59e']].map(([k,label,unit,color])=>{
@@ -366,11 +395,12 @@ function render(){
  if(!current){$('result').innerHTML=`<div class="box panelEmpty">${T('저장된 결과가 없습니다. Quick 50으로 첫 측정을 시작하세요.','No results yet. Start with Quick 50.')}</div>`;return}
  const d=current,keys=engineList(d);
  const choices=Object.fromEntries(history.filter(r=>r.phase==='complete').map(r=>[r.id,describe(r)]));
- $('result').innerHTML=`<div class="title"><select class="select" id="which" aria-label="Result">${options(choices,selected)}</select><div class="tools"><button id="json">↓ JSON</button><button id="html">↓ HTML</button><button class="primary" id="png">↓ PNG</button></div></div><div id="content"></div>`;
+ $('result').innerHTML=`<div class="title"><select class="select" id="which" aria-label="Result">${options(choices,selected)}</select><div class="tools"><button id="tsOpen" aria-controls="tsPanel" aria-expanded="false">TokSpeed ↗</button><button id="json">↓ JSON</button><button id="html">↓ HTML</button><button class="primary" id="png">↓ PNG</button></div></div><section id="tsPanel" hidden></section><div id="content"></div>`;
  $('which').onchange=e=>choose(e.target.value);
  $('json').onclick=()=>download(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}),'json');
  $('html').onclick=async()=>{try{const report=await api('html?'+selected);if(current===d)download(new Blob([report.html],{type:'text/html'}),'html')}catch(err){toast(err.message)}};
  $('png').onclick=()=>card(d);
+ $('tsOpen').onclick=()=>tokSpeed(selected);
  if(tab==='inspect')inspect(d,keys);else overview(d,keys);
  $('foot').textContent=`${d.config.model} · Quality 500 v${d.config.version} · ${d.config.date} · Seed ${d.config.seed} · ${num(d.config.ctx)} ctx · Greedy · ${T('유효 프리필은 입력 토큰 합계를 첫 토큰 대기 시간 합계로 나눈 값입니다. 총 추론 시간은 로딩과 예열을 제외합니다.','Effective prefill = input tokens / cumulative TTFT. Inference excludes load and warm-up.')}`
 }
