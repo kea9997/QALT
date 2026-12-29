@@ -227,7 +227,7 @@ class GlimmerTelemetry(Telemetry):
             data["cumulative"] = self.performance.summary()
             data["usage"] = self.performance.usage.snapshot()
             # Copy CPU counters only. No device queries, requests or generated text.
-            engine = self.runtime.engine
+            engine = getattr(self.runtime, "engine", None)
             gpu = getattr(engine, "g", None)
             phase = getattr(gpu, "latest_phase", None)
             data["gpu_phase"] = dict(phase) if isinstance(phase, dict) else {}

@@ -872,6 +872,8 @@ class LinuxTests(unittest.TestCase):
             self.assertEqual(dashboard.free_vram_mib(1), 23000)
             snapshot = t.snapshot()
             self.assertEqual(snapshot["engine"]["quant"], "INT4")
+            self.assertEqual(snapshot["gpu_phase"], {})
+            self.assertEqual(snapshot["lanes"], [])
             self.assertEqual(snapshot["gpu"]["temp_c"], 60)
             self.assertEqual(snapshot["series"][-1]["gpu_util"], 22)
             smi.return_value = json.dumps(
