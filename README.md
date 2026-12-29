@@ -2,11 +2,19 @@
 
 [한국어](README_KO.md) · [日本語](docs/START_JA.md) · [简体中文](docs/START_ZH.md) · [Benchmarks](docs/GLOBAL.md#measurements) · [Advanced models](REFERENCE.md) · [MIT](LICENSE)
 
-**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** QALT 2.7.0 shows where GPU time goes and how many tokens each client uses.
+**Run Muse Glimmer 1.5 30B on a 24 GB GPU.** QALT 2.8.0 adds a mobile-friendly Benchmark Center for checking answer quality and inference speed together.
 
 [![QALT chat and live inference console](docs/assets/flow.png)](docs/Glimmer-2.7.md)
 
-[**Download v2.7.0**](https://github.com/kea9997/QALT/releases/download/v2.7.0/QALT-v2.7.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
+[**Download v2.8.0**](https://github.com/kea9997/QALT/releases/download/v2.8.0/QALT-v2.8.0.zip) · [Watch the demo](docs/assets/demo.mp4) · [Share a GPU result](https://github.com/kea9997/QALT/issues/new?template=benchmark.md) · [Star QALT](https://github.com/kea9997/QALT)
+
+## 2.8 · Benchmark Center
+
+Open [Benchmark Center](docs/Glimmer-2.8.md) in the Glimmer console. Watch GPU power, temperature and memory during a run, inspect incorrect answers and share a PNG summary or an offline report. The console keeps benchmark traffic separate from chat statistics.
+
+On **Windows NVFP4**, run [Quality 500](docs/QUALITY500.md) with 50, 100 or 500 prompts. Competitive runs Basalt 0.12.0 and QALT back to back with matching inputs. It requires a separate Basalt installation and matching model pack. Linux INT4 supports the dashboard and saved reports. The older speed check remains available at `/benchmark/speed`.
+
+[Mobile view](docs/assets/center-live.png) · [Context charts](docs/assets/center-mobile-charts.png) · [Setup and limits](docs/Glimmer-2.8.md)
 
 ## 2.7 · GPU timing and usage by client
 
@@ -88,7 +96,7 @@ Aggregate rates include prefill and 256 generated tokens per request. Medians of
 
 ### Windows
 
-Extract the [**2.7.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.7.0/QALT-v2.7.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
+Extract the [**2.8.0 source kit**](https://github.com/kea9997/QALT/releases/download/v2.8.0/QALT-v2.8.0.zip) to a writable folder. Install 64-bit Python 3.13 with the Windows launcher and a CUDA 13 compatible driver. Allow 25 GB free disk space.
 
 1. Double-click **`qalt-install.cmd`**. It checks GPU 0 and installs pinned dependencies in the local virtual environment.
 2. Review the [target model](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) and [assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) terms before confirming the 19.3 GB download. QALT verifies downloaded files. The default target is a community uncensored variant.

@@ -1,10 +1,12 @@
-# QALT 2.7.0
+# QALT 2.8.0
+
+[Benchmark Center](Glimmer-2.8.md) combines [Quality 500](QUALITY500.md), GPU telemetry and run history. Starting a quality run requires Windows NVFP4 and stock DFlash-2. A run temporarily reserves that instance for inference.
 
 For follow-up requests, keep a distinct `X-QALT-Session` value per conversation. See the [session cache guide](Glimmer-2.5.md#client-setup). On supported SM120 GPUs, the NVFP4 API uses [paged KV caching and dynamic batching](Glimmer-2.4.md) to serve up to four requests at once, including eligible [tool calls and sampled chats](paired-sampling.md). Fixed seeds can yield different results than in 2.1.
 
 [Installation](../README.md) · [한국어](../README_KO.md) · [Demo](assets/demo.mp4) · [Previous releases](https://github.com/kea9997/QALT/releases)
 
-Extract the [v2.7.0 source kit](https://github.com/kea9997/QALT/releases/download/v2.7.0/QALT-v2.7.0.zip) in a new writable directory. The published 1.x kit does not contain the new launcher. Leave existing services on their original ports until you are ready to switch.
+Extract the [v2.8.0 source kit](https://github.com/kea9997/QALT/releases/download/v2.8.0/QALT-v2.8.0.zip) in a new writable directory. The published 1.x kit does not contain the new launcher. Leave existing services on their original ports until you are ready to switch.
 
 ## Startup
 
