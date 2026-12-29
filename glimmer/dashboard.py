@@ -10,6 +10,7 @@ from collections import deque
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
+from .bench_center import Center
 from .performance import Performance, live_lanes
 from .reasoning import DEFAULT_EFFORT, EFFORTS
 
@@ -248,6 +249,7 @@ class Dashboard:
         self.pending = None
         self.generation = 0
         self.telemetry = GlimmerTelemetry(runtime, model, weights, history)
+        self.center = Center(self)
         runtime.on_unload = self.reset_measurements
         self.sync()
 
@@ -403,9 +405,14 @@ class Dashboard:
         done = threading.Event()
         t = self.telemetry
         with t.lock:
-            busy = self.pending is not None or t.engine["state"] not in (
-                "idle",
-                "standby",
+            busy = (
+                self.center.running
+                or self.pending is not None
+                or t.engine["state"]
+                not in (
+                    "idle",
+                    "standby",
+                )
             )
             if not busy:
                 self.pending = (request, payload, done, self.generation)
@@ -447,6 +454,10 @@ class Dashboard:
     def execute(self, request, body):
         rt = self.runtime
         path = request.path
+        if path == "/api/bench/start":
+            if set(body) != {"mode"}:
+                return request.reply(400, {"error": "mode"})
+            return request.reply(*self.center.start(body["mode"]))
         if (
             path in ("/api/model/load", "/v1/chat/completions")
             and rt.engine is None
@@ -511,6 +522,8 @@ class Web:
             "/api/config",
             "/api/windows-login",
             "/api/releases",
+            "/api/bench/start",
+            "/api/bench/cancel",
             "/api/reset-kv",
         )
     )
@@ -607,9 +620,24 @@ class Web:
             return self.windows_login()
         if path == "/api/status":
             return self.reply(200, self.server.dashboard.telemetry.snapshot(query))
-        if path not in ("/", "/chat", "/benchmark", "/flow"):
+        center = self.server.dashboard.center
+        if path == "/api/bench/status":
+            return self.reply(200, center.status())
+        if path == "/api/bench/history":
+            return self.reply(200, {"runs": center.records()})
+        if path in ("/api/bench/result", "/api/bench/html"):
+            try:
+                data = center.detail(query)
+                if path == "/api/bench/html":
+                    from .quality_report import render_html
+
+                    return self.reply(200, {"html": render_html(data)})
+                return self.reply(200, data)
+            except (OSError, ValueError, KeyError, TypeError):
+                return self.reply(404, {"error": "Result unavailable"})
+        if path not in ("/", "/chat", "/benchmark", "/benchmark/speed", "/flow"):
             return self.reply(404, {"error": "Unknown route"})
-        if path == "/benchmark":
+        if path == "/benchmark/speed":
             from .speedcheck import PROMPTS
 
             document = (SRC / "speed.html").read_text(encoding="utf-8")
@@ -619,6 +647,8 @@ class Web:
         else:
             # One console, one telemetry poller, including old /flow bookmarks.
             document = (SRC / "chat.html").read_text(encoding="utf-8")
+            fragment = Path(__file__).with_name("center.html").read_text("utf8")
+            document = document.replace("</body>", fragment + "\n</body>")
         raw = document.replace("<script>", f'<script nonce="{self.nonce}">').encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -675,8 +705,17 @@ class Web:
                 raise ValueError
         except (ValueError, TypeError, RecursionError):
             return self.reply(400, {"error": "Invalid dashboard request"})
+        if self.path == "/api/bench/cancel":
+            if set(payload) != {"id"}:
+                return self.reply(400, {"error": "id"})
+            return self.reply(*self.server.dashboard.center.cancel(payload["id"]))
         if self.path == "/api/releases":
             return self.releases(payload)
         if self.path == "/api/windows-login":
             return self.windows_login(payload)
+        if (
+            self.path == "/v1/chat/completions"
+            and self.headers.get("X-QALT-Client") == "speedcheck"
+        ):
+            self.source = "soak"
         self.server.dashboard.submit(self, payload)

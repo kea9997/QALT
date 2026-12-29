@@ -160,3 +160,4 @@ __pycache__/
 !/glimmer/build.sh
 !/glimmer/README.md
 !/glimmer/quality_report.html
+!/glimmer/center.html

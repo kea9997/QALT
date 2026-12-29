@@ -704,6 +704,7 @@ aside .wideSpeed,aside #speedNote { display:none }
     <select id="effort" aria-label="추론 깊이" data-en-aria-label="Reasoning depth"><option value="none" data-en="Reasoning off">추론: 끄기</option><option value="low" selected data-en="Reasoning low">추론: 낮음</option><option value="high" data-en="Reasoning high">추론: 높음</option></select>
     <select id="temp" aria-label="샘플링 온도" data-en-aria-label="Temperature"><option value="0" data-en="Temp 0.0">온도 0.0</option><option value=".3" data-en="Temp 0.3">온도 0.3</option><option value=".6" selected data-en="Temp 0.6">온도 0.6</option><option value="1" data-en="Temp 1.0">온도 1.0</option></select>
     <select id="maxTok" aria-label="최대 출력 토큰" data-en-aria-label="Max output tokens"><option value="2048" data-en="Max 2K">최대 2K</option><option value="4096" data-en="Max 4K">최대 4K</option><option value="8192" selected data-en="Max 8K">최대 8K</option><option value="16384" data-en="Max 16K">최대 16K</option><option value="32768" data-en="Max 32K">최대 32K</option></select>
+    <button id="centerOpen" hidden aria-haspopup="dialog" aria-label="Benchmark Center" title="Benchmark Center"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><path d="M3 18a10 10 0 1 1 18 0M12 14l5-6M5 18h14"/><circle cx="12" cy="14" r="1.7"/></svg><span data-en="Benchmark">벤치</span></button>
     <button id="speedOpen" hidden aria-haspopup="dialog" aria-label="처리 성능 크게 보기" data-en-aria-label="Open performance view"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M6 15l5-6 4 3 6-8"/></svg><span data-en="Speed">속도</span></button>
     <button id="sysBtn" aria-label="시스템 프롬프트" data-en-aria-label="System prompt" title="시스템 프롬프트" data-en-title="System prompt" aria-controls="system" aria-expanded="false"><svg><use href="#doc"/></svg><span><span data-en="System prompt">시스템 프롬프트</span></span></button>
     <button id="clear" disabled title="웹 대화만 새로 시작" data-en-title="Start a new web chat only"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span data-en="New chat">새 대화</span></button>
@@ -803,7 +804,7 @@ aside .wideSpeed,aside #speedNote { display:none }
           <div><span class="label" data-en="TTFT · s">첫 토큰 · 초</span><output id="avgTT"></output></div>
         </div>
         <div id="speedTotals"></div>
-        <a href="/benchmark" target="_blank" rel="noopener" style="color:var(--mint)" id="speedTest" hidden data-en="Run benchmark ↗">속도 벤치마크 실행 ↗</a>
+        <a href="/benchmark" style="color:var(--mint)" id="speedTest" hidden data-en="Benchmark Center">벤치마크 센터</a>
         <div class="row trendTools">
           <div><button id="trendTG" aria-pressed="true" data-en="Decode">디코드</button><button id="trendPP" aria-pressed="false" data-en="Prefill">프리필</button></div>
           <small id="speedDelta"></small>
@@ -1227,7 +1228,7 @@ function translate(next) {
 }
 $('ko').onclick=()=>translate('ko');
 $('en').onclick=()=>translate('en');
-const phaseText = name => tr(({standby:'대기',idle:'준비 완료',loading:'로드 중',unloading:'해제 중',
+const phaseText = name => tr(({benchmark:'벤치마크',standby:'대기',idle:'준비 완료',loading:'로드 중',unloading:'해제 중',
   prefilling:'프리필 중',generating:'생성 중',thinking:'추론 중',offline:'연결 끊김',error:'오류',
   connecting:'연결 중'})[name] || name,name.toUpperCase());
 const tok = () => tr(' 토큰',' tok');
@@ -1448,6 +1449,7 @@ function state(name) {
   document.body.classList.toggle('busy',busy);
   document.body.classList.toggle('scanning',busy || latest?.nvme.total_read_mb_s>50);
   const status = {
+    benchmark:[tr('벤치마크 실행 중','Benchmark running'),tr('측정이 끝나면 채팅을 다시 사용할 수 있습니다.','Chat resumes after the benchmark.')],
     standby:[tr('모델 대기 중','Model on standby'),latest?.engine.auto_load
       ? tr('API 요청이 오면 모델이 자동으로 로드됩니다.','The model loads automatically on the next API chat request.')
       : tr('모델을 로드하면 대화를 시작할 수 있습니다.','Load the model to start chatting.')],
@@ -1865,7 +1867,7 @@ function readFlow(data){
   if(locale!==lang){locale=lang;topology()}
   $('modelFlow').classList.toggle('active',busy);
   const prefill=lanes.length?lanes.every(r=>!r.output):a?.phase==='prefilling'||e?.state==='prefilling';
-  put('flowState',!data?tr('연결 끊김','Offline'):e.state==='loading'?tr('로드 중','Loading'):!e.loaded?tr('미로드','Unloaded'):
+  put('flowState',!data?tr('연결 끊김','Offline'):e.state==='benchmark'?tr('벤치마크','Benchmark'):e.state==='loading'?tr('로드 중','Loading'):!e.loaded?tr('미로드','Unloaded'):
     prefill?tr('입력 처리','Prefill'):busy?tr('생성 중','Decoding'):tr('대기','Idle'));
   put('laneCount',lanes.length+'/4');
   const rates=lanes.map(l=>l.decode).filter(Number.isFinite);

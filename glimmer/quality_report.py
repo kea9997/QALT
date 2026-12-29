@@ -57,6 +57,9 @@ def summarize(rows):
         "input": sum(r["prompt"] for r in rows),
         "generated": generated,
         "output_per_wall_s": round(generated / elapsed, 3),
+        "prompt_tok_s": round(sum(r["prompt"] for r in rows) / sum(first), 3)
+        if sum(first)
+        else None,
         "decode_tok_s": round((generated - n) / decode_s, 3) if decode_s else None,
         "ttft_median_ms": round(median(first) * 1000, 2),
         "ttft_p95_ms": round(first[math.ceil(0.95 * n) - 1] * 1000, 2),
@@ -159,7 +162,7 @@ def markdown(data):
     return "\n".join(lines) + "\n"
 
 
-def offline_html(data, work, rows):
+def detailed(data, work, rows):
     """Embed only public case content and final answers as inert JSON."""
     items = []
     for i, (case, _, header) in enumerate(work):
@@ -188,9 +191,17 @@ def offline_html(data, work, rows):
                         )
                         break
         items.append(item)
-    payload = json.dumps(
-        {**data, "items": items}, ensure_ascii=True, allow_nan=False
-    ).replace("<", r"\u003c")
+    return {**data, "items": items}
+
+
+def offline_html(data, work, rows):
+    return render_html(detailed(data, work, rows))
+
+
+def render_html(data):
+    payload = json.dumps(data, ensure_ascii=True, allow_nan=False).replace(
+        "<", r"\u003c"
+    )
     template = Path(__file__).with_suffix(".html").read_text("utf8")
     return template.replace("__BENCHMARK_DATA__", payload)
 
@@ -255,7 +266,11 @@ def report(directory, model):
         json.dumps(data, indent=2, allow_nan=False) + "\n", "utf8"
     )
     (Path(directory) / "report.md").write_text(markdown(data), "utf8")
-    (Path(directory) / "report.html").write_text(offline_html(data, work, rows), "utf8")
+    details = detailed(data, work, rows)
+    (Path(directory) / "details.json").write_text(
+        json.dumps(details, ensure_ascii=False, allow_nan=False), "utf8"
+    )
+    (Path(directory) / "report.html").write_text(render_html(details), "utf8")
     for k, v in data["scores"].items():
         print(k, v["overall"])
     return data

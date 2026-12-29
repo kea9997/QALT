@@ -879,6 +879,7 @@ class Runtime:
         self.on_unload = None
         self.last = 0
         self.requests = deque(maxlen=32)
+        self.benchmarking = False
         self.active_since = None
         self.first_token = None
         self.tok_s = 0.0
@@ -924,6 +925,9 @@ class Runtime:
                 state, rate = "generating", self.tok_s
             else:
                 state = "reading"
+
+        if self.benchmarking:
+            state = "benchmark"
 
         def mean(field):
             return round(sum(row[field] for row in rows) / max(len(rows), 1), 2)
@@ -1165,7 +1169,7 @@ class LocalServer(ThreadingHTTPServer):
     def submit_chat(self, handler, req):
         done = Future()
         with self.queue_lock:
-            if self.closing:
+            if self.closing or getattr(self.runtime, "benchmarking", False) is True:
                 raise CancelledError
             self.pending.put_nowait((handler, req, done))
         done.result()
@@ -1182,6 +1186,9 @@ class LocalServer(ThreadingHTTPServer):
         if self.dashboard:
             self.dashboard.poll()
             self.dashboard.telemetry.performance.flush()
+            if getattr(rt, "benchmarking", False) is True:
+                self.dashboard.center.run()
+                return
         now = time.monotonic()
         if rt.idle and rt.engine is not None and now - rt.last >= rt.idle:
             if isinstance(rt, Runtime):
@@ -2017,6 +2024,7 @@ def main():
                 args.dashboard_tailnet,
                 args.dashboard_history,
             )
+            server.dashboard.center.owner = server
             server.dashboard.start()
         monitor.start()
         if args.exit_on_stdin_close:

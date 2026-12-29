@@ -319,6 +319,26 @@ class DashboardTests(unittest.TestCase):
             self.request("/benchmark", headers={"Host": "example.org"})[0], 403
         )
 
+    def test_center_access(self):
+        for path in ("/benchmark", "/api/bench/status", "/api/bench/history"):
+            self.assertEqual(
+                self.request(path, headers=self.remote, listener=1)[0], 200
+            )
+            wrong = {**self.remote, "Tailscale-User-Login": "other"}
+            self.assertEqual(self.request(path, headers=wrong, listener=1)[0], 403)
+        self.assertIn("bcDialog", self.request("/")[1])
+        self.assertIn("qalt-short-v1", self.request("/benchmark/speed")[1])
+        self.assertEqual(self.request("/api/bench/result?../job.json")[0], 404)
+        self.assertEqual(self.request("/api/bench/html?foo")[0], 404)
+        for endpoint in ("start", "cancel"):
+            path = "/api/bench/" + endpoint
+            self.assertEqual(
+                self.request(path, {}, {"Origin": "https://wrong"})[0], 403
+            )
+            self.assertEqual(
+                self.request(path, {"path": "x"}, {"Origin": self.origin})[0], 400
+            )
+
     def test_ignored_post_is_bounded_and_does_not_parse_content(self):
         from email.message import Message
 

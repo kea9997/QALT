@@ -11,6 +11,16 @@ Quality 500 checks specific behaviors of Muse Glimmer 1.5 with the native NVFP4 
 
 Quick and Standard are exact prefixes of Full with 4K retrieval only. A full report also scores both subsets. They overlap, so do not add their counts or treat them as independent trials. The older 19 exact checks and 100 completion checks remain separate.
 
+## Benchmark Center in the Glimmer console
+
+Open **Benchmark Center** in the toolbar or visit [the local dashboard](http://127.0.0.1:8089/benchmark). On a phone use the same path on your existing owner-only Tailscale dashboard. The older short speed check remains at `/benchmark/speed`.
+
+- Pick a mode, then confirm the GPU reservation. While a run owns the GPU, chat and inference on this instance are unavailable. Closing the tab leaves the run active. Stop waits for the current GPU step or prompt. The server restores the previous model or standby state and keeps production measurements separate. The conversation KV cache may be cold afterward.
+- Windows NVFP4 runs require the stock `Muse-Glimmer-1.5-30B-NVFP4-assistant` beside the model. Competitive also checks the SHA-256 of the Basalt 0.12.0 executable in `downloads/basalt012/dist/basalt-v0.12.0-windows-x64/bin` and uses `downloads/basalt010/bzz.basalt`. Verify the converted weights as described below before use. No models or binaries are downloaded by the dashboard.
+- Compare per-task accuracy, speed, native stops and first-token latency. Effective prefill divides all input tokens by summed TTFT, which includes overhead. Decode excludes the first token. The G16 estimates exclude loading. Live ETA uses completed work with extra weight for long prompts. GPU readings cover the session, including loading. Historical CLI results can lack sensor readings.
+- Inspect misses and split decisions against the expected answer. History plots up to ten completed runs of a given mode, suite version, model and assistant. Check hardware, dates and configuration before attributing changes to the engine. JSON includes synthetic tasks and model replies. HTML is an offline report. PNG shares a summary without prompts.
+- Local history lives under `~/.qalt/benchmarks` (override with `QALT_BENCH_DIR`). Partial runs keep their progress but never count as completed results. To import trusted CLI output with regrading, call `glimmer.bench_center.import_run(Path(directory), Path(model))` before starting the dashboard. The browser cannot supply a local path or custom executable.
+
 ## Run from the repository root
 
 The CLI loads the model directly. Free the GPU first. Use the same original NVFP4 checkpoint, stock DFlash-2 assistant and tokenizer for both engines. Follow [the conversion and verification instructions](G16.md) to create the matching Basalt pack. Verify its tensor contents independently before comparing. A matching file name or a token digest alone does not establish weight identity.

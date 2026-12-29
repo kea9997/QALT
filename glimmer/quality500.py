@@ -131,7 +131,7 @@ def extract(tok, out, c):
     }
 
 
-def run(a):
+def run(a, progress=None):
     os.environ["QALT_SPARSE_GLOBAL"] = "0"
     tok, work = prepare(a)
     warm = tok.apply_chat_template(
@@ -165,11 +165,17 @@ def run(a):
         "input tokens",
         flush=True,
     )
+    if progress:
+        progress("loading", a.engine)
     with backend(a) as generate:
+        if progress:
+            progress("warmup", a.engine)
         generate(warm, 128)
         start = perf_counter()
         with path.open("x", encoding="utf8") as f:
             for i, (case, ids, header) in enumerate(work, 1):
+                if progress:
+                    progress("running", a.engine, case)
                 tokens, first, end = generate(ids, case.cap)
                 row = {
                     **header,
@@ -185,6 +191,8 @@ def run(a):
                     file=f,
                     flush=True,
                 )
+                if progress:
+                    progress("completed", a.engine, case, row)
                 if i % 10 == 0:
                     print(
                         a.engine, i, round(perf_counter() - start, 1), "s", flush=True

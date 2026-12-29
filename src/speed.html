@@ -67,7 +67,7 @@ translate();
 $('lang').onclick=()=>{ko=!ko;try{localStorage.setItem('qalt.lang',ko?'ko':'en')}catch{}translate()};
 async function ask(prompt,limit){
  const start=performance.now();
- const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},
+ const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','X-QALT-Client':'speedcheck'},
  body:JSON.stringify({messages:[{role:'user',content:prompt}],stream:true,stream_options:{include_usage:true},max_tokens:limit,temperature:0,reasoning_effort:"low"}),signal:ctl.signal});
  if(!res.ok)throw Error('HTTP '+res.status);
  const reader=res.body.pipeThrough(new TextDecoderStream()).getReader();

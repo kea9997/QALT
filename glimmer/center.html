@@ -1,0 +1,421 @@
+<style>
+#centerOpen{color:var(--hot);background:#32132c;border-color:#88315c;font-weight:700}
+#centerOpen[data-live]{color:var(--mint);border-color:var(--mint)}
+#centerOpen svg{width:17px;height:17px}
+@media(max-width:1370px){#centerOpen{padding:0 8px}#centerOpen span{display:none}}
+@media(max-width:640px){#centerOpen{padding-inline:7px}.glimmer .tools>button{min-width:32px}}
+#bcDialog{border:0;padding:0;width:100vw;height:100dvh;max-width:none;max-height:none;background:var(--base);color:var(--ink);margin:0;overscroll-behavior:contain;z-index:30;overflow:auto;scrollbar-gutter:stable}
+#bcDialog::backdrop{background:var(--base)}
+</style>
+<dialog id="bcDialog" aria-label="Benchmark Center"></dialog>
+<template id="bcTemplate">
+<style>
+:host{display:block;background:radial-gradient(ellipse at 12% -3%,#41143266,transparent 44rem),var(--base);min-height:100%;--a:#ff5ca8;--b:#31d5fa;--fg:#f8f4fc;--sub:#baaacb;--stroke:#39273f;--surface:#150e21;color:var(--fg);font:14px/1.52 "Segoe UI","Malgun Gothic",sans-serif;font-variant-numeric:tabular-nums;word-break:keep-all}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+button,input,select,a{font:inherit;color:inherit;-webkit-tap-highlight-color:transparent}
+button,select,input,.btn{background:#20152e;border-radius:9px;border:1px solid #493252;padding:8px 13px;min-height:39px;font-size:13px;cursor:pointer;max-width:100%}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;font-weight:600}
+a{text-decoration:none}
+button:hover,.btn:hover,select:hover{border-color:var(--a);color:white}
+button:disabled{cursor:default;opacity:.5}
+:focus-visible{outline:2px solid var(--b);outline-offset:3px}
+svg{display:block;max-width:100%}
+.frame{max-width:1310px;padding:0 32px;margin:auto}
+.top{background:#100a19f5;border-bottom:1px solid var(--stroke);position:sticky;top:0;z-index:9;backdrop-filter:blur(12px)}
+.flex,.top .frame,.title,.tabs,.row,.tools,.chips{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.top .frame{min-height:64px;gap:16px}
+.between,.title{justify-content:space-between}
+.logo{font:800 20px/1 var(--mono);letter-spacing:2px;color:var(--a)}
+.top strong{font-size:17px;letter-spacing:-.3px}
+.top .device{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:13px;color:var(--sub)}
+#back{padding:6px 10px;background:transparent}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--mint);box-shadow:0 0 9px #22f59e55}
+h1,h2,h3,p{margin:0}h1{font-size:23px;letter-spacing:-.65px}h2{font-size:17px;letter-spacing:-.35px}h3{font-size:14px}
+small,.sub,.foot{font-size:12px;color:var(--sub)}
+.pink,.qalt{color:var(--a)}.basalt,.cyan{color:var(--b)}.good{color:var(--mint)}.bad{color:#ff9a9a}.gold{color:var(--gold)}
+#gpu{gap:14px;font:12px var(--mono)}
+#gpu span{white-space:nowrap}
+.modeGrid{display:grid;grid-template-columns:repeat(4,1fr) minmax(164px,.85fr);gap:10px;margin:12px 0}
+.mode{padding:15px 16px;display:block;text-align:left;background:#171023;border-radius:13px;position:relative;white-space:normal}
+.mode strong{display:flex;gap:9px;align-items:center;font-size:16px;letter-spacing:-.3px}
+.mode small{display:block;margin-top:9px;font-weight:400;color:#b9a8c9}
+.mode[aria-pressed=true]{background:linear-gradient(125deg,#41172f,#24132c);border-color:#ee418e;box-shadow:0 0 18px #ff328007}
+.mode[aria-pressed=true] strong{color:#ff83bb}
+.mode[aria-pressed=true]:after{content:"✓";color:var(--a);position:absolute;right:13px;top:14px}
+.mode svg{color:var(--a)}
+#start,.primary{background:linear-gradient(120deg,#ef2d80,#bd217f);border:1px solid #fb6eac;border-radius:12px;font-size:15px;font-weight:700;color:white}
+#start{min-height:56px}
+#launch{padding:25px 0 19px}
+#legacy{font-size:13px;color:var(--b)}
+.tabs{gap:25px;border-bottom:1px solid var(--stroke);margin:5px 0 20px;flex-wrap:nowrap}
+.tabs button{background:none;border:0;border-radius:0;padding:12px 3px;font-size:15px;position:relative;color:var(--sub)}
+.tabs button[aria-pressed=true]{color:var(--fg)}
+.tabs button[aria-pressed=true]:after{content:"";position:absolute;inset:auto 0 -1px;height:3px;background:var(--a);border-radius:4px 4px 0 0}
+.title{gap:10px;margin-bottom:15px}.tools{gap:7px}
+.box{border-radius:15px;background:linear-gradient(119deg,#1b1129,#120d1e);border:1px solid var(--stroke);padding:19px 21px;min-width:0}
+.hero{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px}
+.hero.one{grid-template-columns:1fr}
+.hero .box{position:relative;overflow:hidden}
+.hero .box:before{content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(ellipse at 0 4%,var(--glow),transparent 58%)}
+.hero .box.qalt{--glow:#ff25851e;border-color:#773151}
+.hero .box.basalt{--glow:#08b5e616;border-color:#244454}
+.score{display:grid;grid-template-columns:118px 1fr;align-items:center;gap:20px}
+.ring{position:relative;aspect-ratio:1}
+.ring svg{width:100%;height:100%;transform:rotate(-90deg)}
+.ring div{position:absolute;inset:0;display:grid;align-content:center;justify-items:center}
+.ring b{font-size:24px;letter-spacing:-.75px;line-height:1.25}
+.eng{font-size:18px;font-weight:750;letter-spacing:-.35px}
+.eng small{font-weight:400;font-family:var(--mono);letter-spacing:0}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px 7px;margin-top:10px}
+.metrics strong{display:block;color:var(--fg);font-weight:650;font-size:19px;line-height:1.3;letter-spacing:-.45px;white-space:nowrap}
+.metrics strong i{font:11px var(--mono);color:var(--sub)}
+.metrics small{display:block;white-space:nowrap}
+.diff{display:flex;gap:10px 25px;align-items:center;justify-content:center;flex-wrap:wrap;padding:11px 12px;font-size:13px;background:#110b1b;border:1px solid #302037;border-radius:10px;margin-bottom:14px}
+.graphs{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:15px}
+.legend{display:flex;gap:15px;font-size:12px;margin:4px 0 12px}
+.legend span:before{display:inline-block;content:"";background:currentColor;width:8px;height:8px;border-radius:2px;margin-right:6px}
+.hbar{display:grid;grid-template-columns:92px 1fr 81px;align-items:center;gap:10px;margin:10px 0}
+.hbar b{font-size:13px;font-weight:500}
+.hbar i{display:block;height:7px;background:#2d203a;margin:7px 0;border-radius:9px;overflow:hidden}
+.hbar i span{height:100%;background:currentColor;display:block;border-radius:8px}
+.val{font:12px/1.32 var(--mono);text-align:right}
+.chart{width:100%;overflow:visible}
+.chart text{fill:var(--sub);font:12px var(--mono)}
+#detailCtx{margin:6px 0 10px;display:flex;gap:10px;flex-wrap:wrap;font-size:13px;min-height:22px}
+.context{display:grid;grid-auto-columns:1fr;grid-auto-flow:column;gap:5px}
+.context button{padding:5px 1px;min-height:34px;border-radius:7px;font-size:12px}
+.context [aria-pressed=true]{border-color:var(--a);background:#3a1431}
+.chartBox{min-height:252px}
+.note{margin-top:14px}.foot{padding:12px 0 34px;overflow-wrap:anywhere}
+.select{max-width:min(380px,100%);width:auto}
+#notice{color:var(--gold);margin-top:8px;overflow-wrap:anywhere}
+#live{padding-top:22px}
+.track{height:10px;background:#39223c;border-radius:10px;overflow:hidden;margin:14px 0}
+.track i{display:block;height:100%;background:linear-gradient(90deg,#ff2a85,#ad69fa,#27dbf6);border-radius:10px;transition:width .35s}
+#live .box{border-color:#774465}
+.runLine{display:flex;align-items:center;gap:15px;flex-wrap:wrap}
+.runLine b{font-size:25px;letter-spacing:-.6px}
+.runLine small{font-size:14px}
+#cancel{margin-left:auto}
+.liveStats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+.sensor{min-width:0;padding:12px 14px;border-radius:10px;background:#100b19}
+.sensor b{font-size:20px;display:block}
+.sensor svg{width:100%;height:38px;margin-top:8px}
+details,.history{border:1px solid var(--stroke);background:#171020;border-radius:11px;margin:9px 0;overflow:hidden}
+summary,.history{cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 17px;flex-wrap:wrap}
+summary::-webkit-details-marker{display:none}
+summary:hover,.history:hover{background:#24162f}
+summary .id{font-family:var(--mono);font-size:13px}
+summary .row{gap:13px 25px}
+.history{width:100%;text-align:left;color:var(--fg);white-space:normal}
+.history b{font-size:15px}
+.expand{padding:0 16px 14px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;padding:13px 15px;border-radius:9px;color:#ecdef6;background:#0c0812;font:13px/1.57 var(--mono);margin:7px 0 13px;max-height:300px;overflow:auto}
+.columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:15px}
+#pages{display:flex;gap:17px;align-items:center;justify-content:center;padding:12px 0}
+#message{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#391633;color:white;border:1px solid #923456;border-radius:12px;padding:14px 20px;z-index:12;max-width:90vw}
+.panelEmpty{text-align:center;padding:40px 15px}
+#ask{background:var(--surface);border:1px solid #7c395d;color:inherit;border-radius:16px;padding:24px;max-width:min(430px,92vw)}
+#ask::backdrop{background:#08040cce}
+#ask p{margin:14px 0 18px}
+#ask .row{justify-content:flex-end}
+@media(max-width:1060px){.frame{padding-inline:20px}.mode{padding:12px}.modeGrid{grid-template-columns:repeat(4,1fr) 145px}.mode svg{display:none}.score{grid-template-columns:93px 1fr;gap:12px}.ring b{font-size:20px}.metrics strong{font-size:16px}.box{padding:16px}.hbar{grid-template-columns:80px 1fr 72px}.top .device{display:none}.top .frame{gap:10px}#gpu{margin-left:auto}}
+@media(max-width:890px){.modeGrid{grid-template-columns:1fr 1fr}.mode strong{font-size:15px}.mode svg{display:block}.mode small{margin-top:4px}#start{grid-column:1/-1;min-height:46px}.graphs{grid-template-columns:1fr}.hero{grid-template-columns:1fr}.score{grid-template-columns:108px 1fr;gap:20px}.metrics strong{font-size:19px}.hero .box{padding:14px 18px}.top strong{font-size:16px}#gpu{font-size:11px;gap:9px}.tabs{gap:20px}.select{width:100%;max-width:none}}
+@media(max-width:610px){.frame{padding-inline:14px}.top .frame{min-height:54px;gap:10px}.top .logo{font-size:17px}.top #gpu{display:none}.top .device{display:flex;font-size:11px}.top .device span:last-child{display:none}#back{min-height:38px}.top strong{font-size:15px}#launch{padding-top:17px;padding-bottom:10px}h1{font-size:19px}h2{font-size:16px}.modeGrid{gap:8px;margin:10px 0}.mode{min-height:72px;padding:11px 12px}.mode[aria-pressed=true]:after{top:11px;right:10px}.mode small{font-size:11px}.mode strong{font-size:14px;gap:6px}.mode svg{width:16px}.title{gap:10px;margin-bottom:12px}.tabs{gap:18px;margin-bottom:15px}.tabs button{font-size:14px;padding:10px 3px}.tools{gap:6px;width:100%}.tools button,.tools .btn,.tools select,.tools input{font-size:13px;padding:8px 10px;min-height:41px;flex:auto}.tools input{width:100px;font-size:16px}.box,.hero .box{padding:14px;border-radius:12px}.score{grid-template-columns:89px 1fr;gap:13px}.ring b{font-size:19px}.ring small{font-size:11px}.metrics strong{font-size:16px}.metrics{grid-template-columns:repeat(2,1fr);gap:7px 9px;margin-top:7px}.metrics small{font-size:11px}.eng{font-size:16px}.hero{gap:10px;margin-bottom:10px}.diff{font-size:12px;display:grid;grid-template-columns:1fr 1fr;gap:7px}.hbar{grid-template-columns:79px 1fr 65px;gap:7px}.val{font-size:11px}.graphs .title select{font-size:12px;padding-inline:7px}.liveStats{grid-template-columns:repeat(2,1fr);gap:9px}.runLine{gap:5px 10px}.runLine b{font-size:20px}.runLine small{font-size:12px}.history,summary{padding:13px;gap:7px}summary .row{gap:5px 12px;font-size:12px}.context button{min-height:40px}.foot{padding-bottom:35px}}
+@media(max-width:380px){.mode svg{display:none}.score{grid-template-columns:75px 1fr;gap:10px}.ring b{font-size:16px}.metrics strong{font-size:15px}.frame{padding-inline:10px}.top .logo{display:none}.hbar{grid-template-columns:71px 1fr 61px}.box,.hero .box{padding:12px}.mode strong{font-size:13px}.mode small{font-size:10.5px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+<div class="top"><div class="frame">
+<button id="back" aria-label="Console">←</button><span class="logo">QALT</span><strong>Benchmark Center</strong>
+<div class="device"><i class="dot"></i><span id="device"></span></div><div class="row" id="gpu"></div></div></div>
+<div class="frame">
+<section id="launch"><div class="title"><h1 id="launchTitle"></h1><a href="/benchmark/speed" class="cyan" id="legacy" data-suite="qalt-short-v1" target="_blank" rel="noopener"></a></div>
+<div class="modeGrid" id="modes"></div><div class="sub" id="context"></div></section>
+<section id="live" hidden></section><div id="notice" role="status"></div>
+<div class="tabs" id="tabs"></div>
+<div id="result"></div><div id="foot" class="foot"></div></div>
+<div id="message" role="status" hidden></div>
+<dialog id="ask" aria-labelledby="askTitle"><h2 id="askTitle"></h2><p id="askBody"></p><div class="row"><button id="dismiss"></button><button id="confirm" class="primary"></button></div></dialog>
+</template>
+
+<script>
+(()=>{
+'use strict';
+const dialog=document.getElementById('bcDialog'), launcher=document.getElementById('centerOpen');
+const root=document.createElement('div');dialog.append(root);
+const shadow=root.attachShadow({mode:'open'});
+shadow.append(document.getElementById('bcTemplate').content.cloneNode(true));
+const $=id=>shadow.getElementById(id), labels={qalt:'QALT',basalt:'Basalt'}, colors={qalt:'#ff5ca8',basalt:'#31d5fa'};
+const ko=()=>document.documentElement.lang!=='en', T=(k,e)=>ko()?k:e;
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const num=(v,d=1)=>Number.isFinite(v)?v.toLocaleString('en-US',{maximumFractionDigits:d}):'—';
+const pct=s=>s?.n?(100*s.passed/s.n).toFixed(1)+'%':'—';
+const duration=v=>!Number.isFinite(v)?'—':v<60?num(v)+'s':Math.floor(v/60)+'m '+Math.floor(v%60)+'s';
+const when=v=>new Date(v).toLocaleString(ko()?'ko-KR':'en-GB',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
+const names={quick:'Quick',standard:'Standard',full:'Full',competitive:'Competitive'};
+const groups=()=>({math:T('수학·논리','Math'),code:T('코딩','Code'),long:T('장문 검색','Retrieval'),tool:T('도구 호출','Tools'),json:'JSON',dialog:T('대화 기억','Dialogue')});
+const phases=()=>({queued:T('예약됨','Queued'),preparing:T('입력 준비','Preparing'),loading:T('모델 로딩','Loading'),warmup:T('예열','Warm-up'),running:T('측정 중','Running'),scoring:T('채점 중','Scoring'),restoring:T('기존 상태 복원','Restoring'),complete:T('완료','Complete'),cancelled:T('취소됨','Cancelled'),failed:T('실패','Failed'),interrupted:T('중단됨','Interrupted')});
+const errors=()=>({backend:T('실행은 Windows NVFP4 엔진에서 지원합니다.','Requires the Windows NVFP4 runtime.'),weights:T('기본 DFlash-2 또는 모델 파일이 필요합니다.','Stock DFlash-2 or model files missing.'),basalt:T('비교에는 Basalt 0.12.0과 동일 모델 팩이 필요합니다.','Comparison requires Basalt 0.12.0 and the same model pack.'),busy:T('처리 중인 요청이 있습니다. 유휴 상태에서 다시 시도해 주세요.','Requests are in progress. Try again when idle.'),binary:T('Basalt 실행 파일 검증에 실패했습니다.','Basalt binary verification failed.'),benchmark:T('측정에 실패했습니다. 모델과 사용 가능한 VRAM을 확인해 주세요.','Check model files and available VRAM.'),restore:T('기존 모델을 복원하지 못했습니다. 콘솔에서 모델을 확인하세요.','Restore failed. Check the console.'),storage:T('이력 저장 위치를 확인하세요.','Check history storage.'),inactive:T('이미 종료된 실행입니다.','The run has already ended.')});
+const engineList=d=>['qalt','basalt'].filter(e=>d?.scores?.[e]);
+const active=j=>!!j&&!['complete','cancelled','failed','interrupted'].includes(j.phase);
+let mode='quick',tab='overview',state={},history=[],current=null,selected='',timer,toastTimer,epoch=0,first=true,lastID=null,inFlight=false;
+let metric='score',ctxMetric='ttft_median_ms',contextKey='',historyMetric='score',historyMode='all',filter='miss',group='',query='',page=0;
+function toast(text){$('message').textContent=text;$('message').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('message').hidden=true,4800)}
+async function api(path,body){
+ const res=await fetch('/api/bench/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});
+ const d=await res.json();if(!res.ok)throw Error(errors()[String(d.error).toLowerCase()]||T('요청을 처리하지 못했습니다.','Request failed.'));return d
+}
+function buttons(){
+ const opts=[
+ ['quick','50','~ 30s','M13 2 4 14h7l-1 8 10-13h-8z'],
+ ['standard','100','~ 1m','M5 20v-7M12 20V4M19 20V9'],
+ ['full','500','~ 8m','M12 3 2 8l10 5 10-5zM2 12l10 5 10-5M2 16l10 5 10-5'],
+ ['competitive','500 × 2','~ 16m','M4 8h16l-5-5M20 16H4l5 5']];
+ $('modes').innerHTML=opts.map(([k,n,t,path])=>`<button class="mode" data-mode="${k}" aria-pressed="${k===mode}"><strong><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="${path}"/></svg>${names[k]}</strong><small>${n}${T('문항',' tasks')} &nbsp;·&nbsp; ${t}</small></button>`).join('')+`<button id="start">▶ &nbsp;${T('측정 시작','Run benchmark')}</button>`;
+ $('launchTitle').textContent=T('품질 벤치마크','Quality benchmark');
+ $('legacy').textContent=T('기존 속도 테스트 ↗','Classic speed test ↗');
+ $('modes').querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{mode=b.dataset.mode;buttons()});
+ $('start').onclick=confirmRun;
+ const reason=state.reason||(mode==='competitive'&&!state.basalt?'basalt':null);
+ $('start').disabled=!state.version||!!reason||active(state.job);
+ $('context').textContent=(reason?errors()[reason]:mode==='competitive'?'Basalt '+state.basalt+' → QALT '+state.version+' · '+T('동일 입력','Identical prompts'):'QALT '+(state.version||'…'))+'   ·   '+T('기본 DFlash-2 · 캐시 재사용 끔 · 시간은 G16 추정치','Stock DFlash-2 · cold prefix · estimated G16 timings')
+}
+function confirmRun(){
+ $('askTitle').textContent=names[mode]+' · '+T('측정을 시작할까요?','Start benchmark?');
+ $('askBody').textContent=T('측정 중에는 이 GPU의 채팅과 API 추론이 일시 중지됩니다. 종료 시 기존 모델 또는 대기 상태로 복원합니다. 캐시가 초기화될 수 있습니다.','Chat and API inference on this GPU pause during the run. The original model or standby state will return. KV may reset.');
+ $('dismiss').textContent=T('취소','Cancel');$('confirm').textContent=T('시작','Start');
+ $('dismiss').onclick=()=>$('ask').close();
+ $('confirm').onclick=async()=>{
+  $('confirm').disabled=true;
+  try{await api('start',{mode});$('ask').close();tab='overview';dialog.scrollTop=0;await poll()}
+  catch(err){$('ask').close();toast(err.message)}
+  finally{$('confirm').disabled=false}
+ };
+ $('ask').showModal()
+}
+function tabs(){
+ $('tabs').innerHTML=Object.entries({overview:T('측정 결과','Results'),inspect:T('문항 분석','Inspect'),history:T('기록','History')+' '+history.length}).map(([k,t])=>`<button data-tab="${k}" aria-pressed="${tab===k}">${t}</button>`).join('');
+ $('tabs').querySelectorAll('button').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;render();$('tabs').scrollIntoView({block:'start'});dialog.scrollTop-=74});
+}
+function vals(s){
+ if(!s)return [];
+ return [[T('자연 종료','Native stop'),s.native_stop+'/'+s.n,''],[T('총 추론','Inference'),duration(s.elapsed_s),''],[T('첫 토큰 중앙값','Median TTFT'),num(s.ttft_median_ms),'ms'],
+ [T('디코드','Decode'),num(s.decode_tok_s),'t/s'],[T('유효 프리필','Eff. prefill'),num(s.prompt_tok_s,0),'t/s'],[T('응답 P95','End p95'),num(s.end_p95_s,2),'s']]
+}
+function score(e,s,version){
+ const ring=100*s.passed/s.n;
+ return `<article class="box ${e}"><div class="score"><div class="ring"><svg viewBox="0 0 112 112" aria-hidden="true"><circle cx="56" cy="56" r="49" fill="none" stroke="#372442" stroke-width="8"/><circle cx="56" cy="56" r="49" pathLength="100" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-dasharray="${ring} 100"/></svg><div><b>${pct(s)}</b><small>${s.passed} / ${s.n}</small></div></div><div><div class="eng">${labels[e]} <small>v${esc(version)}</small></div><div class="metrics">${vals(s).map(([k,v,u])=>`<div><small>${k}</small><strong>${v} <i>${u}</i></strong></div>`).join('')}</div></div></div></article>`
+}
+function options(map,value){return Object.entries(map).map(([k,t])=>`<option value="${esc(k)}" ${value===k?'selected':''}>${esc(t)}</option>`).join('')}
+function legend(keys){return `<div class="legend">${keys.map(e=>`<span class="${e}">${labels[e]}</span>`).join('')}</div>`}
+function metricOf(s,k){return k==='score'?100*s.passed/s.n:s[k]}
+function fmt(v,k){return num(v,k==='elapsed_s'?2:1)+({score:'%',ttft_median_ms:'ms',elapsed_s:'s',decode_tok_s:'',prompt_tok_s:''})[k]}
+function lineChart(labels, series,unit='',fixed=0){
+ const W=485,H=191,left=60,bottom=156,right=465,y0=14;
+ const peak=fixed||Math.max(.01,...series.flatMap(s=>s.values).filter(Number.isFinite))*1.08;
+ const x=i=>labels.length===1?260:left+(right-left)*i/(labels.length-1);
+ const y=n=>bottom-(bottom-y0)*n/peak;
+ let body='';
+ for(let i=0;i<=4;i++){
+  const v=peak*i/4;
+  body+=`<path d="M${left} ${y(v)} H${right}" stroke="#3a2946" stroke-dasharray="3 4"/><text x="51" y="${y(v)+4}" text-anchor="end">${num(v,peak>50?0:2)}${unit}</text>`
+ }
+ labels.forEach((l,i)=>{if(labels.length<=7||i%2===0||i===labels.length-1)body+=`<text x="${x(i)}" y="181" text-anchor="middle">${esc(l)}</text>`});
+ for(const s of series){
+  const points=s.values.map((v,i)=>Number.isFinite(v)?[x(i),y(v),v]:null).filter(Boolean);
+  if(!points.length)continue;
+  const p=points.map(([a,b])=>a+','+b).join(' ');
+  body+=`<polyline points="${p}" stroke="${s.color}" stroke-width="2.7" fill="none" stroke-linejoin="round"/>`;
+  for(const [a,b,v] of points)body+=`<circle cx="${a}" cy="${b}" r="4" fill="${s.color}" stroke="#120d1e" stroke-width="1.5"><title>${num(v,2)}${unit}</title></circle>`
+ }
+ return `<svg class="chart" role="img" aria-label="${esc(labels.join(', '))}" viewBox="0 0 ${W} ${H}">${body}</svg>`
+}
+function charts(d,keys){
+ const g=groups(), fields={score:T('정답률','Accuracy'),elapsed_s:T('총 시간','Total time'),decode_tok_s:T('디코드 t/s','Decode t/s'),prompt_tok_s:T('유효 프리필 t/s','Eff. prefill t/s')};
+ const rows=Object.keys(g);
+ const top=metric==='score'?100:Math.max(.01,...rows.flatMap(k=>keys.map(e=>metricOf(d.scores[e][k],metric))));
+ const selectors=Object.keys(d.scores[keys[0]]).filter(k=>k.startsWith('long '));
+ if(!selectors.includes(contextKey))contextKey=selectors.at(-1);
+ const values=keys.map(e=>({color:colors[e],values:selectors.map(k=>metricOf(d.scores[e][k],ctxMetric)/(ctxMetric==='ttft_median_ms'?1000:1))}));
+ if(selectors.length===1)ctxMetric='ttft_median_ms';
+ const ctxLabel={ttft_median_ms:T('첫 토큰 · 초','TTFT · s'),score:T('정답률','Accuracy'),prompt_tok_s:T('유효 프리필 t/s','Eff. prefill t/s')};
+ $('graphs').innerHTML=`<section class="box"><div class="title"><h2>${T('분야별 성능','By task')}</h2><select id="metric" aria-label="Metric">${options(fields,metric)}</select></div>${legend(keys)}${rows.map(k=>`<div class="hbar"><b>${g[k]} <small>${d.scores[keys[0]][k].n}</small></b><div>${keys.map(e=>`<i><span class="${e}" style="width:${100*metricOf(d.scores[e][k],metric)/top}%"></span></i>`).join('')}</div><div class="val">${keys.map(e=>`<div class="${e}">${fmt(metricOf(d.scores[e][k],metric),metric)}</div>`).join('')}</div></div>`).join('')}</section>
+ <section class="box"><div class="title"><h2>${T('입력 길이별 성능','Context scaling')}</h2><select ${selectors.length===1?"hidden":""} id="ctxMetric" aria-label="Context metric">${options(ctxLabel,ctxMetric)}</select></div>${legend(keys)}
+ ${
+ selectors.length===1?keys.map(e=>{
+ const r=d.scores[e][contextKey];
+ return `<div class="box"><b class="${e}">${contextKey.slice(5)} · ${T('첫 토큰 중앙값','Median TTFT')} &nbsp; ${num(r.ttft_median_ms,1)} ms</b><div class="metrics">${vals(r).filter((a,i)=>[0,3,4].includes(i)).map(([k,v,u])=>`<div><small>${k}</small><strong>${v} <i>${u}</i></strong></div>`).join('')}</div></div>`
+ }).join('')+`<p class="sub">${T('Full 또는 Competitive에서 4K~128K 추이를 볼 수 있습니다.','Run Full or Competitive for the 4K–128K curve.')}</p>`:
+ lineChart(selectors.map(s=>s.slice(5)),values,ctxMetric==='score'?'%':'',ctxMetric==='score'?100:0)}
+ <div class="context" ${selectors.length===1?"hidden":""}>${selectors.map(k=>`<button data-ctx="${k}" aria-pressed="${k===contextKey}">${k.slice(5)}</button>`).join('')}</div>
+ <div id="detailCtx" ${selectors.length===1?"hidden":""}></div></section>`;
+ $('metric').onchange=e=>{metric=e.target.value;charts(d,keys)};
+ $('ctxMetric').onchange=e=>{ctxMetric=e.target.value;charts(d,keys)};
+ function context(){
+  $('detailCtx').innerHTML=keys.map(e=>{const s=d.scores[e][contextKey];return `<span class="${e}">${labels[e]} · ${s.passed}/${s.n} · ${num(s.ttft_median_ms/1000,3)}s · ${num(s.prompt_tok_s,0)} t/s</span>`}).join('');
+  $('graphs').querySelectorAll('[data-ctx]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.ctx===contextKey)))
+ }
+ $('graphs').querySelectorAll('[data-ctx]').forEach(b=>b.onclick=()=>{contextKey=b.dataset.ctx;context()});context()
+}
+function sensors(samples){
+ if(!samples?.length)return '';
+ return `<div class="liveStats">${[['temp_c',T('GPU 온도','Temperature'),'°C','#ffb703'],['power_w',T('소비전력','Power'),'W','#ff5ca8'],['vram_used_mib','VRAM','GiB','#31d5fa'],['util_pct',T('GPU 사용률','GPU load'),'%','#22f59e']].map(([k,label,unit,color])=>{
+ const a=samples.map(r=>r[k]).filter(Number.isFinite).map(v=>unit==='GiB'?v/1024:v);
+ if(!a.length)return `<div class="sensor"><small>${label}</small><b>—</b></div>`;
+ const hi=Math.max(...a),lo=Math.min(...a),range=Math.max(.05,hi-lo);
+ const points=a.map((v,i)=>((200*i/Math.max(1,a.length-1)).toFixed(1))+','+(35-31*(v-lo)/range).toFixed(1)).join(' ');
+ return `<div class="sensor"><small>${label}</small><b style="color:${color}">${num(a.at(-1))} ${unit}</b><svg viewBox="0 0 200 40" preserveAspectRatio="none"><polygon points="0,40 ${points} 200,40" fill="${color}" opacity=".09"/><polyline points="${points}" fill="none" stroke="${color}" stroke-width="1.8" vector-effect="non-scaling-stroke"/></svg><small>${T('최대','Peak')} ${num(hi)} ${unit}</small></div>`
+ }).join('')}</div>`
+}
+
+
+function describe(r){return when(r.at)+' · '+names[r.mode]+' · QALT '+(r.scores?.qalt?.version||'—')}
+function download(blob,ext){
+ const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='QALT-'+current.run.mode+'-'+selected+'.'+ext;a.click();
+ setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+}
+function card(d){
+ const c=document.createElement('canvas');c.width=1360;c.height=876;
+ const g=c.getContext('2d'),keys=engineList(d),fg='#fff5ff',sub='#bcaac9';
+ const label=(t,x,y,size,color=fg,weight=600,max=1200)=>{g.fillStyle=color;g.font=weight+' '+size+'px "Segoe UI","Malgun Gothic",sans-serif';g.fillText(t,x,y,max)};
+ const box=(x,y,w,h,color,r=12)=>{g.fillStyle=color;g.beginPath();g.roundRect(x,y,w,h,r);g.fill()};
+ box(0,0,1360,876,'#110b19',0);
+ label('QALT',54,75,43,colors.qalt,900);label('Benchmark Center',196,75,42);
+ label(names[d.run.mode]+'    /    '+d.config.date,861,71,27,sub);
+ label(d.config.model+'    ·    DFlash-2    ·    Greedy    ·    Seed '+d.config.seed,56,124,23,sub);
+ keys.forEach((e,i)=>{
+  const a=d.scores[e].overall,x=54+i*634;
+  box(x,162,618,249,'#23162f');label(labels[e]+'  v'+d.versions[e],x+26,209,27,colors[e]);
+  label(pct(a),x+24,284,64);label(a.passed+' / '+a.n,x+289,280,33,colors[e]);
+  [T('자연 종료','Native stop'),T('디코드','Decode'),T('총 추론','Inference')].forEach((t,j)=>{
+   const pos=x+26+j*193;label(t,pos,338,20,sub);label([a.native_stop+'/'+a.n,num(a.decode_tok_s)+' t/s',num(a.elapsed_s,2)+'s'][j],pos,379,29)
+  })
+ });
+ if(keys.length===1){
+  const s=d.scores.qalt.overall;
+  vals(s).filter((v,i)=>[2,4,5].includes(i)).forEach(([k,v,u],i)=>{label(k,736,221+i*75,23,sub);label(v+' '+u,1012,221+i*75,31)})
+ }
+ Object.entries(groups()).forEach(([k,t],i)=>{
+  const x=56+(i%2)*635,y=484+114*Math.floor(i/2);
+  label(t,x,y,23);keys.forEach((e,j)=>{
+   const s=d.scores[e][k],pos=y+17+27*j;
+   box(x,pos,451,12,'#392546',6);if(s.passed)box(x,pos,451*s.passed/s.n,12,colors[e],6);
+   label(s.passed+' / '+s.n,x+475,pos+13,21,colors[e])
+  })
+ });
+ label('Quality Benchmark 500   ·   v'+d.config.version+'   /   '+T('실행별 실측값 · 모델과 환경에 따라 달라질 수 있습니다','Measured results vary by model and hardware'),56,837,21,sub);
+ c.toBlob(b=>{if(b)download(b,'png')})
+}
+function overview(d,keys){
+ const a=d.paired?.overall;
+ const diff=a?`<div class="diff"><span>QALT · ${T('시간 절감','Time saved')} <b class="${a.qalt_time_saved_pct>=0?'good':'bad'}">${num(a.qalt_time_saved_pct,2)}%</b></span><span>${T('더 빠른 응답','Faster responses')} <b>${a.qalt_lower_latency}/${d.items.length}</b></span><span class="qalt">${T('QALT만 정답','QALT only')} <b>${a.qalt_only}</b></span><span class="basalt">${T('Basalt만 정답','Basalt only')} <b>${a.basalt_only}</b></span></div>`:'';
+ $('content').innerHTML=`<div class="hero ${keys.length===1?'one':''}">${keys.map(e=>score(e,d.scores[e].overall,d.versions[e])).join('')}</div>${diff}<div id="graphs" class="graphs"></div>${d.samples?.length?`<div class="title"><h2>GPU · ${T('측정 구간','Benchmark session')}</h2></div>${sensors(d.samples)}`:''}`;
+ charts(d,keys)
+}
+function inspect(d,keys){
+ const filters={miss:T('오답 전체','All misses'),...(keys.length===2?{diff:T('정오 불일치','Split decisions')} : {}),all:T('전체','All')};
+ if(!filters[filter])filter='miss';
+ $('content').innerHTML=`<div class="tools"><select id="filter" aria-label="Verdict">${options(filters,filter)}</select><select id="group" aria-label="Group">${options({'':T('전 분야','All tasks'),...groups()},group)}</select><input id="search" type="search" placeholder="${T('문항·오류 검색','Search tasks')}" value="${esc(query)}"></div><div id="items"></div><div id="pages"></div>`;
+ const value=v=>esc(typeof v==='string'?v:JSON.stringify(v,null,2));
+ function list(){
+  const rows=d.items.filter(i=>(!group||i.key.startsWith(group+'-'))&&(filter==='all'||(filter==='diff'?(i.qalt.verdict==='pass')!==(i.basalt.verdict==='pass'):keys.some(e=>i[e].verdict!=='pass')))&&(!query||JSON.stringify(i).toLowerCase().includes(query.toLowerCase())));
+  const n=15,max=Math.max(0,Math.ceil(rows.length/n)-1);page=Math.min(max,page);
+  $('items').innerHTML=rows.slice(n*page,n*(page+1)).map(i=>`<details><summary><b class="id">${esc(i.key)} &nbsp;＋</b><div class="row">${keys.map(e=>`<span class="${i[e].verdict==='pass'?'good':'bad'}">${labels[e]} · ${esc(i[e].verdict)} · ${num(i[e].end_s,2)}s</span>`).join('')}</div></summary><div class="expand"><small>${T('질문','Question')} · ${num(i.prompt)} tokens</small><pre>${value(i.question)}</pre><small>${T('기대값','Expected')}</small><pre>${value(i.expected)}</pre><div class="columns">${keys.map(e=>`<div><b class="${e}">${labels[e]}</b> · TTFT ${num(i[e].first_s*1000)} ms · ${num(i[e].generated)} tokens<pre>${value(i[e].calls?.length?i[e].calls:i[e].answer)||'—'}</pre>${i[e].counterexample?'<pre>'+value(i[e].counterexample)+'</pre>':''}</div>`).join('')}</div></div></details>`).join('');
+  $('pages').innerHTML=`<button id="prev" aria-label="Previous" ${!page?'disabled':''}>←</button><span>${rows.length?page*n+1:0}–${Math.min((page+1)*n,rows.length)} / ${rows.length}</span><button id="next" aria-label="Next" ${page>=max?'disabled':''}>→</button>`;
+  for(const [id,step] of [['prev',-1],['next',1]])$(id).onclick=()=>{page+=step;list();$('filter').scrollIntoView({block:'center'})}
+ }
+ $('filter').onchange=e=>{filter=e.target.value;page=0;list()};
+ $('group').onchange=e=>{group=e.target.value;page=0;list()};
+ $('search').oninput=e=>{query=e.target.value;page=0;list()};list()
+}
+function records(){
+ const finished=history.filter(r=>r.phase==='complete');
+ const model=finished.find(r=>r.id===selected)||finished[0];
+ const available=Object.fromEntries(finished.map(r=>[r.mode,names[r.mode]]));
+ if(!available[historyMode])historyMode=model?.mode;
+ const ref=finished.find(r=>r.mode===historyMode);
+ const rows=finished.filter(r=>r.mode===historyMode&&r.model===ref.model&&r.version===ref.version&&r.assistant===ref.assistant).slice(0,10).reverse();
+ const fields={score:T('정답률','Accuracy'),elapsed_s:T('총 시간','Total time'),decode_tok_s:T('디코드 t/s','Decode t/s'),prompt_tok_s:T('유효 프리필 t/s','Eff. prefill t/s'),ttft_median_ms:'TTFT'};
+ const values=rows.map(r=>metricOf(r.scores.qalt,historyMetric));
+ const delta=values.at(-1)-values.at(-2);
+ const trend=rows.length?`<div class="box"><div class="title"><h2>QALT · ${T('동일 모드 추이','Same mode trend')}</h2><div class="tools"><select id="hm" aria-label="History mode">${options(available,historyMode)}</select><select id="hv" aria-label="History metric">${options(fields,historyMetric)}</select></div></div><div class="sub">${esc(ref.model)} · ${T('최근 최대 10회','Last 10 runs')} · ${rows.length<2?T('비교하려면 2회가 필요합니다.','Two runs needed for a comparison.'):T('직전 대비 ','Change ')+(delta>0?'+':'')+fmt(delta,historyMetric).replace('%',' pp')}</div><div class="graphs">${lineChart(rows.map((r,i)=>'#'+(i+1)),[{color:colors.qalt,values}],historyMetric==='score'?'%':'',historyMetric==='score'?100:0)}<div>${rows.map((r,i)=>`<div class="row"><small>#${i+1} &nbsp; ${when(r.at)} &nbsp; v${esc(r.scores.qalt.version)}</small><b class="qalt">${fmt(values[i],historyMetric)}</b></div>`).join('')}</div></div></div>`:'';
+ $('result').innerHTML=trend+history.map(r=>`<button class="history" data-id="${esc(r.id)}" ${r.phase==='complete'?'':'disabled'}><b>${esc(describe(r))}</b><span>${r.phase==='complete'?pct(r.scores.qalt)+' · '+num(r.scores.qalt.decode_tok_s)+' t/s &nbsp; ↗':phases()[r.phase]||'—'}</span></button>`).join('');
+ if(rows.length){$('hm').onchange=e=>{historyMode=e.target.value;records()};$('hv').onchange=e=>{historyMetric=e.target.value;records()}}
+ $('result').querySelectorAll('[data-id]').forEach(b=>b.onclick=()=>{tab='overview';choose(b.dataset.id);$('tabs').scrollIntoView();dialog.scrollTop-=70})
+}
+
+
+function render(){
+ tabs();$('foot').textContent='';
+ if(tab==='history'&&history.length){records();return}
+ if(!current){$('result').innerHTML=`<div class="box panelEmpty">${T('저장된 결과가 없습니다. Quick 50으로 첫 측정을 시작하세요.','No results yet. Start with Quick 50.')}</div>`;return}
+ const d=current,keys=engineList(d);
+ const choices=Object.fromEntries(history.filter(r=>r.phase==='complete').map(r=>[r.id,describe(r)]));
+ $('result').innerHTML=`<div class="title"><select class="select" id="which" aria-label="Result">${options(choices,selected)}</select><div class="tools"><button id="json">↓ JSON</button><button id="html">↓ HTML</button><button class="primary" id="png">↓ PNG</button></div></div><div id="content"></div>`;
+ $('which').onchange=e=>choose(e.target.value);
+ $('json').onclick=()=>download(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}),'json');
+ $('html').onclick=async()=>{try{const report=await api('html?'+selected);if(current===d)download(new Blob([report.html],{type:'text/html'}),'html')}catch(err){toast(err.message)}};
+ $('png').onclick=()=>card(d);
+ if(tab==='inspect')inspect(d,keys);else overview(d,keys);
+ $('foot').textContent=`${d.config.model} · Quality 500 v${d.config.version} · ${d.config.date} · Seed ${d.config.seed} · ${num(d.config.ctx)} ctx · Greedy · ${T('유효 프리필은 입력 토큰 합계를 첫 토큰 대기 시간 합계로 나눈 값입니다. 총 추론 시간은 로딩과 예열을 제외합니다.','Effective prefill = input tokens / cumulative TTFT. Inference excludes load and warm-up.')}`
+}
+async function choose(id){
+ const i=++epoch;
+ try{
+  const d=id?await api('result?'+id):null;
+  if(i!==epoch)return;
+  selected=id;current=d;page=0;contextKey='';render()
+ }catch(err){toast(err.message)}
+}
+function live(j){
+ const running=active(j);$('live').hidden=!running;$('launch').hidden=running;launcher.toggleAttribute('data-live',running);
+ $('notice').textContent=j?.error?errors()[j.error]||errors().benchmark:j?.phase==='cancelled'?phases().cancelled:'';
+ if(!running)return;
+ const text=j.cancelling?T('현재 문항 후 취소','Stopping after current task'):phases()[j.phase];
+ if(!$('progress')){
+  $('live').innerHTML=`<div class="box"><div class="runLine"><b id="phase"></b><small id="task"></small><button id="cancel"></button></div><div class="track"><i id="progress"></i></div><div id="stats"></div></div>`;
+  $('cancel').textContent=T('측정 중단','Stop run');
+  $('cancel').onclick=async()=>{try{await api('cancel',{id:state.job.id});$('cancel').disabled=true;await poll()}catch(err){toast(err.message)}}
+ }
+ $('phase').textContent=names[j.mode]+' · '+text;
+ $('task').textContent=labels[j.engine]+' · '+(j.current||'')+'   '+j.done+' / '+j.total+'   ('+num(100*j.done/j.total)+'%)';
+ $('cancel').disabled=j.cancelling||j.phase==='restoring';
+ $('progress').style.width=100*j.done/j.total+'%';
+ $('stats').innerHTML=`<div class="title"><div class="sub">${T('경과','Elapsed')} ${duration(j.elapsed)} · ${T('남은 추론 예상','Est. remaining inference')} ${duration(j.eta)}</div><div class="row">${engineList(j).map(e=>`<span class="${e}">${labels[e]} · ${pct(j.scores[e])} · ${num(j.scores[e].decode_tok_s)} t/s</span>`).join('')}</div></div>${sensors(j.samples)}`
+}
+async function poll(){
+ if(inFlight)return;
+ clearTimeout(timer);inFlight=true;
+ try{
+  const previous=state;state=await api('status');
+  const gpu=state.gpu||{};
+  $('device').textContent=gpu.name?.replace('NVIDIA GeForce ','')||'GPU';
+  $('gpu').textContent=[num(gpu.temp_c)+' °C',num(gpu.power_w)+' W',num((gpu.vram_used_mib??NaN)/1024)+' GiB'].join('   ·   ');
+  live(state.job);
+  if(first||previous.reason!==state.reason||previous.basalt!==state.basalt||active(previous.job)!==active(state.job))buttons();
+  if(first||state.last!==lastID){
+   history=(await api('history')).runs;
+   const id=history.find(r=>r.phase==='complete')?.id||'';
+   if(first||id!==selected&&state.job?.phase==='complete')await choose(id);else render();
+   lastID=state.last;first=false
+  }
+ }catch(err){toast(err.message)}
+ finally{inFlight=false;if(dialog.open||active(state.job))timer=setTimeout(poll,active(state.job)?1000:4000)}
+}
+function open(){
+ if(location.hash==='#benchmark')window.history.replaceState(null,'',location.pathname);
+ const speed=document.getElementById('speedDialog');if(speed?.open)speed.close();
+ if(!dialog.open)dialog.showModal();buttons();render();poll()
+}
+launcher.hidden=false;launcher.onclick=open;
+document.getElementById('speedTest').onclick=e=>{e.preventDefault();open()};
+$('back').onclick=()=>dialog.close();
+dialog.addEventListener('close',()=>{
+ if(!active(state.job))clearTimeout(timer);
+ if(location.pathname==='/benchmark')window.history.replaceState(null,'','/');
+ launcher.focus()
+});
+if(location.pathname==='/benchmark'||location.hash==='#benchmark')open();
+})();
+</script>
